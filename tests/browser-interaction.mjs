@@ -1527,7 +1527,7 @@ function summary(values) {
 }
 
 let failed = false
-const results = { label: 'SYNTHETIC loopback fixture, headless Chromium, real pinned LWC 5.1.0. RAF intervals are a frame-cadence proxy, NOT input-to-photon latency, FPS certification or Safari evidence.',
+const results = { label: 'SYNTHETIC loopback fixture, headless Chromium, real pinned LWC 5.3.0. RAF intervals are a frame-cadence proxy, NOT input-to-photon latency, FPS certification or Safari evidence.',
     static_root: SRC, profile: PROFILE, reps: REPS, viewport: VIEW, scenarios: {} }
 const hard = setTimeout(() => { console.error('hard timeout'); chrome.kill('SIGKILL'); process.exit(3) }, Number(process.env.CVD_HARD_TIMEOUT_MIN || 90) * 60 * 1000)
 try {

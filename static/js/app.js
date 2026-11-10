@@ -437,6 +437,9 @@ function loadPrefs() {
 function mkChart(el) {
     return LightweightCharts.createChart(el, {
         autoSize: true,
+        // LWC 5.2+ defaults this to true; keep 5.1 z-order so hover never
+        // re-stacks the custom history overlay against its native tail.
+        hoveredSeriesOnTop: false,
         layout: { background: { color: "#111" }, textColor: "#ddd" },
         grid: { vertLines: { color: "#222" }, horzLines: { color: "#222" } },
         timeScale: {

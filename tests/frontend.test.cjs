@@ -116,6 +116,10 @@ test('changed frontend modules share one coherent import version', () => {
     const versions = new Set([...html.matchAll(/\.js\?v=([\w-]+)/g), ...source.matchAll(/\?v=([\w-]+)/g)].map(m => m[1]))
     assert.deepEqual([...versions], ['local-wasm-17'])
 })
+
+test('charts keep LWC 5.1 series stacking on hover (5.2+ default is true)', () => {
+    assert.match(section('function mkChart(', 'function marketLabel('), /\bhoveredSeriesOnTop:\s*false\b/)
+})
 const chartSource = fs.readFileSync(require('node:path').join(__dirname, '../static/js/chart.js'), 'utf8').replace(/^export /gm, '')
 function section(start, end) { return source.slice(source.indexOf(start), source.indexOf(end)) }
 function harness() {

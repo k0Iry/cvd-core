@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Real-Chromium regression for plugin renderers driven with the REAL vendored
-// Lightweight Charts 5.1.0 + dual-range plugin, the way app.js
+// Lightweight Charts 5.3.0 + dual-range plugin, the way app.js
 // refreshPluginOutputs/updatePluginPoint/syncPluginSeries do. Covers:
 //  - incremental result whose first touched bar is the PENULTIMATE rendered
 //    bar (live re-close / tail catch-up / history recompute after 15m->30m):
@@ -28,7 +28,7 @@ const RENDER = process.env.CVD_RENDER_MODULE ? path.resolve(process.env.CVD_REND
 const KINDS = 4, DEADLINE_MS = 60000, MAX_STDOUT = 1 << 20
 
 const PAGE = `<!doctype html><html><body><div id=c style="width:600px;height:400px"></div>
-<script type=importmap>{"imports":{"lightweight-charts":"/vendor/lightweight-charts-5.1.0/lightweight-charts.standalone.production.mjs",
+<script type=importmap>{"imports":{"lightweight-charts":"/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs",
 "@tradingview/lwc-plugin-dual-range-histogram-series":"/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js"}}</script>
 <script type=module>
 import * as LWC from "lightweight-charts"

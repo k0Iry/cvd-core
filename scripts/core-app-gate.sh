@@ -83,4 +83,10 @@ inject lwcrender
 # Exactly 4 renderer kinds must PASS; nonzero exit propagates via set -e.
 CVD_STATIC_ROOT=$ST timeout 120 node tests/lwc-tail-update-browser.mjs | tee "$OUT/lwc-render-browser.log"
 [ "$(grep -c '^PASS ' "$OUT/lwc-render-browser.log")" = 4 ] && grep -qx '4/4 renderer kinds GREEN' "$OUT/lwc-render-browser.log" || { echo "FAIL lwcrender inventory"; exit 1; }
+# Direct-LWC historical update (#2194): exactly 12 cases (6 x Line/Histogram) on the shipped vendor.
+CVD_STATIC_ROOT=$ST timeout 120 node tests/lwc-historical-update-browser.mjs | tee "$OUT/lwc-historical-update.log"
+[ "$(grep -c '^PASS ' "$OUT/lwc-historical-update.log")" = 12 ] && grep -qx '12/12 historical-update cases GREEN' "$OUT/lwc-historical-update.log" || { echo "FAIL lwc historical-update inventory"; exit 1; }
+# Public segmented_lines custom history + native tail: real CDP frames/pointer, exactly 11 checks.
+CVD_STATIC_ROOT=$ST timeout 120 node tests/lwc-segmented-hover-browser.mjs | tee "$OUT/lwc-segmented-hover.log"
+[ "$(grep -c '^PASS ' "$OUT/lwc-segmented-hover.log")" = 11 ] && grep -qx '11/11 segmented draw+hover checks GREEN' "$OUT/lwc-segmented-hover.log" || { echo "FAIL lwc segmented-hover inventory"; exit 1; }
 echo "CORE APP GATE PASS"

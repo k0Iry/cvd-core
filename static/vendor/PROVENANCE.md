@@ -2,14 +2,16 @@
 
 These files are unmodified release artifacts fetched from the official npm registry. The application uses an import map so the plugin and application resolve one shared `lightweight-charts` ES-module identity.
 
-## lightweight-charts 5.1.0
+## lightweight-charts 5.3.0
 
-- Package: `lightweight-charts@5.1.0`
-- Tarball: https://registry.npmjs.org/lightweight-charts/-/lightweight-charts-5.1.0.tgz
-- Tarball SHA-256: `15af2ec27e4ac09b04bd276674548a2dca368a6e6dd94d6f29809fb67156ed39`
-- Artifact: `lightweight-charts-5.1.0/lightweight-charts.standalone.production.mjs`
-- Artifact SHA-256: `896aa8f75f7d5a5d083cf50961ab44f4f9d3e098cf24d18d8cae78f656aef56f`
-- License: Apache-2.0; see `lightweight-charts-5.1.0/LICENSE`
+- Package: `lightweight-charts@5.3.0`
+- Tarball: https://registry.npmjs.org/lightweight-charts/-/lightweight-charts-5.3.0.tgz
+- Tarball npm integrity: `sha512-w16fu2/FteUkIJdgc9G2tOCKs1fwFSqnqF8+kMgHGv0uGIfcfpEJhziSaQbML1yrkbeg4nQXV3msjmhBzhLNhw==`
+- Tarball SHA-256: `7d9e9ab2b1a91db18a916fd5d5e17d7dd19a7dc7da022fd0d23f06bdd92ecc2a`
+- Artifact: `lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs`
+- Artifact SHA-256: `0b6d1ed409283a0f9a493a99dcf11c650e111d0c61619cd922198975fb82fa99`
+- License: Apache-2.0; see `lightweight-charts-5.3.0/LICENSE` (from the tarball) and `NOTICE` (from tag `v5.3.0` of https://github.com/tradingview/lightweight-charts)
+- Release: https://github.com/tradingview/lightweight-charts/releases/tag/v5.3.0
 
 The standalone ESM build includes its runtime dependency; it does not create a `window.LightweightCharts` global.
 
