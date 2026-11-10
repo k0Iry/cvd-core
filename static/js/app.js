@@ -437,8 +437,8 @@ function loadPrefs() {
 function mkChart(el) {
     return LightweightCharts.createChart(el, {
         autoSize: true,
-        // LWC 5.2+ defaults this to true; keep 5.1 z-order so hover never
-        // re-stacks the custom history overlay against its native tail.
+        // App choice (LWC >= 5.2 defaults true): keep insertion z-order so hover
+        // never re-stacks a custom history overlay against its native tail.
         hoveredSeriesOnTop: false,
         layout: { background: { color: "#111" }, textColor: "#ddd" },
         grid: { vertLines: { color: "#222" }, horzLines: { color: "#222" } },
@@ -1363,7 +1363,6 @@ let lastSegmentedRefreshAt = 0
 let chartNeedsRender = false
 let chartRenderFrame = null
 let pendingChartRange = null
-let paneLayoutFrame = null
 let paneLabelsFrame = null
 let rangeReleaseFrame = null
 let initialViewportPending = false
@@ -1382,11 +1381,13 @@ function historyPageSize() {
 }
 
 function applyInitialPaneHeights(totalHeight) {
-    if (paneHeightsInitialized || totalHeight <= 0) return
+    if (paneHeightsInitialized || totalHeight <= 0) return false
     const panes = chart.panes()
     const wanted = registry.panes.length
-    if (panes.length < wanted) return
-    // Price keeps the original 58% share; indicator panes split the rest.
+    if (panes.length < wanted) return false
+    // Initial weighting request (price 0.58, indicator panes share 0.42); LWC
+    // applies sequential setHeight calls to its native stretch factors, so the
+    // resulting proportions are native-normalized, not these literal shares.
     if (wanted === 1) panes[0].setHeight(Math.round(totalHeight))
     else {
         panes[0].setHeight(Math.round(totalHeight * 0.58))
@@ -1394,7 +1395,7 @@ function applyInitialPaneHeights(totalHeight) {
         for (let index = 1; index < wanted; index++) panes[index].setHeight(Math.round(totalHeight * share))
     }
     paneHeightsInitialized = true
-    layoutPaneLabels()
+    return true
 }
 
 function layoutPaneLabels() {
@@ -1408,33 +1409,28 @@ function layoutPaneLabels() {
     paneLabels.style.gridTemplateRows = heights.map(h => `${h}px`).join(" ")
 }
 
+// Container size is owned by LWC autoSize (chart.resize() is ignored while it
+// is active). Programmatic pane changes (series added to new panes, setHeight)
+// only get real heights at LWC's next paint, so the work runs in a frame
+// queued after that paint; first-time height shares need one more paint
+// before labels can be read.
 function syncPaneLayout() {
-    if (visualWorkSuspended() || paneLayoutFrame !== null) return
-    paneLayoutFrame = requestAnimationFrame(() => {
-        paneLayoutFrame = null
+    if (visualWorkSuspended() || paneLabelsFrame !== null) return
+    paneLabelsFrame = requestAnimationFrame(() => {
+        paneLabelsFrame = null
         if (visualWorkSuspended()) return
-        const rect = chartEl.getBoundingClientRect()
-        if (rect.width <= 0 || rect.height <= 0) return
-        applyInitialPaneHeights(rect.height)
-        chart.resize(rect.width, rect.height)
-        if (paneLabelsFrame !== null) cancelAnimationFrame(paneLabelsFrame)
-        paneLabelsFrame = requestAnimationFrame(() => {
-            paneLabelsFrame = null
-            if (!visualWorkSuspended()) layoutPaneLabels()
-        })
+        if (paneHeightsInitialized || !applyInitialPaneHeights(chartEl.getBoundingClientRect().height)) layoutPaneLabels()
+        else syncPaneLayout()
     })
 }
 
 syncPaneLayout()
 
+// LWC 5.3's autoSize ResizeObserver (created earlier by createChart, so its
+// callback runs first) repaints synchronously, so pane heights are already
+// current here. Retire-check: browser-interaction scenario pane_label_resize.
 new ResizeObserver(() => {
-    // LWC's autoSize observer schedules pane sizing for the next paint. Reading
-    // heights immediately leaves our interactive flow label at its old offset.
-    if (visualWorkSuspended() || paneLabelsFrame !== null) return
-    paneLabelsFrame = requestAnimationFrame(() => {
-        paneLabelsFrame = null
-        if (!visualWorkSuspended()) layoutPaneLabels()
-    })
+    if (!visualWorkSuspended()) layoutPaneLabels()
 }).observe(chartEl)
 
 function releaseProgrammaticRangeChange() {
@@ -1516,10 +1512,10 @@ function queueChartRender(keepRange = null) {
 
 function cancelVisualWork() {
     clearScheduledSegmentedRefresh()
-    for (const frame of [chartRenderFrame, paneLayoutFrame, paneLabelsFrame, rangeReleaseFrame]) {
+    for (const frame of [chartRenderFrame, paneLabelsFrame, rangeReleaseFrame]) {
         if (frame !== null) cancelAnimationFrame(frame)
     }
-    chartRenderFrame = paneLayoutFrame = paneLabelsFrame = rangeReleaseFrame = null
+    chartRenderFrame = paneLabelsFrame = rangeReleaseFrame = null
     programmaticRangeChange = false
 }
 
@@ -1759,11 +1755,6 @@ function updateDocumentTitle() {
 }
 
 function downloadChartScreenshot() {
-    if (typeof chart.takeScreenshot !== "function") {
-        console.warn("chart screenshot API unavailable")
-        return
-    }
-
     const canvas = chart.takeScreenshot()
     const link = document.createElement("a")
     const stamp = new Date().toISOString().replace(/[:.]/g, "-")
@@ -1788,8 +1779,10 @@ function setBars(bars, keepRange = null, dataKind = null) {
         return
     }
     // Dataset reset (reload/source/timeframe; deferred to first visible paint
-    // when hidden): drop native hover before series data disappears, or LWC
-    // repaints the stale crosshair against removed points ("Value is null").
+    // when hidden): clear the old dataset's native crosshair BEFORE its data is
+    // removed. UI semantics, not a crash guard: on 5.3 without this clear the
+    // crosshair stays painted over the empty chart while the new page loads
+    // (measured: hover_reload_latest *_empty_no_native_crosshair).
     // Inactive plugin outputs (unselected group mode, disabled, faulted) are
     // always emptied by syncPluginSeries: hidden native series still feed
     // LWC's unified time axis, so old-grid rows must not survive a reset.
@@ -2236,7 +2229,7 @@ async function fetchHistorySkippingInvalid(limit, before, after) {
         if (!Number.isInteger(next) || (cursor != null && (older ? next >= cursor : next <= cursor)))
             throw new Error("History cursor did not advance")
         if (i + 1 >= HISTORY_SKIP_PAGES) return { ...data, stalled: true }
-        cursor = older ? next : next
+        cursor = next
     }
 }
 let olderRetryTimer = null

@@ -71,6 +71,34 @@ the viewport.
 * Missing value (absent, `null`, non-finite) = whitespace; true zero stays
   zero. Faulted/unavailable/disabled outputs are cleared and labelled.
 
+## Lightweight Charts integration (pinned 5.3.0)
+
+Application invariants (not workarounds; keep on upgrade): stable backbone
+timeline, render window + timestamp reanchor, programmatic-range suppression
+(LWC fires range events lazily at its next paint), `historicalUpdate` for
+older-point writes, custom segmented history + native tail, hover = latest bar
+until a real pointer event after a dataset reset, `hoveredSeriesOnTop: false`
+(5.2+ default would re-stack history over the tail), and no chart mutation
+while hidden/pagehidden (one coalesced paint on return).
+
+Remaining library-dependent assumptions, each with its retirement check:
+
+| Assumption | Why | Retire / re-verify when |
+|---|---|---|
+| Pane labels are laid out synchronously in our `ResizeObserver` | 5.3 autoSize RO (created first by `createChart`) repaints synchronously | Upgrade changes autosize: `pane_label_resize` scenario must stay green |
+| Steady state: one post-paint frame after programmatic pane changes; first layout: a second frame after the initial `setHeight` shares | Pane heights update only at LWC's next paint | A synchronous pane-size API/event lands |
+| `drawSegmentHistory` mirrors native line stroke (butt cap, round join) | Pixel parity with the native tail | `lwc-segmented-hover-browser.mjs` 11/11 |
+
+Removed on 5.3 (do not reintroduce): manual `chart.resize()` under autoSize
+(ignored by LWC), the extra frame before steady-state label layout and on
+container resize, and feature-detection guards for
+`takeScreenshot`/`createPriceLine`. Witness: `pane_label_resize`.
+
+Kept as UI behaviour (not a crash workaround): `clearCrosshairPosition()`
+before a dataset reset. LWC 5.2.1 (PR #2110) fixed the old "Value is null"
+throw, but without the clear the 5.3 native crosshair stays painted over the
+empty chart while a new source/timeframe loads (`hover_reload_latest`).
+
 ## Base-data fencing
 
 Server indicator frames are ignored. Book frames are fenced by the Book

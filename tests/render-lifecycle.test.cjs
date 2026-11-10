@@ -350,21 +350,21 @@ test('pagehide blocks late ticks even before document.hidden changes', () => {
     assert.equal(h.writes.filter(v => v === 'setData').length, 10)
 })
 
-test('pane labels wait for autosize and coalesce resize work behind the hidden guard', () => {
+test('container resize lays out pane labels synchronously (after LWC autosize) and never while hidden', () => {
     const h = harness(); seed(h)
     h.run('paneLabels.style.gridTemplateRows = "old"')
     h.emit('resize', 'chart')
-    h.emit('resize', 'chart')
-    assert.equal(h.run('paneLabels.style.gridTemplateRows'), 'old')
-    assert.equal(h.frames.size, 1)
-    h.flushFrames()
     assert.equal(h.run('paneLabels.style.gridTemplateRows'), '100px 100px 100px')
-    h.emit('resize', 'chart')
+    assert.equal(h.frames.size, 0, 'resize queues no animation frame')
+    h.run('paneLabels.style.gridTemplateRows = "old"; syncPaneLayout(); syncPaneLayout()')
+    assert.equal(h.frames.size, 1, 'programmatic pane changes coalesce into one post-paint label frame')
     h.document.hidden = true
     h.emit('document', 'visibilitychange')
     assert.equal(h.frames.size, 0)
     h.emit('resize', 'chart')
+    assert.equal(h.run('paneLabels.style.gridTemplateRows'), 'old')
     assert.equal(h.frames.size, 0)
+    assert.ok(!h.writes.includes('resize'), 'chart.resize is never called under autoSize')
 })
 
 test('quality badge selects hovered evidence without cross-source bleed', () => {

@@ -78,7 +78,7 @@ globalThis.__dataset = () => dataset
 // controls): { path, delayMs } delays it, { path, status } fails it.
 // health: selected-source status fixture (source_status scenario); null => 404.
 // { rows: () => [...], status?: 503, delayNextMs?: n } ; healthLog records every GET /health.
-const control = { tfGrid: false, beforeDelayMs: 0, requests: [], wsUpgrades: 0, assetFault: null, livePushes: 0, health: null, healthLog: [], metaSymbols: ['BTC'] }
+const control = { tfGrid: false, beforeDelayMs: 0, requests: [], wsUpgrades: 0, assetFault: null, livePushes: 0, health: null, healthLog: [], metaSymbols: ['BTC'], holdInitial: null, ethScale: false }
 
 // ------------------------------------------------------------ real indicators
 const ORACLE_WASM = (process.env.CVD_LOCAL_WASM || '').split(',').filter(Boolean)
@@ -111,6 +111,8 @@ async function historyPage(params) {
         moreBefore = start > 0
         moreAfter = end < dataset.length
     }
+    // ethScale: a distinct synthetic ETH source (public fixture data only).
+    if (control.ethScale && params.get('symbol') === 'ETH') rows = rows.map(b => Object.fromEntries(Object.entries(b).map(([k, v]) => [k, k === 'time' || k === 'trades' || typeof v !== 'number' ? v : v * 0.05])))
     return { series: 'spot-v1', bars: rows, has_more_before: moreBefore, has_more_after: moreAfter,
         oldest_time: rows[0]?.time ?? null, newest_time: rows.at(-1)?.time ?? null, realtime_enabled: true
     }
@@ -169,6 +171,20 @@ globalThis.__cvd = {
     setHidden(value) { __hidden = value; document.dispatchEvent(new Event('visibilitychange')) },
     seriesData: () => [...__series].map(s => ({ type: s.seriesType(), visible: s.options().visible !== false, data: s.data() })),
     title: () => document.title,
+    hovered: () => hoveredFlowTime,
+    // Expected readouts for the CURRENT latest bar, via the app's own formatters.
+    latestReadout: (bar = page.bars.at(-1)) => ({ time: bar?.time ?? null,
+        panes: paneSummaryEls.map(el => paneSummaryText(registry.panes.find(p => p.id === el.dataset.paneSummary), bar)),
+        quality: qualityDisplay(bar, useAggregateMode(), Date.now(), true, { exchange: exchangeSel.value, market: marketSel.value }).label }),
+    hoveredReadout: () => hoveredFlowTime === null ? null : globalThis.__cvd.latestReadout(page.bars[barIndexByTime(page.bars, hoveredFlowTime)]),
+    readout: () => ({ panes: paneSummaryEls.map(el => el.textContent), quality: qualityStateEl.textContent }),
+    // Native crosshair witness: opaque crosshair label pixels (#2f80ed) on LWC's canvases.
+    crosshairPixels: () => { let n = 0; for (const c of chartEl.querySelectorAll('canvas')) { if (!c.width || !c.height) continue
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+        for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 200 && Math.abs(d[i] - 47) < 10 && Math.abs(d[i + 1] - 128) < 10 && Math.abs(d[i + 2] - 237) < 10) n++ } return n },
+    // Registry change (pane removal/re-creation) through the app's own path.
+    applyLocalSubset: keep => applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && keep.includes(r.id)).map(r => ({ id: r.id, status: "ready", descriptor: r.descriptor, error: null }))),
+    pluginIds: () => [...localRecords.values()].filter(r => !isBookRecord(r)).map(r => r.id),
     seriesHandle: key => renderers.get(key)?.seriesHandle?.(),
     segmentedInfo: () => [...renderers.values()].filter(r => r.output.kind === "segmented_lines").map(r => ({ key: r.output.key, count: r.seriesCount(), entries: r.entries().map(e => ({ kind: e.kind, marker: e.marker, width: e.lineWidth, color: e.color, points: e.series.data().length })) })),
     value: (key, mode, time) => localValues.get(key + "|" + mode)?.get(time),
@@ -239,6 +255,8 @@ const server = http.createServer(async (req, res) => {
         const entry = { at: Date.now(), before: url.searchParams.get('before'), after: url.searchParams.get('after'), limit: url.searchParams.get('limit'), tf: url.searchParams.get('tf') }
         control.requests.push(entry)
         if (entry.before && control.beforeDelayMs) await new Promise(r => setTimeout(r, control.beforeDelayMs))
+        // holdInitial: a held INITIAL page keeps the app in its empty post-reset interval.
+        if (!entry.before && !entry.after && control.holdInitial) { const h = control.holdInitial; h.held++; await h.promise }
         entry.answeredAt = Date.now()
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(JSON.stringify(await historyPage(url.searchParams)))
@@ -369,6 +387,7 @@ async function openPage() {
     resetDataset()
     control.health = null; control.healthLog.length = 0; control.metaSymbols = ['BTC']
     control.beforeDelayMs = 0
+    control.holdInitial = null; control.ethScale = false
     control.assetFault = null
     control.requests.length = 0
     await call('Page.navigate', { url: `http://127.0.0.1:${PORT}/` })
@@ -975,6 +994,135 @@ const scenarios = {
             title_refreshed_hidden: x.titleHidden !== x.titleBefore,
             one_resume_render: x.resumeSetBars === 1,
             tail_rendered: x.tail === last.time + STEP * 5,
+        } }
+    },
+    async pane_label_resize() {
+        // Container resizes (incl. short/wrapping toolbar and fractional DPR):
+        // every pane label must sit on its real LWC pane at the FIRST frame
+        // after the resize, the canvas must track the container, and label
+        // layout writes per resize are counted (duplicate-work witness).
+        const sizes = [[1100, 800, 1.5], [720, 420, 1.25], [1280, 560, 1], [VIEW.width, VIEW.height, VIEW.deviceScaleFactor]]
+        await evaluate(`(() => { const el = __cvd.elements.paneLabels; globalThis.__labelWrites = 0; let last = el.style.gridTemplateRows
+            new MutationObserver(() => { if (el.style.gridTemplateRows !== last) { last = el.style.gridTemplateRows; globalThis.__labelWrites++ } }).observe(el, { attributes: true, attributeFilter: ['style'] }) })()`)
+        const geometry = () => evaluate(`(() => { const chartTop = __cvd.elements.chartEl.getBoundingClientRect(); const panes = __cvd.chart.panes()
+            // Label rows are sized from pane heights (the grid omits the 1px separators).
+            const tops = [...document.querySelectorAll('#pane-labels > *')].slice(0, panes.length).map(e => e.getBoundingClientRect().top)
+            const labels = tops.map(t => t - tops[0])
+            const expected = panes.map((p, i) => panes.slice(0, i).reduce((a, q) => a + q.getHeight(), 0))
+            const sum = panes.reduce((a, p) => a + p.getHeight(), 0) + panes.length - 1 + __cvd.chart.timeScale().height()
+            return { labels, expected, heights: panes.map(p => p.getHeight()), sum, chartH: chartTop.height, writes: globalThis.__labelWrites } })()`)
+        const initial = await geometry() // startup distribution, before any resize
+        const m = await measure(async () => {
+            const out = []
+            for (const [width, height, dpr] of sizes) {
+                const w0 = await evaluate('globalThis.__labelWrites')
+                await call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false })
+                await frames(1)
+                const first = await geometry()
+                await frames(3)
+                const settled = await geometry()
+                out.push({ width, height, dpr, first, settled, writes: settled.writes - w0 })
+            }
+            // Zero-size -> visible container (startup-like): labels follow once visible.
+            const z0 = await evaluate('globalThis.__labelWrites')
+            await evaluate(`__cvd.elements.chartEl.style.display = 'none'`); await frames(2)
+            const collapsed = await evaluate(`(() => { const r = __cvd.elements.chartEl.getBoundingClientRect(); return { w: r.width, h: r.height, rows: __cvd.elements.paneLabels.style.gridTemplateRows } })()`)
+            await evaluate(`__cvd.elements.chartEl.style.display = ''`); await frames(1)
+            const zeroFirst = await geometry(); await frames(3)
+            const zeroSettled = await geometry()
+            out.push({ zero: true, collapsed, first: zeroFirst, settled: zeroSettled, writes: zeroSettled.writes - z0 })
+            // Pane removal and re-creation through the registry path.
+            const ids = await evaluate('__cvd.pluginIds()')
+            await evaluate(`__cvd.applyLocalSubset(${JSON.stringify(ids.slice(0, 1))})`); await evaluate('__cvd.settle()'); await frames(3)
+            const removed = await geometry()
+            await evaluate(`__cvd.applyLocalSubset(${JSON.stringify(ids)})`); await evaluate('__cvd.settle()'); await frames(3)
+            const restored = await geometry()
+            return { sizes: out, removed, restored }
+        })
+        m.extra = { initial, ...m.extra }
+        const sizesOut = m.extra.sizes
+        const alignedN = (g, n) => g.labels.length === n && g.labels.every((t, i) => Math.abs(t - g.expected[i]) < 1.5) && Math.abs(g.sum - g.chartH) <= 4
+        const removedPanes = m.extra.removed.expected.length
+        const aligned = g => alignedN(g, EXPECTED_PANES)
+        return { m, checks: {
+            all_panes_labelled: sizesOut.every(x => x.settled.labels.length === EXPECTED_PANES),
+            aligned_first_frame: sizesOut.every(x => aligned(x.first)),
+            aligned_settled: sizesOut.every(x => aligned(x.settled)),
+            canvas_tracks_container: sizesOut.every(x => Math.abs(x.settled.sum - x.settled.chartH) <= 4),
+            bounded_label_writes: sizesOut.every(x => x.zero || (x.writes >= 1 && x.writes <= 2)),
+            // Collapsed container really reached 0x0 and labels were not rewritten for it.
+            zero_size_collapsed_then_restored: sizesOut.filter(x => x.zero).every(x => x.collapsed.w === 0 && x.collapsed.h === 0 && x.writes === 0 && x.settled.chartH > 0),
+            // Startup distribution (exact heights are compared baseline-vs-candidate in the audit).
+            initial_panes_sized: initial.heights.length === EXPECTED_PANES && initial.heights.every(h => h > 40),
+            pane_removed_aligned: removedPanes < EXPECTED_PANES && alignedN(m.extra.removed, removedPanes),
+            pane_restored_aligned: alignedN(m.extra.restored, EXPECTED_PANES),
+        } }
+    },
+    async hover_reload_latest() {
+        // A hover belongs to its dataset. With a REAL pointer resting on the
+        // chart: mode toggle keeps the hovered bar; a SOURCE switch and a TF
+        // reload (initial page deliberately held -> empty-data interval) show
+        // the newly selected latest bar in every pane/quality readout until a
+        // NEW pointer move; ordinary live appends keep the hover. The native
+        // crosshair is observed on LWC's canvases (opaque label pixels).
+        control.metaSymbols = ['BTC', 'ETH']; control.ethScale = true
+        await call('Page.navigate', { url: `http://127.0.0.1:${PORT}/` })
+        await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+        await ensureLocalPlugins(); await quiet()
+        paneBox = await evaluate(`(() => { const r = __cvd.elements.chartEl.getBoundingClientRect(); const h = __cvd.chart.panes()[0].getHeight(); return { x: r.left, y: r.top, width: r.width - 70, height: h } })()`)
+        const point = { x: paneBox.x + paneBox.width * 0.4, y: paneBox.y + paneBox.height * 0.5 }
+        const move = async dx => { await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x + dx, y: point.y }); await frames(3) }
+        const state = () => evaluate(`({ hovered: __cvd.hovered(), latest: __cvd.latestReadout(), hoveredBar: __cvd.hoveredReadout(), shown: __cvd.readout(), pixels: __cvd.crosshairPixels(), n: __cvd.page.bars.length })`)
+        const showsLatest = st => st.hovered === null && st.n > 0 && JSON.stringify(st.shown) === JSON.stringify({ panes: st.latest.panes, quality: st.latest.quality })
+        const held = async (change, ready) => {
+            let release; control.holdInitial = { held: 0, promise: new Promise(r => { release = r }) }
+            const h = control.holdInitial
+            await evaluate(change)
+            await waitFor(`__cvd.page.bars.length === 0`); await frames(4)
+            const deadline = Date.now() + 15000
+            while (!h.held && Date.now() < deadline) await sleep(20)
+            const empty = { ...(await state()), held: h.held }
+            control.holdInitial = null; release()
+            await waitFor(ready); await quiet(); await frames(4)
+            return { empty, filled: await state() }
+        }
+        const m = await measure(async () => {
+            const out = {}
+            await move(0); out.hovered = await state()
+            await evaluate(`(() => { const e = __cvd.elements.aggToggle; e.checked = !e.checked; e.onchange(); return __cvd.settle() })()`); await frames(3)
+            out.afterMode = await state()
+            await evaluate(`(() => { const e = __cvd.elements.aggToggle; e.checked = !e.checked; e.onchange(); return __cvd.settle() })()`); await frames(3)
+            out.beforeSource = await state()
+            out.source = await held(`__cvd.elements.symbolSel.value = 'ETH'; void __cvd.elements.symbolSel.onchange()`,
+                `__cvd.elements.symbolSel.value === 'ETH' && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+            await move(7); out.repointed = await state()
+            out.beforeTf = out.repointed
+            out.tf = await held(`__cvd.elements.tfSel.value = '5m'; void __cvd.elements.tfSel.onchange()`,
+                `__cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+            await move(-7); out.repointedTf = await state()
+            const last = dataset.at(-1)
+            pushLive({ ...makeBar(TOTAL + 1), time: last.time + STEP })
+            await waitFor(`__cvd.page.newestTime === ${last.time + STEP}`); await frames(4)
+            out.live = await state()
+            return out
+        })
+        const x = m.extra
+        const sameReadout = (shown, r) => !!r && JSON.stringify(shown) === JSON.stringify({ panes: r.panes, quality: r.quality })
+        // Hovered: visible native crosshair and every readout shows the hovered bar, not the latest.
+        const hoverShown = st => st.hovered !== null && st.hovered !== st.latest.time && st.pixels > 0 && sameReadout(st.shown, st.hoveredBar) && !sameReadout(st.shown, st.latest)
+        return { m, checks: {
+            pointer_hovers_visible_crosshair: hoverShown(x.hovered),
+            mode_keeps_hover: x.afterMode.hovered === x.hovered.hovered && x.afterMode.pixels > 0,
+            source_empty_interval_held: x.source.empty.held >= 1 && x.source.empty.n === 0,
+            source_empty_no_native_crosshair: x.beforeSource.pixels > 0 && x.source.empty.pixels === 0,
+            source_shows_new_latest: showsLatest(x.source.filled) && x.source.filled.pixels === 0 && JSON.stringify(x.source.filled.latest.panes) !== JSON.stringify(x.beforeSource.latest.panes),
+            new_pointer_hovers_again: hoverShown(x.repointed),
+            tf_empty_interval_held: x.tf.empty.held >= 1 && x.tf.empty.n === 0,
+            tf_empty_no_native_crosshair: x.beforeTf.pixels > 0 && x.tf.empty.pixels === 0,
+            tf_shows_new_latest: showsLatest(x.tf.filled) && x.tf.filled.pixels === 0,
+            new_pointer_after_tf: hoverShown(x.repointedTf),
+            // A live append may shift the bar under the resting pointer; the hover itself persists.
+            live_append_keeps_hover: hoverShown(x.live) && x.live.latest.time > x.repointedTf.latest.time,
         } }
     },
     async source_status() {

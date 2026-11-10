@@ -109,7 +109,15 @@ function setLevelsData(bars) {
     const r = renderers.get('bands/bands')
     if (outputActive(r.output)) r.render(bars, useAggregateMode()); else r.clear()
 }
-const levelsHistorySegments = segmentHistorySegments
+// Test oracle (not production): custom-history items -> per-run segments.
+function levelsHistorySegments(data) {
+    const segments = []
+    for (const item of data) {
+        if (item.start || !segments.length) segments.push([])
+        segments[segments.length - 1].push({ time: item.time, value: item.value })
+    }
+    return segments
+}
 `
 
 // Run the real application module with deterministic DOM/chart/RAF boundaries.

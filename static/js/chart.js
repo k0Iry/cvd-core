@@ -241,7 +241,6 @@ function tailUpdate(series, point, last) {
 }
 
 function zeroLine(series) {
-    if (typeof series.createPriceLine !== "function") return
     series.createPriceLine({ price: 0, color: "rgba(107, 118, 138, 0.7)", lineWidth: 1, lineStyle: 0, axisLabelVisible: false, title: "" })
 }
 
@@ -410,16 +409,6 @@ export function segmentSlotData(segments) {
     return { history, tail: segments.length ? segments[segments.length - 1] : null }
 }
 
-// Canonicalize history items back into native-equivalent per-run segments.
-export function segmentHistorySegments(data) {
-    const segments = []
-    for (const item of data) {
-        if (item.start || !segments.length) segments.push([])
-        segments[segments.length - 1].push({ time: item.time, value: item.value })
-    }
-    return segments
-}
-
 export function sameSegmentData(a, b) {
     if (!a || !b || a.length !== b.length) return false
     for (let i = 0; i < a.length; i++) {
@@ -428,7 +417,7 @@ export function sameSegmentData(a, b) {
     return true
 }
 
-// Mirrors LWC 5.1.0 native line drawing (simple line type, solid style):
+// Mirrors LWC 5.3.0 native line drawing (unchanged since 5.1.0) (simple line type, solid style):
 // lineCap butt, lineJoin round, width = lineWidth * verticalPixelRatio,
 // coordinates scaled to bitmap space. Custom series only get x for the exact
 // visible range, so one neighbour on each side is positioned from the visible

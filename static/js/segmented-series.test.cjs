@@ -7,6 +7,15 @@ const context = vm.createContext({});
 vm.runInContext(fs.readFileSync(path.join(__dirname, 'chart.js'), 'utf8').replace(/^export /gm, ''), context);
 const call = (name, ...args) => context[name](...args);
 const plain = value => JSON.parse(JSON.stringify(value));
+// Test oracle: canonicalize custom-history items back into per-run segments.
+function historySegments(data) {
+    const segments = [];
+    for (const item of data) {
+        if (item.start || !segments.length) segments.push([]);
+        segments[segments.length - 1].push({ time: item.time, value: item.value });
+    }
+    return segments;
+}
 
 function recorder() {
     const ops = [];
@@ -18,7 +27,7 @@ function recorder() {
     };
     return { ops, scope: { context: ctx, horizontalPixelRatio: 2, verticalPixelRatio: 3 } };
 }
-// LWC 5.1 custom pane data: bars carry x only inside visibleRange, time is the
+// LWC custom pane data (5.1-5.3): bars carry x only inside visibleRange, time is the
 // time-point index; whitespace items are not drawable.
 function frame(items, from, to, spacing = 10, firstIndex = 0) {
     const bars = items.map((item, i) => ({ time: firstIndex + item.index, x: i >= from && i < to ? 100 + (firstIndex + item.index) * spacing : NaN, originalData: item }));
@@ -40,7 +49,7 @@ test('slot split: history carries explicit run starts, tail is the final segment
         { time: 1, value: 1, start: true }, { time: 2, value: 2, start: false },
         { time: 4, value: 0, start: true }, { time: 5, value: 3, start: false }, { time: 6, value: 4, start: false }]);
     assert.deepEqual(plain(tail), segs[2]);
-    assert.deepEqual(plain([...call('segmentHistorySegments', history), tail]), segs, 'per-run parity with native segments');
+    assert.deepEqual(plain([...historySegments(history), tail]), segs, 'per-run parity with native segments');
     assert.deepEqual(plain(call('segmentSlotData', [segs[0]])), { history: [], tail: segs[0] });
     assert.deepEqual(plain(call('segmentSlotData', [])), { history: [], tail: null });
     // Randomized parity: canonical history + tail === original segments.
@@ -50,8 +59,8 @@ test('slot split: history carries explicit run starts, tail is the final segment
         const values = bars.map(() => rnd() < 0.15 ? null : Math.round(rnd() * 100) - 50);
         const native = call('segmentData', bars, values);
         const split = call('segmentSlotData', native);
-        assert.deepEqual(plain(native.length ? [...call('segmentHistorySegments', split.history), split.tail] : []), plain(native));
-        assert.ok(call('segmentHistorySegments', split.history).every(segment => segment.length > 1));
+        assert.deepEqual(plain(native.length ? [...historySegments(split.history), split.tail] : []), plain(native));
+        assert.ok(historySegments(split.history).every(segment => segment.length > 1));
     }
 });
 

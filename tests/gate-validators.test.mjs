@@ -1,5 +1,5 @@
 // Controls for the two gate validators (no build/network/browser/DB):
-//  - core-app-gate.sh check_inventory (shared by default-12 and coverage-2)
+//  - core-app-gate.sh check_inventory (shared by default-17 and coverage-2)
 //  - b-browser-gate.sh stage selector (unknown/whitespace must fail pre-run)
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -11,12 +11,12 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = (p) => fs.mkdtempSync(path.join(process.env.TMPDIR || os.tmpdir(), p))
-const WANT15 = 'cached_drag,cached_zoom,crossing_buffer,crossing_newer,hidden_resize_resume,history_prepend_delayed,indicator_menu,lifecycle_away_inflight_return,lifecycle_hidden_async_init,long_drag,pane_contract,realtime_while_history,source_reset_new_grid,source_status,wide_zoom_return'
+const WANT17 = 'cached_drag,cached_zoom,crossing_buffer,crossing_newer,hidden_resize_resume,history_prepend_delayed,hover_reload_latest,indicator_menu,lifecycle_away_inflight_return,lifecycle_hidden_async_init,long_drag,pane_contract,pane_label_resize,realtime_while_history,source_reset_new_grid,source_status,wide_zoom_return'
 const WANT2 = 'tf_roundtrip_pending,warmup_exposed_drag'
 // Pins the gate's own lists so a drift in either is caught here too.
 const gateSrc = fs.readFileSync(path.join(ROOT, 'scripts/core-app-gate.sh'), 'utf8')
-test('core-app-gate pins the 15 + 2 inventories', () => {
-  assert.ok(gateSrc.includes(`\nwant=${WANT15}\n`))
+test('core-app-gate pins the 17 + 2 inventories', () => {
+  assert.ok(gateSrc.includes(`\nwant=${WANT17}\n`))
   assert.ok(gateSrc.includes(`\ncovwant=${WANT2}\n`))
 })
 
@@ -29,7 +29,7 @@ function check(label, want, results) {
 }
 const green = (want) => ({ scenarios: Object.fromEntries(want.split(',').map(k => [k, { all_ok: true }])), errors: [], cleanup: { ok: true } })
 
-for (const [label, want] of [['scenario', WANT15], ['coverage', WANT2]]) {
+for (const [label, want] of [['scenario', WANT17], ['coverage', WANT2]]) {
   test(`${label} inventory: green fixture passes`, () => {
     const r = check(label, want, green(want)); assert.equal(r.status, 0, r.stderr)
   })
