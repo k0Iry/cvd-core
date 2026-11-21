@@ -63,6 +63,9 @@ struct Meta {
 #[derive(Debug, Default)]
 struct Plugin {
     load_key: String,
+    /// Instrument metadata the plugin's approved params need (descriptor
+    /// `context.book_requires`); empty for old modules / unaffected options.
+    requires: Vec<String>,
     ready: bool,
     in_flight: Option<(u64, Meta)>,
     pending: bool,
@@ -75,6 +78,8 @@ pub struct BookSched {
     basis: u64,
     source: String,
     latest: Option<Meta>,
+    /// Instrument metadata fields present on the latest admitted frame.
+    latest_meta: Vec<String>,
     plugins: BTreeMap<String, Plugin>,
     next_token: u64,
 }
@@ -88,10 +93,26 @@ fn u(v: &Value, k: &str) -> Result<u64, CoordError> {
 fn i(v: &Value, k: &str) -> Result<i64, CoordError> {
     v.get(k).and_then(Value::as_i64).ok_or_else(|| invalid(format!("{k} not an integer")))
 }
+/// Optional list of metadata field names (absent = empty).
+fn names(v: &Value, k: &str) -> Result<Vec<String>, CoordError> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) if a.len() <= 8 => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(|| invalid(format!("{k} entries must be strings"))))
+            .collect(),
+        _ => Err(invalid(format!("{k} not a short array"))),
+    }
+}
 
 impl BookSched {
+    fn missing(&self, p: &Plugin) -> Vec<String> {
+        p.requires.iter().filter(|r| !self.latest_meta.contains(r)).cloned().collect()
+    }
+
     fn plan(&mut self, id: &str) -> Option<Value> {
         let latest = self.latest?;
+        let unmet = self.plugins.get(id).is_some_and(|p| !self.missing(p).is_empty());
         let p = self.plugins.get_mut(id)?;
         // Non-recoverable faults clear `ready`; recoverable ones (e.g. invalid
         // params for this book) retry on newer frames and stay visible until
@@ -101,6 +122,14 @@ impl BookSched {
         }
         if p.in_flight.is_some() {
             p.pending = true;
+            return None;
+        }
+        // Selected option needs metadata this frame lacks: never computed
+        // (no fallback result under that option); any earlier result is
+        // withdrawn so a tick-based view never outlives its metadata.
+        if unmet {
+            p.pending = false;
+            p.accepted = None;
             return None;
         }
         // Nothing newer than what is already accepted: no work.
@@ -118,6 +147,7 @@ impl BookSched {
     fn withdraw(&mut self) {
         self.basis += 1;
         self.latest = None;
+        self.latest_meta.clear();
         for p in self.plugins.values_mut() {
             p.accepted = None;
             p.pending = false;
@@ -134,8 +164,10 @@ impl BookSched {
             .plugins
             .iter()
             .map(|(id, p)| {
+                let missing = if p.fault.is_none() && self.latest.is_some() { self.missing(p) } else { Vec::new() };
                 let (state, token, meta) = match (&p.fault, p.accepted) {
                     (Some(_), _) => ("fault", None, None),
+                    (None, _) if !missing.is_empty() => ("unavailable", None, None),
                     (None, None) => (if p.ready { "waiting" } else { "starting" }, None, None),
                     (None, Some((t, m))) => {
                         let age = now_ms - m.received_ms;
@@ -152,6 +184,7 @@ impl BookSched {
                     "hint": p.fault.as_ref().map(|f| hint(f.public, &f.code)),
                     "generation": meta.map(|(m, _)| m.generation), "seq": meta.map(|(m, _)| m.seq),
                     "age_ms": meta.map(|(_, a)| a),
+                    "missing": missing,
                 })
             })
             .collect();
@@ -166,13 +199,14 @@ impl BookSched {
                 let list = v.get("list").and_then(Value::as_array).ok_or_else(|| invalid("list not an array"))?;
                 let mut want = BTreeMap::new();
                 for e in list {
-                    want.insert(s(e, "id")?.to_string(), e.get("load_key").and_then(Value::as_str).unwrap_or("").to_string());
+                    let key = e.get("load_key").and_then(Value::as_str).unwrap_or("").to_string();
+                    want.insert(s(e, "id")?.to_string(), (key, names(e, "requires")?));
                 }
                 let mut started = Vec::new();
-                self.plugins.retain(|id, p| want.get(id) == Some(&p.load_key));
-                for (id, key) in want {
+                self.plugins.retain(|id, p| want.get(id).is_some_and(|(k, r)| k == &p.load_key && r == &p.requires));
+                for (id, (key, requires)) in want {
                     if !self.plugins.contains_key(&id) {
-                        self.plugins.insert(id.clone(), Plugin { load_key: key, ..Default::default() });
+                        self.plugins.insert(id.clone(), Plugin { load_key: key, requires, ..Default::default() });
                         started.push(id);
                     }
                 }
@@ -215,6 +249,7 @@ impl BookSched {
                     return Ok(json!({ "admit": false, "actions": [] }));
                 }
                 let m = Meta { basis: self.basis, generation: u(v, "generation")?, seq: u(v, "seq")?, received_ms: i(v, "received_ms")? };
+                let meta = names(v, "meta")?;
                 if self.latest.is_some_and(|l| (m.generation, m.seq) <= (l.generation, l.seq)) {
                     return Ok(json!({ "admit": false, "actions": [] }));
                 }
@@ -228,6 +263,7 @@ impl BookSched {
                     }
                 }
                 self.latest = Some(m);
+                self.latest_meta = meta;
                 let ids: Vec<String> = self.plugins.keys().cloned().collect();
                 let actions: Vec<Value> = ids.iter().filter_map(|id| self.plan(id)).collect();
                 Ok(json!({ "admit": true, "actions": actions }))
@@ -245,7 +281,8 @@ impl BookSched {
                 };
                 let _ = t;
                 p.in_flight = None;
-                let current = m.basis == basis && self.latest.is_some_and(|l| l.generation == m.generation);
+                let met = p.requires.iter().all(|r| self.latest_meta.contains(r));
+                let current = m.basis == basis && self.latest.is_some_and(|l| l.generation == m.generation) && met;
                 let admit = match err {
                     _ if !current => false,
                     Some("superseded") => false,

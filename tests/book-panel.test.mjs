@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { createBookPanel, isBookDescriptor, BOOK_STALE_MS } from '../static/js/book-panel.js'
+import { createBookPanel, isBookDescriptor, BOOK_STALE_MS, optionAvailability, frameMeta } from '../static/js/book-panel.js'
 import { createCoordinator } from '../static/wasm-host/host-bridge.js'
 // Real Rust coordinator (book admission authority) built by the gate.
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL('../static/wasm-host/cvd_browser_coordinator.wasm', import.meta.url))
@@ -68,7 +68,7 @@ test('live frame computes via OP_BOOK; non-live frame withdraws rows', async () 
   assert.equal(h.calls.compute.length, 1)
   assert.equal(h.calls.compute[0].op, 4)
   assert.equal(h.calls.compute[0].body.source.symbol, 'BTC')
-  assert.deepEqual(h.panel.state().plugins[0], { id: 'orderbook', state: 'ready', fault: null, publicCode: null, hint: null, rows: 2, unit: 'BTC', view: 'live', seq: 10, generation: 1, bestBid: 100, ageMs: 0 })
+  assert.deepEqual(h.panel.state().plugins[0], { id: 'orderbook', state: 'ready', fault: null, publicCode: null, hint: null, missing: [], rows: 2, unit: 'BTC', view: 'live', seq: 10, generation: 1, bestBid: 100, ageMs: 0 })
   h.sockets[0].onmessage({ data: JSON.stringify({ type: 'book', status: 'stale', reason: 'sequencegap', source: BTC, bids: [], asks: [] }) })
   assert.equal(h.panel.state().status.state, 'stale')
   assert.equal(h.panel.state().plugins[0].rows, 0)
@@ -508,4 +508,106 @@ test('U: recoverable fault before hide + newer frame while hidden + quiet return
   assert.equal(h.calls.compute[1].body.seq, 11)
   h.answer(); await flush()
   assert.equal(h.panel.state().plugins[0].fault, null); assert.equal(h.panel.state().plugins[0].seq, 11)
+})
+
+// ---------------------------------------------------------- tick metadata
+// Generic opt-in contract (no plugin-ID cases): `bookMeta` from the
+// descriptor's context.book, `requires` from approved book_requires.
+const tickPlugin = { ...plugin, id: 'grouped', loadKey: 'g5', bookMeta: ['tick_size'], requires: ['tick_size'] }
+const COINM = { exchange: 'binance', market: 'coinm', symbol: 'BTC' }
+const cframe = (src, generation, seq, extra = {}) => ({ data: JSON.stringify({ type: 'book', status: 'live', source: src, base: 'BTC', quote: 'USD', generation, seq, exchange_time_ms: 1,
+  bids: [[100, 1]], asks: [[101, 2]], coverage: { bid_floor: 99, ask_ceiling: 102 }, ...extra }) })
+
+test('tick: projected only to opted-in plugins; old plugins get the exact old body', async () => {
+  const h = await harness()
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin, { ...tickPlugin, requires: [] }]); await flush()
+  h.sockets[0].onmessage(frame('BTC', 1, 1, { tick_size: '0.1', tick_size_state: 'available' })); await flush()
+  const byInst = Object.groupBy(h.calls.compute, c => c.inst)
+  const bodies = Object.values(byInst).map(c => c[0].body)
+  assert.equal(bodies.length, 2)
+  const old = bodies.find(b => !('tick_size' in b)), opted = bodies.find(b => 'tick_size' in b)
+  assert.deepEqual(Object.keys(old).sort(), ['asks', 'base', 'bids', 'coverage', 'exchange_time_ms', 'generation', 'quote', 'seq', 'source'])
+  assert.equal(opted.tick_size, '0.1')
+  assert.equal(h.panel.state().tickSize, '0.1')
+})
+
+test('tick: required option never computes without metadata (no fallback rows); configured option kept', async () => {
+  const h = await harness()
+  h.panel.setSource(BTC); h.panel.setPlugins([tickPlugin]); await flush()
+  assert.deepEqual(h.panel.metaAvailability(), { tick_size: 'loading' }, 'before any frame: loading')
+  h.sockets[0].onmessage(frame('BTC', 1, 1, { tick_size_state: 'loading' })); await flush()
+  assert.equal(h.calls.compute.length, 0, 'loading: no compute')
+  assert.equal(view(h).view, 'unavailable'); assert.deepEqual(view(h).missing, ['tick_size']); assert.equal(view(h).rows, 0)
+  h.sockets[0].onmessage(frame('BTC', 1, 2, { tick_size_state: 'unavailable' })); await flush()
+  assert.equal(h.calls.compute.length, 0, 'unavailable: no compute')
+  assert.deepEqual(h.panel.metaAvailability(), { tick_size: 'unavailable' })
+  // A malformed (non-string) tick is not metadata.
+  h.sockets[0].onmessage(frame('BTC', 1, 3, { tick_size: 0.1, tick_size_state: 'available' })); await flush()
+  assert.equal(h.calls.compute.length, 0, 'numeric tick is not admitted as metadata')
+  h.sockets[0].onmessage(frame('BTC', 1, 4, { tick_size: '0.1', tick_size_state: 'available' })); await flush(); await flush()
+  assert.equal(h.calls.compute.length, 1)
+  assert.equal(view(h).view, 'live'); assert.equal(view(h).rows, 2)
+  // Metadata lost (e.g. tier change judged non-uniform): rows withdrawn.
+  h.sockets[0].onmessage(frame('BTC', 1, 5, { tick_size_state: 'unavailable' })); await flush()
+  assert.equal(view(h).view, 'unavailable'); assert.equal(view(h).rows, 0)
+})
+
+test('tick: source switch with distinct ticks and a delayed old-source frame/compute', async () => {
+  const pend = []
+  const h = await harness({ bookSupported: () => true, computeImpl: (inst, b) => new Promise(r => pend.push(() => r(JSON.stringify(rowsFor(b))))) })
+  h.panel.setSource(BTC); h.panel.setPlugins([tickPlugin]); await flush()
+  const oldWs = h.sockets[0]
+  oldWs.onmessage(frame('BTC', 1, 1, { tick_size: '0.1', tick_size_state: 'available' })); await flush()
+  assert.equal(h.calls.compute.length, 1)
+  h.panel.setSource(COINM); await flush()
+  assert.deepEqual(h.panel.metaAvailability(), { tick_size: 'loading' }, 'old source metadata not carried over')
+  const ws = h.sockets.at(-1)
+  assert.notEqual(ws, oldWs)
+  // Delayed old-source frame on the old socket and the old compute finishing: fenced.
+  oldWs.onmessage?.(frame('BTC', 1, 2, { tick_size: '0.1', tick_size_state: 'available' }))
+  pend.shift()(); await flush(); await flush()
+  assert.equal(view(h).rows, 0)
+  assert.equal(h.panel.state().tickSize, null)
+  ws.onmessage(cframe(COINM, 1, 1, { tick_size_state: 'loading' })); await flush()
+  assert.equal(h.calls.compute.length, 1, 'new source without metadata: no compute')
+  ws.onmessage(cframe(COINM, 1, 2, { tick_size: '0.5', tick_size_state: 'available' })); await flush()
+  assert.equal(h.calls.compute.at(-1).body.tick_size, '0.5', 'new source computes with its own tick')
+  pend.shift()(); await flush(); await flush()
+  assert.equal(view(h).rows, 2)
+})
+
+test('tick: descriptor-driven option availability reasons', () => {
+  const d = { context: { book: ['tick_size'], book_requires: { group: { '5_ticks': ['tick_size'], '10_ticks': ['tick_size'] } } } }
+  assert.deepEqual(optionAvailability(d, { tick_size: 'available' }), {})
+  assert.deepEqual(optionAvailability(d, { tick_size: 'loading' }), { group: { '5_ticks': 'tick size loading…', '10_ticks': 'tick size loading…' } })
+  assert.equal(optionAvailability(d, { tick_size: 'unavailable' }).group['5_ticks'], 'tick size unavailable for this source')
+  assert.deepEqual(optionAvailability({ context: {} }, { tick_size: 'unavailable' }), {}, 'old descriptors unaffected')
+  assert.deepEqual(frameMeta({ tick_size: '0.1' }), ['tick_size'])
+  assert.deepEqual(frameMeta({ tick_size: 0.1 }), [])
+})
+
+test('tick: metadata availability change notifies synchronously on source switch (before any new frame) and on recovery', async () => {
+  const seen = []
+  let h
+  h = await harness({ onChange: () => seen.push(h ? h.panel.metaAvailability().tick_size : 'init') })
+  h.panel.setSource(BTC); h.panel.setPlugins([tickPlugin]); await flush()
+  h.sockets[0].onmessage(frame('BTC', 1, 1, { tick_size: '0.1', tick_size_state: 'available' })); await flush()
+  assert.equal(seen.at(-1), 'available')
+  const n = seen.length, frames = h.panel.state().counters.frames
+  h.panel.setSource({ ...BTC, symbol: 'ETH' })
+  // Synchronous: no flush, no frame of the new source yet.
+  assert.equal(h.panel.state().counters.frames, frames, 'no new-source frame')
+  assert.equal(seen.length, n + 1, 'one notification on switch'); assert.equal(seen.at(-1), 'loading')
+  await flush()
+  const ws = h.sockets.at(-1)
+  ws.onmessage(frame('ETH', 1, 1, { tick_size_state: 'loading' })); await flush()
+  assert.equal(seen.length, n + 1, 'same state on first frame: no extra notification (no per-frame churn)')
+  ws.onmessage(frame('ETH', 1, 2, { tick_size_state: 'loading' })); await flush()
+  assert.equal(seen.length, n + 1)
+  assert.equal(h.calls.compute.length, 1, 'no compute while loading')
+  // Recovery: metadata arrives; the configured option computes WITHOUT re-selecting.
+  ws.onmessage(frame('ETH', 1, 3, { tick_size: '0.01', tick_size_state: 'available' })); await flush(); await flush()
+  assert.equal(seen.at(-1), 'available'); assert.equal(seen.length, n + 2)
+  assert.equal(h.calls.compute.at(-1).body.tick_size, '0.01')
+  assert.equal(view(h).view, 'live'); assert.ok(view(h).rows > 0)
 })

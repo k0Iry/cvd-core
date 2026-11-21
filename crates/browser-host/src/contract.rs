@@ -3,7 +3,7 @@
 
 use crate::HostError;
 use cvd_indicator_sdk::abi::{OP_BOOK, OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE, STATUS_ERROR, STATUS_OK};
-use cvd_indicator_sdk::book::{BookSnapshot, PriceLevels};
+use cvd_indicator_sdk::book::{check_book_meta, BookSnapshot, PriceLevels};
 use cvd_indicator_sdk::wasm::{
     MAX_DESCRIPTOR_BYTES, MAX_INPUT_BYTES, MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, WASM_ABI_VERSION,
 };
@@ -182,6 +182,7 @@ impl PluginSession {
         if op == OP_BOOK {
             let b: BookSnapshot = serde_json::from_slice(body).map_err(|_| bad("book"))?;
             admit(b.check())?;
+            admit(check_book_meta(&desc.context.book, &b))?;
             self.pending = Some(InFlight { expected: Vec::new(), next_live: None, book: Some(b) });
             return Ok(());
         }

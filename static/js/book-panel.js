@@ -19,6 +19,33 @@ export function isBookDescriptor(d) {
     return Array.isArray(d?.inputs) && d.inputs.includes("order_book")
 }
 
+// Instrument metadata carried by a /book frame (server `tick_size_state`).
+// Only an exact string tick on a live frame counts as available.
+export function frameMeta(f) {
+    return typeof f?.tick_size === "string" && f.tick_size ? ["tick_size"] : []
+}
+
+// Generic, descriptor-driven option availability: for each choice option the
+// descriptor maps to required book metadata (`context.book_requires`), a
+// human reason when the current source lacks it. `meta` = { tick_size:
+// "loading" | "available" | "unavailable" | "off" }.
+export function metaReason(fields, meta) {
+    const missing = (fields ?? []).filter(x => meta?.[x] !== "available")
+    if (!missing.length) return null
+    const st = x => meta?.[x] === "loading" ? "loading…" : meta?.[x] === "unavailable" ? "unavailable for this source" : "not known yet (no live book)"
+    return missing.map(x => `${String(x).replace("_", " ")} ${st(x)}`).join(", ")
+}
+export function optionAvailability(descriptor, meta) {
+    const out = {}
+    for (const [key, byOpt] of Object.entries(descriptor?.context?.book_requires ?? {})) {
+        for (const [opt, fields] of Object.entries(byOpt ?? {})) {
+            const why = metaReason(fields, meta)
+            if (why) (out[key] ??= {})[opt] = why
+        }
+    }
+    return out
+}
+
 const fmt = (v, d) => Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–"
 const qtyFmt = v => v === 0 ? "" : v >= 1000 ? fmt(v, 0) : v >= 1 ? fmt(v, 3) : fmt(v, 4)
 function priceDigits(rows) {
@@ -41,6 +68,19 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     let attempt = 0
     let status = { state: "off", reason: null }
     let lastFrame = null
+    // Current source's instrument-metadata state from the latest frame of
+    // THIS source (reset on source switch; never carried across sources).
+    let tickState = null
+    // Last metadata availability reported via onChange. Any change (source
+    // switch, frame state, plugin set) notifies the page at once so an open
+    // parameter form updates option state without waiting for a frame.
+    let metaSig = null
+    function metaNotify() {
+        const sig = JSON.stringify(metaAvailability())
+        if (sig === metaSig) return
+        metaSig = sig
+        if (onChange) onChange()
+    }
     let nextInstance = INSTANCE_BASE
     let views = new Map()
     const counters = { frames: 0, computes: 0, fenced: 0, renders: 0, rowBuilds: 0 }
@@ -114,6 +154,8 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             if (f?.type !== "book" || srcKey(f.source) !== srcKey(want)) { counters.fenced++; return }
             counters.frames++
             attempt = 0
+            const ts = ["loading", "available", "unavailable"].includes(f.tick_size_state) ? f.tick_size_state : null
+            if (ts !== tickState) { tickState = ts; metaNotify() }
             onFrame(f)
         }
         s.onclose = () => { if (e === epoch) { ws = null; setStatus("disconnected"); scheduleReconnect(e) } }
@@ -131,7 +173,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             setStatus(f.status === "live" ? "syncing" : String(f.status), f.reason ?? null)
             return
         }
-        const r = book("frame", { source: srcKey(f.source), generation: f.generation, seq: f.seq, received_ms: now() })
+        const r = book("frame", { source: srcKey(f.source), generation: f.generation, seq: f.seq, received_ms: now(), meta: frameMeta(f) })
         if (!r.admit) { counters.fenced++; return }
         f.received_ms = now()
         lastFrame = f
@@ -141,9 +183,13 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         render()
     }
 
-    function bodyOf(f) {
-        return JSON.stringify({ source: f.source, base: f.base, quote: f.quote, generation: f.generation, seq: f.seq,
-            exchange_time_ms: f.exchange_time_ms, bids: f.bids, asks: f.asks, coverage: f.coverage })
+    // Opt-in projection: `tick_size` only for plugins whose descriptor
+    // declares `context.book: ["tick_size"]`; others get the exact old body.
+    function bodyOf(f, p) {
+        const b = { source: f.source, base: f.base, quote: f.quote, generation: f.generation, seq: f.seq,
+            exchange_time_ms: f.exchange_time_ms, bids: f.bids, asks: f.asks, coverage: f.coverage }
+        if (p?.spec?.bookMeta?.includes("tick_size") && frameMeta(f).length) b.tick_size = f.tick_size
+        return JSON.stringify(b)
     }
 
     // Execute coordinator-planned computes; each is bound to the frame it was
@@ -159,7 +205,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             counters.computes++
             // Bounded diagnostic: level counts/bytes handed to the Worker and
             // wall time of the last compute (no market values retained).
-            const body = bodyOf(f), t0 = performance.now()
+            const body = bodyOf(f, p), t0 = performance.now()
             lastInput = { bids: f.bids.length, asks: f.asks.length, bytes: body.length, ms: null }
             const li = lastInput
             host.compute(p.instance, `book:${srcKey(f.source)}`, f.generation, BOOK_OP, body).then(
@@ -203,10 +249,10 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     }
 
     function setPlugins(specs) {
-        const r = book("plugins", { list: specs.map(s => ({ id: s.id, load_key: s.loadKey })) })
+        const r = book("plugins", { list: specs.map(s => ({ id: s.id, load_key: s.loadKey, requires: s.requires ?? [] })) })
         const want = new Map(specs.map(s => [s.id, s]))
         for (const [id, p] of plugins) {
-            if (!want.has(id) || want.get(id).loadKey !== p.loadKey) { host.disable(p.instance); plugins.delete(id) }
+            if (!want.has(id) || want.get(id).loadKey !== p.loadKey || JSON.stringify(want.get(id).requires ?? []) !== JSON.stringify(p.spec.requires ?? [])) { host.disable(p.instance); plugins.delete(id) }
         }
         for (const id of r.start ?? []) {
             const s = want.get(id)
@@ -220,12 +266,15 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             if (!ws && !reconnectTimer && status.state !== "unsupported") connect()
             else render()
         }
+        metaNotify()
     }
 
     function setSource(src) {
         const next = src ? { exchange: src.exchange, market: src.market, symbol: src.symbol } : null
         if (srcKey(next) === srcKey(source)) return
         source = next
+        tickState = null
+        metaNotify()
         book("source", { source: srcKey(next) })
         lastFrame = null
         // Cancel old-source work; a Worker the host terminated (public
@@ -325,7 +374,9 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             const r = shown?.out
             const f = shown?.frame
             const age = v?.age_ms != null ? `${(v.age_ms / 1000).toFixed(1)}s` : ""
-            const meta = v?.fault ? `fault ${v.hint ?? v.fault}` : v?.state === "starting" ? "starting…" : v?.state === "stale" ? "result stale — withdrawn" : r ? `qty ${r.unit} · ${v.state === "updating" ? "updating" : "live"} ${age}` : ""
+            const meta = v?.fault ? `fault ${v.hint ?? v.fault}` : v?.state === "starting" ? "starting…" : v?.state === "stale" ? "result stale — withdrawn"
+                : v?.state === "unavailable" ? `not computed — ${metaReason(v.missing, metaAvailability()) ?? "metadata missing"}`
+                : r ? `qty ${r.unit} · ${v.state === "updating" ? "updating" : "live"} ${age}` : ""
             box.dataset.view = v?.state ?? "none"
             setText(box.firstChild, `${p.name}${meta ? " · " + meta : ""}`)
             blocks.push(box)
@@ -399,17 +450,25 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     // Layout changes (viewport/panel resize) keep pinned sections at the spread.
     if (container && typeof globalThis.ResizeObserver === "function") new globalThis.ResizeObserver(() => pin()).observe(container)
 
+    // Metadata availability for the CURRENT source (option-availability UI).
+    function metaAvailability() {
+        if (!active() || !source) return { tick_size: "off" }
+        return { tick_size: tickState ?? "loading" }
+    }
+
     return {
         setPlugins,
         setSource,
         suspend,
         resume,
+        metaAvailability,
         destroy() { disconnect(); if (viewTimer) { timers.clearTimeout(viewTimer); viewTimer = null } for (const p of plugins.values()) host.disable(p.instance); plugins.clear(); book("plugins", { list: [] }); render() },
         state: () => ({ status: { ...status }, source: source && { ...source }, epoch, connected: !!ws, generation: lastFrame?.generation ?? null, seq: lastFrame?.seq ?? null,
+            tickSize: lastFrame && frameMeta(lastFrame).length ? lastFrame.tick_size : null, meta: metaAvailability(),
             plugins: [...plugins.values()].map(p => {
                 const v = views.get(p.id), s = current(p)
                 return { id: p.id, state: v?.fault ? (v.fatal ? "fault" : "ready") : v?.state === "starting" ? "starting" : "ready",
-                    fault: v?.fault ?? null, publicCode: v?.public_code ?? null, hint: v?.hint ?? null, rows: s?.out?.rows?.length ?? 0, unit: s?.out?.unit ?? null,
+                    fault: v?.fault ?? null, publicCode: v?.public_code ?? null, hint: v?.hint ?? null, missing: v?.missing ?? [], rows: s?.out?.rows?.length ?? 0, unit: s?.out?.unit ?? null,
                     view: v?.state ?? null, seq: s?.frame.seq ?? null, generation: s?.frame.generation ?? null, bestBid: s?.out?.best_bid ?? null, ageMs: v?.age_ms ?? null }
             }), counters: { ...counters }, lastInput: lastInput && { ...lastInput } }),
     }

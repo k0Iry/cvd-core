@@ -74,3 +74,39 @@ fn bar_descriptor_with_price_levels_rejected() {
     d["outputs"][0]["type"] = "price_levels".into();
     assert_eq!(s.accept_descriptor(STATUS_OK, &serde_json::to_vec(&d).unwrap()).unwrap_err().code, "bad_descriptor");
 }
+
+fn tick_session(declare: bool) -> PluginSession {
+    let mut d = desc(true);
+    if declare {
+        d["context"]["book"] = serde_json::json!(["tick_size"]);
+    }
+    let mut s = PluginSession::new();
+    s.accept_abi(WASM_ABI_VERSION).unwrap();
+    s.accept_descriptor(STATUS_OK, &serde_json::to_vec(&d).unwrap()).unwrap();
+    s.accept_create(STATUS_OK, b"").unwrap();
+    s
+}
+fn tick_book(t: serde_json::Value) -> Vec<u8> {
+    let mut v: serde_json::Value = serde_json::from_slice(&book(1.0, 2.0)).unwrap();
+    v["tick_size"] = t;
+    serde_json::to_vec(&v).unwrap()
+}
+
+#[test]
+fn tick_size_projection_is_opt_in_and_exact() {
+    // Old (non-declaring) module: exact old body admitted; tick_size refused
+    // before it can reach a possibly strict pre-tick decoder.
+    let mut old = tick_session(false);
+    old.begin(OP_BOOK, &book(1.0, 2.0)).unwrap();
+    old.accept_result(STATUS_OK, &levels(1.0, 2.0, serde_json::json!([{"price": 2.0, "bid": 0.0, "ask": 2.0}]))).unwrap();
+    assert_eq!(old.begin(OP_BOOK, &tick_book("0.1".into())).unwrap_err().code, "invalid_input");
+    // Declaring module: exact decimal admitted, malformed refused, absent ok.
+    let mut s = tick_session(true);
+    for bad in [serde_json::json!(0.1), "1e-1".into(), "0".into(), "-0.1".into(), "".into()] {
+        assert_eq!(s.begin(OP_BOOK, &tick_book(bad.clone())).unwrap_err().code, "invalid_input", "{bad}");
+    }
+    s.begin(OP_BOOK, &tick_book("0.1".into())).unwrap();
+    s.accept_result(STATUS_OK, &levels(1.0, 2.0, serde_json::json!([{"price": 2.0, "bid": 0.0, "ask": 2.0}]))).unwrap();
+    s.begin(OP_BOOK, &book(1.0, 2.0)).unwrap();
+    assert!(!s.is_poisoned() && !old.is_poisoned());
+}

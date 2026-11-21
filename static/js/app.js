@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-18"
-import { createBookPanel, isBookDescriptor } from "./book-panel.js?v=local-wasm-18"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-18"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-19"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-19"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-19"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -226,6 +226,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         }
         r.id = item.id
         r.item = item
+        if (r.panel && !r.panel.hidden) refreshOptions(r)
         if (r.paramsBtn) r.paramsBtn.hidden = !(item.params?.length)
         if (r.removeBtn) r.removeBtn.setAttribute("aria-label", `Remove ${item.name} from this browser`)
         if (r.el.dataset.fault !== String(!!item.fault)) r.el.dataset.fault = String(!!item.fault)
@@ -249,7 +250,17 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             let input
             if (spec.type === "choice") {
                 input = make("select")
-                for (const option of spec.options ?? []) { const o = make("option"); o.value = option; o.textContent = option; input.append(o) }
+                // Descriptor-driven availability: an option whose required
+                // instrument metadata the current source lacks is shown
+                // disabled with the reason; the configured value is kept
+                // selected (never silently rewritten to another option).
+                for (const option of spec.options ?? []) {
+                    const o = make("option"); o.value = option
+                    const why = spec.unavailable?.[option]
+                    o.textContent = why ? `${option} — ${why}` : option
+                    if (why) { o.disabled = true; o.title = why; o.dataset.unavailable = why }
+                    input.append(o)
+                }
                 input.value = spec.value
             } else {
                 input = make("input")
@@ -271,6 +282,24 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             err.textContent = ""
         }
         r.panel.replaceChildren(...fields.map(f => f.wrap), apply, err)
+        r.fields = fields
+    }
+
+    // In-place availability refresh of an OPEN form's choice options (metadata
+    // state changed): only the option disabled flag/reason is written, and only
+    // on change. Values, unsaved edits and focus are untouched; no rebuild.
+    function refreshOptions(r) {
+        for (const { spec, input } of r.fields ?? []) {
+            if (spec.type !== "choice") continue
+            const why = (r.item?.params ?? []).find(s => s.key === spec.key)?.unavailable ?? {}
+            for (const o of input.options ?? input.children ?? []) {
+                const w = why[o.value] ?? ""
+                if ((o.dataset.unavailable ?? "") === w) continue
+                const text = w ? `${o.value} — ${w}` : o.value
+                o.disabled = !!w; o.title = w; o.textContent = text
+                if (w) o.dataset.unavailable = w; else delete o.dataset.unavailable
+            }
+        }
     }
 
     function render(items, selected, status = null) {
@@ -944,7 +973,13 @@ function syncBookPanel() {
     bookPanel.setSource(bookSource())
     bookPanel.setPlugins([...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).map(r => ({
         id: r.id, name: r.descriptor?.name || r.id, bytes: r.bytes, params: r.params, loadKey: `${r.sha256}|${JSON.stringify(r.params)}`,
+        // Generic opt-in metadata contract (no plugin-ID cases): projection
+        // per `context.book`, compute gating per approved `book_requires`.
+        bookMeta: r.descriptor?.context?.book ?? [], requires: bookRequires(r),
     })))
+}
+function bookRequires(r) {
+    try { return approveMeta(r.descriptor, r.params).book_requires ?? [] } catch (_) { return [] }
 }
 function syncLocalCompute() {
     syncBookPanel()
@@ -1228,10 +1263,11 @@ function renderIndicatorMenu() {
         ...[...localRecords.values()].filter(isBookRecord).map(record => {
             const st = bookPanel?.state().plugins.find(p => p.id === record.id)
             const fault = st?.fault ? ` · fault ${st.hint ?? st.fault}` : ""
+            const avail = optionAvailability(record.descriptor, bookPanel?.metaAvailability?.())
             return { id: record.id, name: record.descriptor.name || record.id, meta: `${record.descriptor.version} · order book${fault}`,
                 title: `${record.descriptor.name} ${record.descriptor.version} — ${record.descriptor.description ?? ""} · local file ${record.fileName ?? ""}`,
                 checked: record.enabled === true, disabled: false, fault: !!st?.fault,
-                params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
+                params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key], ...(avail[spec.key] ? { unavailable: avail[spec.key] } : {}) })) }
         }),
     ]
     indicatorMenu.render(items, registry.plugins.filter(pluginEnabled).length + [...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).length, importNotice)

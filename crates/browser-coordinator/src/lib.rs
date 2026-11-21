@@ -360,7 +360,10 @@ pub fn approve(descriptor: &Value, params: &Value, strict: bool) -> Result<Value
     if let Some(p) = desc.params.iter().find(|p| out.get(&p.key).is_some_and(|v| unsafe_int(p, v))) {
         return Err(params_err(format!("`{}` must be an integer", p.key)));
     }
-    Ok(serde_json::json!({ "descriptor": desc, "params": out }))
+    // Instrument metadata the approved params need (book plugins); the page
+    // passes it verbatim to `book_plugins` and the option-availability UI.
+    let book_requires = desc.book_requirements(&cvd_indicator_sdk::ParamValues(out.clone()));
+    Ok(serde_json::json!({ "descriptor": desc, "params": out, "book_requires": book_requires }))
 }
 
 pub mod book;

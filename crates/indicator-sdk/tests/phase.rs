@@ -16,7 +16,7 @@ impl Indicator for Probe {
             name: "Probe".into(),
             description: "phase probe".into(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 3, per_tf: Default::default(), periods: vec![] },
+            context: ContextSpec { bars: 3, per_tf: Default::default(), periods: vec![], ..Default::default() },
             params: vec![],
             inputs: vec![InputField::Price],
             outputs: vec![OutputSpec {

@@ -55,6 +55,35 @@ pub struct BookSnapshot {
     pub bids: Vec<[f64; 2]>,
     pub asks: Vec<[f64; 2]>,
     pub coverage: BookCoverage,
+    /// Official exchange price increment of this source's native instrument
+    /// as an exact positive decimal string (e.g. `"0.1"`). Present only when
+    /// the descriptor opted in (`context.book: ["tick_size"]`) and the server
+    /// holds current uniform venue metadata; absent = unknown. Never guessed
+    /// and never derived from observed level spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_size: Option<String>,
+}
+
+/// Exact positive decimal (`digits[.digits]`, no sign/exponent, <= 32 bytes).
+pub fn valid_tick_size(s: &str) -> bool {
+    let (i, f) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    s.len() <= 32
+        && !i.is_empty()
+        && i.bytes().all(|b| b.is_ascii_digit())
+        && f.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        && s.bytes().any(|b| (b'1'..=b'9').contains(&b))
+}
+
+/// Opt-in admission: metadata the descriptor did not declare is refused, so
+/// pre-tick modules (possibly strict decoders) only ever see the old body.
+pub fn check_book_meta(declared: &[crate::model::BookMetaField], b: &BookSnapshot) -> Result<(), PluginError> {
+    if b.tick_size.is_some() && !declared.contains(&crate::model::BookMetaField::TickSize) {
+        return Err(bad("tick_size supplied to an indicator that did not declare it"));
+    }
+    Ok(())
 }
 
 fn bad(m: &str) -> PluginError {
@@ -67,6 +96,10 @@ impl BookSnapshot {
     }
     pub fn best_ask(&self) -> Option<f64> {
         self.asks.first().map(|l| l[0])
+    }
+    /// Numeric tick (after [`Self::check`]); `None` when absent.
+    pub fn tick_size_f64(&self) -> Option<f64> {
+        self.tick_size.as_deref().and_then(|s| s.parse().ok())
     }
 
     /// Canonical admission shared by SDK and browser host.
@@ -102,6 +135,9 @@ impl BookSnapshot {
         }
         if self.exchange_time_ms <= 0 {
             return Err(bad("invalid book time"));
+        }
+        if self.tick_size.as_deref().is_some_and(|t| !valid_tick_size(t)) {
+            return Err(bad("tick_size must be an exact positive decimal"));
         }
         Ok(())
     }

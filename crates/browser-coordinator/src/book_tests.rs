@@ -226,3 +226,102 @@ fn accepted_recoverable_fault_is_basis_bound_and_fatal_stays() {
     let v = view(&mut c, 2_010);
     assert_eq!((v["state"].clone(), v["fault"].clone()), (json!("live"), Value::Null));
 }
+
+// ---------------------------------------------------------------- tick metadata
+
+fn tick_setup() -> Coordinator {
+    let mut c = Coordinator::new();
+    call(&mut c, json!({"cmd":"book_plugins","list":[{"id":"ob","load_key":"k1","requires":["tick_size"]}]}));
+    call(&mut c, json!({"cmd":"book_source","source":"binance/usdm/BTC"}));
+    call(&mut c, json!({"cmd":"book_loaded","plugin":"ob","load_key":"k1"}));
+    c
+}
+fn mframe(c: &mut Coordinator, src: &str, seq: u64, t: i64, meta: Value) -> Value {
+    call(c, json!({"cmd":"book_frame","source":src,"generation":1,"seq":seq,"received_ms":t,"meta":meta}))
+}
+
+/// A plugin whose selected option needs tick metadata is never computed on a
+/// frame lacking it (no fallback result under that option's label); it shows
+/// `unavailable` with the missing field, then computes once metadata arrives.
+#[test]
+fn unmet_tick_requirement_withholds_compute_without_fallback() {
+    let mut c = tick_setup();
+    let r = mframe(&mut c, "binance/usdm/BTC", 10, 1_000, json!([]));
+    assert_eq!(r["admit"], true);
+    assert_eq!(r["actions"], json!([]), "no compute without tick_size");
+    let v = view(&mut c, 1_000);
+    assert_eq!(v["state"], "unavailable");
+    assert_eq!(v["missing"], json!(["tick_size"]));
+    assert_eq!(v["token"], Value::Null);
+    // Old frames without the `meta` key (old JS) are treated as no metadata.
+    let r = call(&mut c, json!({"cmd":"book_frame","source":"binance/usdm/BTC","generation":1,"seq":11,"received_ms":1_050}));
+    assert_eq!(r["actions"], json!([]));
+    let r = mframe(&mut c, "binance/usdm/BTC", 12, 1_100, json!(["tick_size"]));
+    let tok = r["actions"][0]["token"].clone();
+    assert!(tok.is_u64(), "metadata present: compute planned");
+    assert_eq!(done(&mut c, &tok, None)["admit"], true);
+    assert_eq!(view(&mut c, 1_150)["state"], "live");
+    // Metadata withdrawn (tier change judged non-uniform / refresh expired):
+    // the result computed with a tick is withdrawn, not kept as a fallback.
+    mframe(&mut c, "binance/usdm/BTC", 13, 1_200, json!([]));
+    let v = view(&mut c, 1_200);
+    assert_eq!(v["state"], "unavailable");
+    assert_eq!(v["token"], Value::Null);
+}
+
+/// In-flight compute planned with metadata completes after metadata vanished:
+/// fenced, nothing shown.
+#[test]
+fn completion_after_metadata_loss_is_not_shown() {
+    let mut c = tick_setup();
+    let tok = mframe(&mut c, "binance/usdm/BTC", 10, 1_000, json!(["tick_size"]))["actions"][0]["token"].clone();
+    mframe(&mut c, "binance/usdm/BTC", 11, 1_050, json!([]));
+    let r = done(&mut c, &tok, None);
+    assert_eq!(r["admit"], false, "result for a tick the current frame no longer has is not shown");
+    assert_eq!(view(&mut c, 1_060)["state"], "unavailable");
+}
+
+/// Source switch: old-source metadata/frames never satisfy the new source.
+#[test]
+fn source_switch_does_not_reuse_old_metadata() {
+    let mut c = tick_setup();
+    let tok = mframe(&mut c, "binance/usdm/BTC", 10, 1_000, json!(["tick_size"]))["actions"][0]["token"].clone();
+    call(&mut c, json!({"cmd":"book_source","source":"coinbase/spot/BTC"}));
+    // Delayed old-source frame with metadata: fenced by source.
+    assert_eq!(mframe(&mut c, "binance/usdm/BTC", 11, 1_100, json!(["tick_size"]))["admit"], false);
+    assert_eq!(done(&mut c, &tok, None)["admit"], false, "old-source completion fenced");
+    let r = mframe(&mut c, "coinbase/spot/BTC", 1, 1_200, json!([]));
+    assert_eq!(r["actions"], json!([]));
+    assert_eq!(view(&mut c, 1_200)["state"], "unavailable");
+}
+
+/// Plugins with no requirement (old modules / raw option) are unaffected.
+#[test]
+fn no_requirement_is_unaffected_by_missing_metadata() {
+    let mut c = setup();
+    let r = mframe(&mut c, "binance/usdm/BTC", 10, 1_000, json!([]));
+    assert!(r["actions"][0]["token"].is_u64());
+}
+
+#[test]
+fn malformed_requirement_lists_are_rejected() {
+    let mut c = Coordinator::new();
+    assert!(dispatch(&mut c, &json!({"cmd":"book_plugins","list":[{"id":"ob","load_key":"k","requires":"tick_size"}]})).is_err());
+    call(&mut c, json!({"cmd":"book_plugins","list":[{"id":"ob","load_key":"k"}]}));
+    call(&mut c, json!({"cmd":"book_source","source":"s"}));
+    assert!(dispatch(&mut c, &json!({"cmd":"book_frame","source":"s","generation":1,"seq":1,"received_ms":1,"meta":[1]})).is_err());
+}
+
+/// `approve` derives the requirement from descriptor + approved params.
+#[test]
+fn approve_reports_book_requirements() {
+    let d = json!({"id":"t","version":"1","name":"t","abi":1,
+        "context":{"bars":0,"book":["tick_size"],"book_requires":{"group":{"5_ticks":["tick_size"]}}},
+        "params":[{"key":"group","type":"choice","default":"5_ticks","options":["raw","5_ticks"]}],
+        "inputs":["order_book"],"outputs":[{"key":"o","pane":"separate","type":"price_levels"}],"live":false});
+    assert_eq!(crate::approve(&d, &json!({}), false).unwrap()["book_requires"], json!(["tick_size"]));
+    assert_eq!(crate::approve(&d, &json!({"group":"raw"}), true).unwrap()["book_requires"], json!([]));
+    // Lenient restore keeps a configured 5_ticks (never rewritten to a fallback).
+    let a = crate::approve(&d, &json!({"group":"5_ticks"}), false).unwrap();
+    assert_eq!(a["params"]["group"], "5_ticks");
+}

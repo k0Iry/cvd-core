@@ -191,6 +191,25 @@ pub struct ContextSpec {
     /// empty = the host sends no `periods` and performs no extra lookups.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub periods: Vec<PeriodKind>,
+    /// Opt-in instrument metadata projected into `OP_BOOK` snapshots (book
+    /// descriptors only). Absent / empty = the host sends the exact pre-tick
+    /// [`crate::book::BookSnapshot`] body (old strict decoders stay valid).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub book: Vec<BookMetaField>,
+    /// Choice options that need instrument metadata: param key -> option ->
+    /// fields (each declared in `book`). The host never computes with a
+    /// selected option whose metadata the current source lacks; the UI shows
+    /// it disabled with a reason and the configured value is kept.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub book_requires: BTreeMap<String, BTreeMap<String, Vec<BookMetaField>>>,
+}
+
+/// Instrument metadata a book plugin may opt into (`context.book`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum BookMetaField {
+    /// Official exchange price increment ([`crate::book::BookSnapshot::tick_size`]).
+    TickSize,
 }
 
 /// Calendar period whose boundary reference the host can supply.
@@ -755,12 +774,48 @@ impl Descriptor {
         if self.context.max_bars() > MAX_CONTEXT_BARS {
             return Err(PluginError::new(codes::INCOMPATIBLE, "declared context exceeds host maximum"));
         }
+        let mut bk = self.context.book.clone();
+        bk.sort();
+        bk.dedup();
+        if bk.len() != self.context.book.len() || (!bk.is_empty() && !self.is_book()) {
+            return Err(PluginError::new(codes::INCOMPATIBLE, "duplicate book metadata or book metadata on a bar descriptor"));
+        }
         let mut pkeys = std::collections::BTreeSet::new();
         for p in &self.params {
             if !pkeys.insert(p.key.as_str()) {
                 return Err(PluginError::new(codes::INCOMPATIBLE, "duplicate parameter key"));
             }
         }
+        for (key, by_opt) in &self.context.book_requires {
+            let options = self.params.iter().find_map(|p| match &p.kind {
+                ParamKind::Choice { options, .. } if &p.key == key => Some(options),
+                _ => None,
+            });
+            let ok = options.is_some_and(|o| {
+                by_opt.iter().all(|(opt, f)| {
+                    o.contains(opt) && !f.is_empty() && f.iter().all(|x| self.context.book.contains(x))
+                })
+            });
+            if !ok {
+                return Err(PluginError::new(
+                    codes::INCOMPATIBLE,
+                    "book_requires must name a choice option and declared context.book metadata",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Instrument metadata the resolved parameters need (sorted, deduped).
+    pub fn book_requirements(&self, params: &ParamValues) -> Vec<BookMetaField> {
+        let mut out = Vec::new();
+        for (key, by_opt) in &self.context.book_requires {
+            if let Some(f) = params.choice(key).and_then(|o| by_opt.get(o)) {
+                out.extend(f.iter().copied());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 }

@@ -1,0 +1,1 @@
+{"symbols": [{"symbol": "ETHUSDC", "filters": [{"filterType": "PRICE_FILTER", "minPrice": "0.01000000", "maxPrice": "1000000.00000000", "tickSize": "0.01000000"}]}]}

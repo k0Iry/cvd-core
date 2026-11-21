@@ -11,7 +11,7 @@ impl<const DECL: bool> Indicator for P<DECL> {
     fn descriptor() -> Descriptor {
         Descriptor {
             id: "p".into(), version: "1.0.0".into(), name: "P".into(), description: String::new(), abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: if DECL { vec![PeriodKind::UtcWeek] } else { vec![] } },
+            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: if DECL { vec![PeriodKind::UtcWeek] } else { vec![] }, ..Default::default() },
             params: vec![], inputs: vec![InputField::Cvd],
             outputs: vec![OutputSpec { key: "x".into(), label: "X".into(), pane: Pane::Separate, pane_group: None, colors: vec![], widths: vec![], readout_only: false, kind: OutputKind::Line }],
             live: true,

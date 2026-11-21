@@ -18,7 +18,7 @@ impl Indicator for Stateful {
             name: "Stateful fixture".into(),
             description: String::new(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: vec![] },
+            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: vec![], ..Default::default() },
             params: vec![],
             inputs: vec![InputField::Price],
             outputs: vec![OutputSpec {

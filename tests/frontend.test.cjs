@@ -114,7 +114,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../static/j
 test('changed frontend modules share one coherent import version', () => {
     const html = fs.readFileSync(require('node:path').join(__dirname, '../static/index.html'), 'utf8')
     const versions = new Set([...html.matchAll(/\.js\?v=([\w-]+)/g), ...source.matchAll(/\?v=([\w-]+)/g)].map(m => m[1]))
-    assert.deepEqual([...versions], ['local-wasm-18'])
+    assert.deepEqual([...versions], ['local-wasm-19'])
 })
 
 test('charts keep LWC 5.1 series stacking on hover (5.2+ default is true)', () => {
@@ -885,4 +885,41 @@ test('chart-only (book=false) catalog source opens no Book socket through the re
     assert.deepEqual(await run(), { sockets: [], state: 'unsupported' })
     SOURCE_BOOK['binance:usdm:BTC'] = true
     assert.equal((await run()).sockets.length, 1, 'positive control opens one socket')
+})
+
+test('open Params form: metadata change updates only choice-option availability in place (value, unsaved edit, nodes kept)', () => {
+    const from = source.indexOf('function createIndicatorMenu'), fn = source.slice(from, source.indexOf('\n}\n', from) + 3)
+    const all = []
+    const el = tag => {
+        const e = { tagName: tag, className: '', attrs: {}, children: [], dataset: {}, style: {}, hidden: false,
+            setAttribute(k, v) { this.attrs[k] = String(v) }, getAttribute(k) { return this.attrs[k] ?? null },
+            append(...c) { this.children.push(...c) }, replaceChildren(...c) { this.children = c; this.replaced = (this.replaced ?? 0) + 1 },
+            addEventListener() {}, querySelector() { return null }, querySelectorAll() { return [] },
+            click() {}, focus() {}, contains() { return false }, getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } } }
+        all.push(e); return e
+    }
+    const ctx = { document: { createElement: el, addEventListener() {}, querySelectorAll() { return [] } }, window: {} }
+    vm.createContext(ctx)
+    vm.runInContext(`${fn}; this.createIndicatorMenu = createIndicatorMenu`, ctx)
+    const menu = ctx.createIndicatorMenu({ container: el('div'), popup: Object.assign(el('div'), { id: 'm' }), onToggle() {}, onImport() {}, onUninstall() {}, onParams() {} })
+    const spec = { key: 'ticks', label: 'Tick group', type: 'choice', options: ['off', '1', '5', '10'] }
+    const item = unavailable => ({ id: 'ob', name: 'Book', meta: '', title: 't', checked: true, disabled: false, fault: false,
+        params: [{ ...spec, value: '5', ...(unavailable ? { unavailable } : {}) }, { key: 'rows', type: 'int', min: 1, max: 50, value: 20 }] })
+    menu.render([item(null)], 1)
+    const btn = all.find(e => e.dataset.action === 'params'); btn.onclick({})
+    const panel = all.find(e => /plugin-menu-params/.test(e.className)); assert.equal(panel.hidden, false)
+    const sel = all.find(e => e.tagName === 'select' && e.dataset.param === 'ticks'), num = all.find(e => e.dataset.param === 'rows')
+    assert.equal(sel.value, '5'); assert.ok(sel.children.every(o => !o.disabled))
+    sel.value = '10'; num.value = '33'                                      // unsaved edits
+    const builds = panel.replaced, kids = panel.children
+    const why = 'tick size loading…'
+    menu.render([item({ 1: why, 5: why, 10: why })], 1)                    // source switched: loading
+    assert.equal(panel.replaced, builds, 'no form rebuild'); assert.equal(panel.children, kids)
+    assert.equal(sel.value, '10'); assert.equal(num.value, '33')
+    for (const o of sel.children) assert.equal(!!o.disabled, o.value !== 'off', o.value)
+    assert.equal(sel.children.find(o => o.value === '5').title, why)
+    assert.match(sel.children.find(o => o.value === '5').textContent, /loading/)
+    menu.render([item(null)], 1)                                            // metadata recovered
+    assert.ok(sel.children.every(o => !o.disabled && !o.title && o.textContent === o.value && !('unavailable' in o.dataset)))
+    assert.equal(sel.value, '10'); assert.equal(panel.replaced, builds)
 })

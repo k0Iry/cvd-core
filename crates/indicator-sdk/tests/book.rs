@@ -40,6 +40,7 @@ pub fn snapshot() -> BookSnapshot {
         bids: vec![[100.0, 1.0], [99.0, 2.0]],
         asks: vec![[101.0, 3.0], [102.0, 4.0]],
         coverage: BookCoverage { bid_floor: 99.0, ask_ceiling: 102.0 },
+        tick_size: None,
     }
 }
 

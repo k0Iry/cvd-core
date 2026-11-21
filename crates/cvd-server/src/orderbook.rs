@@ -26,6 +26,10 @@ use tokio::time::{Duration, Instant};
 
 use crate::types::{Exchange, Market, Symbol};
 
+#[path = "orderbook_meta.rs"]
+pub mod meta;
+use meta::{MetaCache, TickState};
+
 /// Fixed-point price unit (1e-8) so book keys are exact decimal identities.
 const PRICE_SCALE: i64 = 100_000_000;
 /// Hard per-side bound inside coverage; exceeding it resyncs (never trims).
@@ -704,6 +708,19 @@ fn frame(
     book: Option<&BookSync>,
     reason: Option<&str>,
 ) -> BookFrame {
+    frame_with(key, status, generation, book, reason, &TickState::Loading)
+}
+
+/// Frame including the source's current instrument metadata state. The tick
+/// is only transmitted on live frames and only when available.
+fn frame_with(
+    key: BookKey,
+    status: BookStatus,
+    generation: u64,
+    book: Option<&BookSync>,
+    reason: Option<&str>,
+    tick: &TickState,
+) -> BookFrame {
     let inst = instrument(key).expect("supported symbol");
     let publish = key.venue().publish_levels();
     let (bids, asks, seq, t, cov, maintained) = match (status, book) {
@@ -727,7 +744,7 @@ fn frame(
         // Non-live frames withdraw all levels: nothing old is ever shown as live.
         _ => (Vec::new(), Vec::new(), 0, 0, None, None),
     };
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "type": "book",
         "status": status.as_str(),
         "reason": reason,
@@ -749,9 +766,12 @@ fn frame(
         "asks": asks,
         "coverage": cov,
         "maintained_coverage": maintained,
-    })
-    .to_string();
-    BookFrame { status, generation, json }
+        "tick_size_state": tick.as_str(),
+    });
+    if let (BookStatus::Live, Some(t)) = (status, tick.tick()) {
+        json["tick_size"] = serde_json::Value::String(t.to_string());
+    }
+    BookFrame { status, generation, json: json.to_string() }
 }
 
 // ------------------------------------------------------------------ feed
@@ -770,6 +790,15 @@ pub trait BookFeed: Send + Sync + 'static {
         key: BookKey,
         native_symbol: &str,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>>;
+    /// Raw venue instrument-metadata body for the exact native instrument
+    /// (see [`meta::meta_url`]). Default: none (metadata unavailable).
+    fn instrument(
+        &self,
+        _key: BookKey,
+        _native_symbol: &str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
+        Box::pin(async { bail!("no_instrument_meta") })
+    }
 }
 
 pub struct BinanceFeed {
@@ -840,17 +869,33 @@ impl BookFeed for BinanceFeed {
         let url = format!("{base}?symbol={}&limit={limit}", native_symbol.to_ascii_uppercase());
         Box::pin(async move { read_snapshot_body(self.http.get(url).send().await?).await })
     }
+    fn instrument(
+        &self,
+        key: BookKey,
+        native_symbol: &str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
+        let url = meta::meta_url(key, native_symbol);
+        Box::pin(async move { read_body(self.http.get(url).send().await?, meta::META_MAX_BYTES).await })
+    }
 }
 
 /// Production REST body reader: status check, then a chunked read with a hard
 /// cap. Content-Length (absent, chunked or wrong) is never trusted.
 pub(crate) async fn read_snapshot_body(mut r: reqwest::Response) -> Result<String> {
+    read_body_inner(&mut r, MAX_SNAPSHOT_BYTES).await
+}
+
+pub(crate) async fn read_body(mut r: reqwest::Response, cap: usize) -> Result<String> {
+    read_body_inner(&mut r, cap).await
+}
+
+async fn read_body_inner(r: &mut reqwest::Response, cap: usize) -> Result<String> {
     if !r.status().is_success() {
         bail!("snapshot http {}", r.status().as_u16());
     }
     let mut body = Vec::new();
     while let Some(c) = r.chunk().await? {
-        if body.len() + c.len() > MAX_SNAPSHOT_BYTES {
+        if body.len() + c.len() > cap {
             bail!("oversized_input");
         }
         body.extend_from_slice(&c);
@@ -864,6 +909,7 @@ struct Entry {
     tx: watch::Sender<Arc<BookFrame>>,
     subs: usize,
     task: tokio::task::JoinHandle<()>,
+    meta_task: tokio::task::JoinHandle<()>,
 }
 
 pub struct BookHub {
@@ -872,6 +918,8 @@ pub struct BookHub {
     /// Per-symbol last snapshot start; outlives tasks so demand churn cannot
     /// bypass the snapshot budget.
     budget: Arc<Mutex<HashMap<BookKey, Instant>>>,
+    /// Per-key last successful instrument metadata (bounds REST under churn).
+    meta_cache: MetaCache,
 }
 
 /// Subscriber demand; dropping the last one stops the symbol's task.
@@ -888,6 +936,7 @@ impl Drop for BookSubscription {
             e.subs -= 1;
             if e.subs == 0 {
                 e.task.abort();
+                e.meta_task.abort();
                 m.remove(&self.symbol);
             }
         }
@@ -896,7 +945,12 @@ impl Drop for BookSubscription {
 
 impl BookHub {
     pub fn new(feed: Arc<dyn BookFeed>) -> Arc<Self> {
-        Arc::new(Self { feed, entries: Mutex::new(HashMap::new()), budget: Arc::new(Mutex::new(HashMap::new())) })
+        Arc::new(Self {
+            feed,
+            entries: Mutex::new(HashMap::new()),
+            budget: Arc::new(Mutex::new(HashMap::new())),
+            meta_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn active(&self) -> Vec<(BookKey, usize)> {
@@ -907,8 +961,13 @@ impl BookHub {
         let mut m = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let e = m.entry(symbol).or_insert_with(|| {
             let (tx, _) = watch::channel(Arc::new(frame(symbol, BookStatus::Syncing, 0, None, None)));
-            let task = tokio::spawn(run_symbol(self.feed.clone(), symbol, tx.clone(), self.budget.clone()));
-            Entry { tx, subs: 0, task }
+            // Fresh per-subscription metadata channel: starts `loading`, is
+            // written only by this key's refresh task.
+            let (mtx, mrx) = watch::channel(TickState::Loading);
+            let native = instrument(symbol).expect("supported").native_symbol;
+            let meta_task = tokio::spawn(meta::run_meta(self.feed.clone(), symbol, native, mtx, self.meta_cache.clone()));
+            let task = tokio::spawn(run_symbol(self.feed.clone(), symbol, tx.clone(), self.budget.clone(), mrx));
+            Entry { tx, subs: 0, task, meta_task }
         });
         e.subs += 1;
         let rx = e.tx.subscribe();
@@ -947,15 +1006,18 @@ async fn run_symbol(
     symbol: BookKey,
     tx: watch::Sender<Arc<BookFrame>>,
     budget: Arc<Mutex<HashMap<BookKey, Instant>>>,
+    meta: watch::Receiver<TickState>,
 ) {
     let native = instrument(symbol).expect("supported").native_symbol;
     let mut generation = 0u64;
     let mut attempt = 0u32;
     loop {
         generation += 1;
-        tx.send_replace(Arc::new(frame(symbol, BookStatus::Syncing, generation, None, None)));
-        let (reason, live_for) = run_generation(&*feed, symbol, native, generation, &tx, &budget).await;
-        tx.send_replace(Arc::new(frame(symbol, BookStatus::Stale, generation, None, Some(&reason))));
+        let tick = meta.borrow().clone();
+        tx.send_replace(Arc::new(frame_with(symbol, BookStatus::Syncing, generation, None, None, &tick)));
+        let (reason, live_for) = run_generation(&*feed, symbol, native, generation, &tx, &budget, &meta).await;
+        let tick = meta.borrow().clone();
+        tx.send_replace(Arc::new(frame_with(symbol, BookStatus::Stale, generation, None, Some(&reason), &tick)));
         // Retry history resets only after a sustained healthy generation.
         if live_for >= HEALTHY_RESET {
             attempt = 0;
@@ -1074,6 +1136,7 @@ async fn run_generation(
     generation: u64,
     tx: &watch::Sender<Arc<BookFrame>>,
     budget: &Mutex<HashMap<BookKey, Instant>>,
+    meta: &watch::Receiver<TickState>,
 ) -> (String, Duration) {
     let none = Duration::ZERO;
     let mut stream = match tokio::time::timeout(CONNECT_DEADLINE, feed.connect(symbol, native)).await {
@@ -1134,7 +1197,9 @@ async fn run_generation(
             if !book.covered_ok() {
                 return ("coverage_exhausted".into(), live_for(live_since));
             }
-            tx.send_replace(Arc::new(frame(symbol, BookStatus::Live, generation, Some(&book), None)));
+            // Metadata is read (never fetched) per publish.
+            let tick = meta.borrow().clone();
+            tx.send_replace(Arc::new(frame_with(symbol, BookStatus::Live, generation, Some(&book), None, &tick)));
             last_publish = Some(Instant::now());
             live_since.get_or_insert_with(Instant::now);
             dirty = false;
