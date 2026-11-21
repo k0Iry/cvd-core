@@ -31,7 +31,7 @@ impl Indicator for Cvd {
             name: "TEST-ONLY CVD alias fixture".into(),
             description: "Established cumulative taker quote delta from the host (projection, not recomputed)".into(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 0, per_tf: Default::default() },
+            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: vec![] },
             params: vec![],
             inputs: vec![InputField::Cvd, InputField::AggregateCvd],
             outputs: vec![OutputSpec {
@@ -149,6 +149,7 @@ impl Indicator for Flow {
             context: ContextSpec {
                 bars: CONTEXT_BARS,
                 per_tf: Default::default(),
+                periods: vec![],
             },
             params: vec![],
             inputs: vec![

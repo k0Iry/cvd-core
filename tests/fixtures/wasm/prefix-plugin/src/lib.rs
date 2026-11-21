@@ -23,7 +23,7 @@ impl Indicator for Prefix {
             name: "Prefix fixture".into(),
             description: "public window-origin-sensitive test fixture".into(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: CONTEXT, per_tf: Default::default() },
+            context: ContextSpec { bars: CONTEXT, per_tf: Default::default(), periods: vec![] },
             params: vec![ParamSpec {
                 key: "scale".into(),
                 label: "Scale".into(),

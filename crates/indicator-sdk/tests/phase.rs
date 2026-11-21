@@ -16,7 +16,7 @@ impl Indicator for Probe {
             name: "Probe".into(),
             description: "phase probe".into(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 3, per_tf: Default::default() },
+            context: ContextSpec { bars: 3, per_tf: Default::default(), periods: vec![] },
             params: vec![],
             inputs: vec![InputField::Price],
             outputs: vec![OutputSpec {
@@ -53,23 +53,24 @@ fn phase_is_explicit_per_operation() {
     let mut a = Instance::<Probe>::create(b"{}").unwrap();
     let bars: Vec<_> = (1..=10).map(bar).collect();
     let h =
-        a.history(&HistoryRequest { scope: scope.clone(), revision: 1, output_from: 3, bars: bars.clone() }).unwrap();
+        a.history(&HistoryRequest { scope: scope.clone(), revision: 1, output_from: 3, bars: bars.clone(), periods: None }).unwrap();
     assert_eq!(h.times, (4..=10).collect::<Vec<_>>());
     // A second history call is still History, not "live" by call count.
-    a.history(&HistoryRequest { scope: scope.clone(), revision: 1, output_from: 0, bars: bars[..2].to_vec() }).unwrap();
-    let i = a.live_init(LiveInit { scope: scope.clone(), revision: 2, bars: bars.clone() }).unwrap();
+    a.history(&HistoryRequest { scope: scope.clone(), revision: 1, output_from: 0, bars: bars[..2].to_vec(), periods: None }).unwrap();
+    let i = a.live_init(LiveInit { scope: scope.clone(), revision: 2, bars: bars.clone(), periods: None }).unwrap();
     assert_eq!(i.times, vec![10]);
     let u = a
         .live_update(LiveUpdate {
             revision: 2,
             seq: 1,
             ops: vec![LiveOp::Replace { bar: bar(10) }, LiveOp::Append { bar: bar(11) }],
+            periods: None,
         })
         .unwrap();
     assert_eq!(u.times, vec![10, 11]);
     // Fresh instance whose first call is LIVE_INIT reports LiveInit, not History.
     let mut b = Instance::<Probe>::create(b"{}").unwrap();
-    b.live_init(LiveInit { scope, revision: 1, bars }).unwrap();
+    b.live_init(LiveInit { scope, revision: 1, bars, periods: None }).unwrap();
     let seen = SEEN.lock().unwrap().clone();
     assert_eq!(
         seen,

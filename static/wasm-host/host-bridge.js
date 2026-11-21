@@ -261,6 +261,8 @@ export async function createCoordinator(bytes) {
         clearFault: plugin => call({ cmd: "clear_fault", plugin }),
         demand: d => call({ cmd: "demand", ...d }),
         superseded: plugin => call({ cmd: "superseded", plugin }),
+        // Broker response for an opt-in period boundary lookup (page or null).
+        periodDone: (plugin, token, page) => call({ cmd: "period_done", plugin, token, page: page ?? null }),
         next: plugin => call({ cmd: "next", plugin }),
         done: (plugin, token, error = null, descriptor = undefined) => call({ cmd: "done", plugin, token, ...(error ? { error } : {}), ...(descriptor !== undefined ? { descriptor } : {}) }),
         // Successful compute: the output frame crosses once, merged in Rust.
@@ -297,7 +299,11 @@ export async function createCoordinator(bytes) {
 
 const SLICE = 8
 
-export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid, onView, log = () => {}, schedule = f => setTimeout(f, 0) }) {
+// Period lookup retry backoff (per key): an unavailable lookup is answered
+// locally (no network) until the cooldown passes, even if demands arrive fast.
+const PERIOD_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000]
+
+export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid, onView, fetchPeriod = null, log = () => {}, schedule = f => setTimeout(f, 0), now = () => Date.now() }) {
     const io = new Map()          // id -> { bytes, params } (Worker inputs only)
     const running = new Set()
     const busy = new Map()        // id -> instance with a Worker call in flight (this driver only)
@@ -310,6 +316,44 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     // latest demand. Active-page deadlines are unchanged.
     let suspended = false
     let sent = null               // {scopeKey, historyRevision, len} of the last accepted demand
+    // Opt-in period lookups (see coordinator `period` act). One shared request
+    // per (scope, history basis, time) across plugins (no stampede); aborted
+    // when that basis becomes obsolete (scope/history change, suspend, no
+    // plugins). `fetchPeriod(scope, time, signal)` resolves an admitted page
+    // or `{unavailable}` and is itself time-bounded (body read included).
+    const periodFlights = new Map()   // key -> { basis, ctl, promise }
+    const periodCool = new Map()      // key -> { until, n }
+    const periodBasis = (scopeKey, hrev) => `${scopeKey}\u0000${hrev}`
+    function abortPeriods(keep = null) {
+        for (const [k, f] of periodFlights) if (f.basis !== keep) { f.ctl.abort(); periodFlights.delete(k) }
+        for (const k of periodCool.keys()) if (keep === null || !k.startsWith(keep + "\u0000")) periodCool.delete(k)
+    }
+    function periodLookup(a) {
+        const basis = periodBasis(a.scope_key, a.history_revision)
+        const key = `${basis}\u0000${a.time}`
+        const cool = periodCool.get(key)
+        if (cool && now() < cool.until) return Promise.resolve({ unavailable: "backoff" })
+        let f = periodFlights.get(key)
+        if (!f) {
+            const ctl = new AbortController()
+            const promise = (async () => {
+                let page
+                try { page = await fetchPeriod(a.scope, a.time, ctl.signal) }
+                catch (_) { page = ctl.signal.aborted ? { aborted: true } : { unavailable: "error" } }
+                if (ctl.signal.aborted) page = { aborted: true }
+                if (periodFlights.get(key)?.ctl === ctl) periodFlights.delete(key)
+                if (page?.aborted) return page
+                if (!page || page.unavailable !== undefined) {
+                    const n = Math.min((periodCool.get(key)?.n ?? -1) + 1, PERIOD_BACKOFF_MS.length - 1)
+                    periodCool.set(key, { until: now() + PERIOD_BACKOFF_MS[n], n })
+                } else periodCool.delete(key)
+                return page ?? { unavailable: "empty" }
+            })()
+            f = { basis, ctl, promise }
+            periodFlights.set(key, f)
+        }
+        return f.promise
+    }
 
     const wantOf = w => ({ scopeKey: w.scope_key, revision: w.revision, historyRevision: w.history_revision, mode: w.mode })
     // Deliver every event; a callback exception never interrupts the rest
@@ -352,6 +396,15 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
                 if (a.act === "idle") break
                 if (a.act === "again") continue
                 let r
+                if (a.act === "period") {
+                    // Exact scoped canonical bar at period start - 1 (Rust validates).
+                    const page = fetchPeriod ? await periodLookup(a) : { unavailable: "no_fetch" }
+                    r = coord.periodDone(id, a.token, page)
+                    const fp = emit(r.events)
+                    if (fp) { presentationFailed(fp); break }
+                    if (!r.more) break
+                    continue
+                }
                 busy.set(id, a.inst)
                 if (a.act === "load") {
                     const p = io.get(id)
@@ -376,6 +429,7 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     function suspend() {
         if (suspended) return
         suspended = true
+        abortPeriods()
         for (const [id, inst] of [...busy]) {
             log("local plugin in-flight call cancelled (page hidden)", id, "suspended")
             try { host.disable(inst) } catch (_) {}
@@ -389,6 +443,7 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
 
     function setPlugins(list) {
         for (const id of [...io.keys()]) if (!list.some(p => p.id === id)) io.delete(id)
+        if (!list.length) abortPeriods()
         for (const p of list) io.set(p.id, { bytes: p.bytes, params: p.params })
         const f = emit(coord.plugins(list.map(p => ({ id: p.id, load_key: p.loadKey }))).events)
         if (f) presentationFailed(f)
@@ -409,6 +464,9 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
             older_ranges: (next.olderRanges ?? []).map(r => ({ from_index: r.fromIndex, to_index: r.toIndex, from: r.from, to: r.to })),
             invalid_times: next.invalidTimes ?? [] }
         const prior = sent, bars = next.bars
+        // A lookup of another scope/history basis is obsolete: abort it so the
+        // plugin's driver is not held behind it (same-basis ticks keep it).
+        abortPeriods(periodBasis(next.scopeKey, next.historyRevision))
         sent = null   // uncertain until a demand is accepted: a throw below forces full next time
         let r = null
         if (next.stablePrefix === true && prior && prior.scopeKey === next.scopeKey &&

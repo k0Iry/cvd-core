@@ -36,6 +36,9 @@ pub struct ComputeContext<'a> {
     pub context_bars: usize,
     /// Operation that triggered this computation.
     pub phase: ComputePhase,
+    /// Host boundary references (only for descriptors declaring
+    /// `context.periods`; empty otherwise). Covers every output bar's period.
+    pub periods: &'a [PeriodBaseline],
 }
 
 /// Columns for `bars[output_from..]`, keyed by descriptor output key.
@@ -84,13 +87,17 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
         revision: u64,
         bars: &[InputBar],
         from: usize,
+        periods: Option<&[PeriodBaseline]>,
     ) -> Result<Output, PluginError> {
+        let out_times: Vec<i64> = bars[from..].iter().map(|b| b.time).collect();
+        check_periods(&self.desc.context.periods, &scope.tf, periods, &out_times)?;
         let ctx = ComputeContext {
             scope,
             revision,
             params: &self.params,
             context_bars: self.desc.context.bars_for(&scope.tf) as usize,
             phase,
+            periods: periods.unwrap_or(&[]),
         };
         let series = self.inner.compute(BarsInput { ctx: &ctx, bars, output_from: from })?;
         let out = Output { times: bars[from..].iter().map(|b| b.time).collect(), series };
@@ -103,7 +110,7 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
             return Err(PluginError::invalid_input("output_from beyond bars"));
         }
         check_bars(&req.bars)?;
-        self.run(ComputePhase::History, &req.scope, req.revision, &req.bars, req.output_from)
+        self.run(ComputePhase::History, &req.scope, req.revision, &req.bars, req.output_from, req.periods.as_deref())
     }
 
     pub fn live_init(&mut self, init: LiveInit) -> Result<Output, PluginError> {
@@ -117,7 +124,7 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
             window.drain(..window.len() - cap);
         }
         let from = window.len().saturating_sub(1);
-        let out = self.run(ComputePhase::LiveInit, &init.scope, init.revision, &window, from)?;
+        let out = self.run(ComputePhase::LiveInit, &init.scope, init.revision, &window, from, init.periods.as_deref())?;
         self.live = Some(LiveState { scope: init.scope, revision: init.revision, seq: 0, window, cap });
         Ok(out)
     }
@@ -170,7 +177,7 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
         };
         let scope = st.scope.clone();
         let revision = st.revision;
-        let out = self.run(ComputePhase::LiveUpdate, &scope, revision, &window, from)?;
+        let out = self.run(ComputePhase::LiveUpdate, &scope, revision, &window, from, upd.periods.as_deref())?;
         let st = self.live.as_mut().expect("live state");
         st.window = window;
         st.seq = upd.seq;

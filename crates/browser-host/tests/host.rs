@@ -83,7 +83,7 @@ fn session_validates_outputs_and_lifecycle() {
 
     let (mut s, mut g) = sample_flow();
     let body =
-        serde_json::to_vec(&HistoryRequest { scope: scope(), revision: 1, output_from: 2, bars: bars(6) }).unwrap();
+        serde_json::to_vec(&HistoryRequest { scope: scope(), revision: 1, output_from: 2, bars: bars(6), periods: None }).unwrap();
     s.begin(OP_HISTORY, &body).unwrap();
     assert_eq!(s.begin(OP_HISTORY, &body).unwrap_err().code, "lifecycle", "one call in flight");
     let st = g.invoke(OP_HISTORY, &body);
@@ -108,7 +108,7 @@ fn session_validates_outputs_and_lifecycle() {
 #[test]
 fn live_axes_follow_window() {
     let (mut s, mut g) = sample_flow();
-    let init = serde_json::to_vec(&LiveInit { scope: scope(), revision: 3, bars: bars(5) }).unwrap();
+    let init = serde_json::to_vec(&LiveInit { scope: scope(), revision: 3, bars: bars(5), periods: None }).unwrap();
     s.begin(OP_LIVE_INIT, &init).unwrap();
     let st = g.invoke(OP_LIVE_INIT, &init);
     s.accept_result(st, g.result()).unwrap();
@@ -119,6 +119,7 @@ fn live_axes_follow_window() {
         revision: 3,
         seq: 1,
         ops: vec![LiveOp::Replace { bar: b5 }, LiveOp::Append { bar: b6 }],
+        periods: None,
     })
     .unwrap();
     s.begin(OP_LIVE_UPDATE, &upd).unwrap();
@@ -263,13 +264,13 @@ fn bar(t: i64, v: f64) -> InputBar {
 #[test]
 fn live_mirror_matches_sdk_window_beyond_cap() {
     let (mut s, mut g) = sample_flow();
-    let init = serde_json::to_vec(&LiveInit { scope: scope(), revision: 9, bars: bars(400) }).unwrap();
+    let init = serde_json::to_vec(&LiveInit { scope: scope(), revision: 9, bars: bars(400), periods: None }).unwrap();
     s.begin(OP_LIVE_INIT, &init).unwrap();
     let st = g.invoke(OP_LIVE_INIT, &init);
     s.accept_result(st, g.result()).unwrap();
     let call =
         |s: &mut PluginSession, g: &mut WasmGlue<sample_indicator::SampleChannel>, seq: u64, ops: Vec<LiveOp>| {
-            let b = serde_json::to_vec(&LiveUpdate { revision: 9, seq, ops }).unwrap();
+            let b = serde_json::to_vec(&LiveUpdate { revision: 9, seq, ops, periods: None }).unwrap();
             s.begin(OP_LIVE_UPDATE, &b).map(|_| {
                 let st = g.invoke(OP_LIVE_UPDATE, &b);
                 s.accept_result(st, g.result())
@@ -297,11 +298,11 @@ fn live_mirror_matches_sdk_window_beyond_cap() {
     );
     // bad seq / revision / non-finite input: nonfatal host rejections
     assert_eq!(call(&mut s, &mut g, 305, vec![]).unwrap_err().code, "sequence_gap");
-    let b = serde_json::to_vec(&LiveUpdate { revision: 8, seq: 301, ops: vec![] }).unwrap();
+    let b = serde_json::to_vec(&LiveUpdate { revision: 8, seq: 301, ops: vec![], periods: None }).unwrap();
     assert_eq!(s.begin(OP_LIVE_UPDATE, &b).unwrap_err().code, "stale_revision");
     let mut nan = bar(t + 60, 1.0);
     nan.price_close = f64::NAN;
-    let b = serde_json::to_string(&LiveUpdate { revision: 9, seq: 301, ops: vec![LiveOp::Append { bar: nan }] })
+    let b = serde_json::to_string(&LiveUpdate { revision: 9, seq: 301, ops: vec![LiveOp::Append { bar: nan }], periods: None })
         .unwrap()
         .replace("null", "1e999");
     assert!(s.begin(OP_LIVE_UPDATE, b.as_bytes()).is_err(), "non-finite rejected");

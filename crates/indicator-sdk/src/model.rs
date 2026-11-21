@@ -187,6 +187,114 @@ pub struct ContextSpec {
     /// Per-timeframe overrides keyed by `1m`,`5m`,`15m`,`30m`,`1h`.
     #[serde(default)]
     pub per_tf: BTreeMap<String, u32>,
+    /// Opt-in periodic reference inputs (see [`PeriodBaseline`]). Absent /
+    /// empty = the host sends no `periods` and performs no extra lookups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub periods: Vec<PeriodKind>,
+}
+
+/// Calendar period whose boundary reference the host can supply.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum PeriodKind {
+    /// UTC day, starting 00:00:00.
+    UtcDay,
+    /// UTC ISO week, starting Monday 00:00:00.
+    UtcWeek,
+}
+
+/// Maximum `periods` entries in one request body.
+pub const MAX_PERIODS: usize = 256;
+
+impl PeriodKind {
+    pub const fn seconds(self) -> i64 {
+        match self {
+            PeriodKind::UtcDay => 86_400,
+            PeriodKind::UtcWeek => 604_800,
+        }
+    }
+    /// Start (unix seconds) of the period containing unix second `t`.
+    pub fn start_of(self, t: i64) -> i64 {
+        // 1970-01-05 00:00 UTC is a Monday.
+        let off = if self == PeriodKind::UtcWeek { 4 * 86_400 } else { 0 };
+        (t - off).div_euclid(self.seconds()) * self.seconds() + off
+    }
+}
+
+/// Bar timeframe length in seconds for the canonical scope timeframes.
+pub fn tf_seconds(tf: &str) -> Option<i64> {
+    Some(match tf {
+        "1m" => 60,
+        "5m" => 300,
+        "15m" => 900,
+        "30m" => 1800,
+        "1h" => 3600,
+        _ => return None,
+    })
+}
+
+/// Period start of the canonical bar `time` (last second of its bucket).
+pub fn bar_period_start(kind: PeriodKind, tf_secs: i64, time: i64) -> i64 {
+    kind.start_of(time - tf_secs + 1)
+}
+
+/// Host-supplied boundary reference for one period: `value` is the scope's
+/// established cumulative CVD (source `cvd_usdt`, aggregate `ac`) of the
+/// EXACT canonical bar at `start - 1` of the same scope, or `null` when that
+/// bar is absent, invalid or unavailable. Never inferred from an earlier bar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodBaseline {
+    pub kind: PeriodKind,
+    pub start: i64,
+    /// Required on the wire (explicit `null`), never defaulted.
+    #[serde(deserialize_with = "required_option")]
+    pub value: Option<f64>,
+}
+
+fn required_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    <Option<f64> as Deserialize>::deserialize(d)
+}
+
+/// Admission of a request's `periods` against the descriptor and the output
+/// bars. `None` (field absent) for a periods-declaring descriptor means the
+/// host lacks the capability: rejected, never treated as nulls.
+pub fn check_periods(
+    declared: &[PeriodKind],
+    tf: &str,
+    periods: Option<&[PeriodBaseline]>,
+    out_times: &[i64],
+) -> Result<(), PluginError> {
+    let p = match (declared.is_empty(), periods) {
+        (true, None) => return Ok(()),
+        (true, Some(_)) => return Err(PluginError::invalid_input("periods supplied to an indicator that declares none")),
+        (false, None) => return Err(PluginError::invalid_input("host lacks period baselines")),
+        (false, Some(p)) => p,
+    };
+    if p.len() > MAX_PERIODS {
+        return Err(PluginError::invalid_input("too many periods"));
+    }
+    if p.windows(2).any(|w| (w[0].kind, w[0].start) >= (w[1].kind, w[1].start)) {
+        return Err(PluginError::invalid_input("periods must be strictly sorted by (kind, start)"));
+    }
+    for b in p {
+        if !declared.contains(&b.kind) || b.kind.start_of(b.start) != b.start {
+            return Err(PluginError::invalid_input("undeclared or misaligned period"));
+        }
+        if b.value.is_some_and(|v| !v.is_finite()) {
+            return Err(PluginError::invalid_input("non-finite period baseline"));
+        }
+    }
+    let tfs = tf_seconds(tf).ok_or_else(|| PluginError::invalid_input("periods unsupported for timeframe"))?;
+    for kind in declared {
+        for &t in out_times {
+            let s = bar_period_start(*kind, tfs, t);
+            if p.binary_search_by(|x| (x.kind, x.start).cmp(&(*kind, s))).is_err() {
+                return Err(PluginError::invalid_input("missing period baseline for an output bar"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ContextSpec {
@@ -465,6 +573,10 @@ pub struct HistoryRequest {
     pub revision: u64,
     pub output_from: usize,
     pub bars: Vec<InputBar>,
+    /// Boundary references covering every period of `bars[output_from..]`;
+    /// present only for descriptors declaring `context.periods`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Vec<PeriodBaseline>>,
 }
 
 /// Body of `OP_LIVE_INIT`: bounded warm-up window (oldest first).
@@ -473,6 +585,9 @@ pub struct LiveInit {
     pub scope: Scope,
     pub revision: u64,
     pub bars: Vec<InputBar>,
+    /// As [`HistoryRequest::periods`], covering the output (last) bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Vec<PeriodBaseline>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -492,6 +607,9 @@ pub struct LiveUpdate {
     pub revision: u64,
     pub seq: u64,
     pub ops: Vec<LiveOp>,
+    /// As [`HistoryRequest::periods`], covering the recomputed output bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Vec<PeriodBaseline>>,
 }
 
 // ---------------------------------------------------------------- output
@@ -627,6 +745,12 @@ impl Descriptor {
                     return Err(PluginError::new(codes::INCOMPATIBLE, "segmented_lines layers must be 1..=32"));
                 }
             }
+        }
+        let mut pk = self.context.periods.clone();
+        pk.sort();
+        pk.dedup();
+        if pk.len() != self.context.periods.len() || (!pk.is_empty() && self.is_book()) {
+            return Err(PluginError::new(codes::INCOMPATIBLE, "duplicate periods or periods on a book descriptor"));
         }
         if self.context.max_bars() > MAX_CONTEXT_BARS {
             return Err(PluginError::new(codes::INCOMPATIBLE, "declared context exceeds host maximum"));

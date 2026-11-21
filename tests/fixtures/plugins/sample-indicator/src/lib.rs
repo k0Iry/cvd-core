@@ -33,7 +33,7 @@ impl Indicator for SampleChannel {
             name: "Sample channel".into(),
             description: "SDK example: SMA, high/low channel, delta histogram, rolling extremes".into(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: MAX_LEN as u32, per_tf: Default::default() },
+            context: ContextSpec { bars: MAX_LEN as u32, per_tf: Default::default(), periods: vec![] },
             params: vec![ParamSpec {
                 key: "length".into(),
                 label: "Length".into(),

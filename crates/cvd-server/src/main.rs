@@ -1169,16 +1169,20 @@ pub(crate) async fn install_history(
     let sh = pick_shard(state, exchange, market, symbol);
     {
         let _published = sh.published_for(tf).lock().await;
-        admit_loaded_history(sh, tf, &mut loaded);
         let mut hist = sh.for_tf(tf).0.write().await;
+        admit_loaded_history(sh, tf, &hist, &mut loaded);
         merge_history(&mut hist, loaded);
     }
 }
 
 /// Startup hydration: record invalid rows BEFORE dropping them from the cache.
-fn admit_loaded_history(sh: &Shard, tf: Tf, h: &mut VecDeque<Bar>) {
+/// An in-memory bar at the same time outranks the DB row (merge_history), so
+/// its time is not marked invalid by the stale DB version.
+fn admit_loaded_history(sh: &Shard, tf: Tf, current: &VecDeque<Bar>, h: &mut VecDeque<Bar>) {
     for t in invalid_bar_times(h.iter()) {
-        sh.mark_invalid(tf, t);
+        if !current.iter().any(|b| b.time == t) {
+            sh.mark_invalid(tf, t);
+        }
     }
     h.retain(Bar::is_renderable);
 }
@@ -2103,6 +2107,32 @@ mod tests {
             aggregate_live_cvd(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &current).await,
             120.0
         );
+    }
+
+    /// Startup race (hydrate_all_shards runs after spawn_market_engines): a
+    /// live renderable bucket already in memory outranks a same-time DB row
+    /// that is non-renderable (merge_history precedence). The stale DB row
+    /// must not leave an invalid mark against the kept canonical bar.
+    #[tokio::test]
+    async fn hydration_same_time_db_invalid_vs_memory_valid_follows_memory() {
+        let state = state().await;
+        let (ex, m, s) = (Exchange::Binance, Market::Spot, Symbol::Btc);
+        let sh = pick_shard(&state, ex, m, s);
+        push_publish(&state, ex, m, s, Tf::M1, bar(119, 10.0)).await;
+        let mut db_bad = bar(119, 99.0);
+        db_bad.price_close = f64::NAN;
+        let mut db_bad_other = bar(59, 98.0);
+        db_bad_other.delta_usdt = f64::INFINITY;
+        install_history(&state, ex, m, s, Tf::M1, VecDeque::from(vec![db_bad_other, db_bad])).await;
+        let h: Vec<_> = sh.hist_1m.read().await.iter().map(|b| (b.time, b.cvd_usdt)).collect();
+        assert_eq!(h, vec![(119, 10.0)], "memory bar kept; invalid DB rows dropped");
+        // positive: memory-backed time carries no invalid mark; negative
+        // control: DB-only invalid row (59) is still recorded fail-closed.
+        assert_eq!(sh.invalid_times_for(Tf::M1), vec![59]);
+        // negative control: renderable DB row at same time is also outranked
+        install_history(&state, ex, m, s, Tf::M1, VecDeque::from(vec![bar(119, 77.0)])).await;
+        assert_eq!(sh.hist_1m.read().await.back().map(|b| b.cvd_usdt), Some(10.0));
+        assert_eq!(sh.invalid_times_for(Tf::M1), vec![59]);
     }
 
     /// V1 producer validity (formerly KNOWN-RED). A same-time correction that

@@ -45,6 +45,7 @@ pub fn canonical_request() -> HistoryRequest {
         revision: 42,
         output_from: 10,
         bars,
+        periods: None,
     }
 }
 
@@ -114,7 +115,7 @@ fn live_script() -> serde_json::Value {
         b
     };
     let mut steps = Vec::new();
-    let init = LiveInit { scope: base.scope.clone(), revision: 77, bars: (0..700).map(mk).collect() };
+    let init = LiveInit { scope: base.scope.clone(), revision: 77, bars: (0..700).map(mk).collect(), periods: None };
     let body = serde_json::to_string(&init).unwrap();
     let (st, out) = call(&mut n, OP_LIVE_INIT, body.as_bytes());
     assert_eq!(st, STATUS_OK);
@@ -128,7 +129,7 @@ fn live_script() -> serde_json::Value {
             ops.insert(0, LiveOp::Replace { bar: r });
         }
         next += 1;
-        let body = serde_json::to_string(&LiveUpdate { revision: 77, seq, ops }).unwrap();
+        let body = serde_json::to_string(&LiveUpdate { revision: 77, seq, ops, periods: None }).unwrap();
         let (st, out) = call(&mut n, OP_LIVE_UPDATE, body.as_bytes());
         assert_eq!(st, STATUS_OK, "{out}");
         steps.push(json!({"op": 3, "body": body, "ok": out}));
@@ -136,15 +137,15 @@ fn live_script() -> serde_json::Value {
     // Host-rejected controls (never reach the plugin; state unchanged).
     let trimmed = mk(next - 600); // outside the 565-bar cap
     for (body, code) in [
-        (serde_json::to_string(&LiveUpdate { revision: 77, seq: 153, ops: vec![] }).unwrap(), "sequence_gap"),
-        (serde_json::to_string(&LiveUpdate { revision: 76, seq: 151, ops: vec![] }).unwrap(), "stale_revision"),
+        (serde_json::to_string(&LiveUpdate { revision: 77, seq: 153, ops: vec![], periods: None }).unwrap(), "sequence_gap"),
+        (serde_json::to_string(&LiveUpdate { revision: 76, seq: 151, ops: vec![], periods: None }).unwrap(), "stale_revision"),
         (
-            serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Replace { bar: trimmed }] })
+            serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Replace { bar: trimmed }], periods: None })
                 .unwrap(),
             "invalid_input",
         ),
         (
-            serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Append { bar: mk(next) }] })
+            serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Append { bar: mk(next) }], periods: None })
                 .unwrap()
                 .replacen("\"price_close\":", "\"price_close\":1e999,\"x\":", 1),
             "invalid_input",
@@ -154,7 +155,7 @@ fn live_script() -> serde_json::Value {
     }
     // Recovery with the correct next seq.
     let body =
-        serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Append { bar: mk(next) }] })
+        serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Append { bar: mk(next) }], periods: None })
             .unwrap();
     let (st, out) = call(&mut n, OP_LIVE_UPDATE, body.as_bytes());
     assert_eq!(st, STATUS_OK);
@@ -191,11 +192,11 @@ fn stateful_script() -> serde_json::Value {
     let ha = serde_json::to_string(&a).unwrap();
     let hb = serde_json::to_string(&b).unwrap();
     let init =
-        serde_json::to_string(&LiveInit { scope: a.scope.clone(), revision: 42, bars: a.bars[..60].to_vec() }).unwrap();
+        serde_json::to_string(&LiveInit { scope: a.scope.clone(), revision: 42, bars: a.bars[..60].to_vec(), periods: None }).unwrap();
     let upd = |seq: u64| {
         let mut bar = a.bars[59 + seq as usize].clone();
         bar.price_close += 0.25;
-        serde_json::to_string(&LiveUpdate { revision: 42, seq, ops: vec![LiveOp::Append { bar }] }).unwrap()
+        serde_json::to_string(&LiveUpdate { revision: 42, seq, ops: vec![LiveOp::Append { bar }], periods: None }).unwrap()
     };
     let plan: Vec<(u32, String)> = vec![
         (OP_HISTORY, ha.clone()),

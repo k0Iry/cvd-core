@@ -23,6 +23,12 @@
 use super::*;
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
+use cvd_indicator_sdk::{bar_period_start, tf_seconds, Mode, PeriodBaseline, PeriodKind};
+
+/// Bounded cache of broker-fetched period boundary references.
+const PERIOD_CACHE_CAP: usize = 512;
+/// `(scope_key, history_revision, kind, start)`.
+type PKey = (String, u64, PeriodKind, i64);
 
 const RELOAD_CODES: [&str; 5] = ["superseded", "stale", "replaced", "disabled", "terminated"];
 const NONFATAL_LIVE: [&str; 3] = ["sequence_gap", "stale_revision", "invalid_input"];
@@ -56,6 +62,8 @@ enum Kind {
     History { keep_time: Option<i64>, plan: Value, coverage: String, need_before: usize, range: (Option<i64>, Option<i64>) },
     Older { key: String, plan: Value, coverage: String, need_before: usize, range: (Option<i64>, Option<i64>) },
     Live { op: u32, touched: Vec<i64> },
+    /// Broker lookup of the exact canonical bar at `start - 1`.
+    Period { key: PKey, gen: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +79,8 @@ struct Rt {
     live: bool,
     ctx_bars: usize,
     ctx_per_tf: BTreeMap<String, usize>,
+    /// Declared opt-in periodic reference inputs (descriptor `context.periods`).
+    periods: Vec<PeriodKind>,
     hist: Option<Hist>,
     live_basis: Option<(String, u64)>,
     older_done: BTreeSet<String>,
@@ -86,6 +96,9 @@ struct Rt {
     plans: VecDeque<Value>,
     last_plan: Option<Value>,
     inflight: Option<Token>,
+    /// Demand sequence at which this plugin parked on an UNAVAILABLE period
+    /// lookup: not pending again until a newer demand (no tight retry loop).
+    pwait: Option<u64>,
 }
 
 /// One accepted output column: History/merged values plus the persistent
@@ -106,6 +119,14 @@ impl View {
             (k.clone(), json!({ "set": s.iter().map(|(t, v)| json!([t, v])).collect::<Vec<_>>(), "del": d }))).collect();
         json!({ "clear": self.clear, "drop": self.drop, "cols": cols, "changed": self.changed, "shape": self.shape })
     }
+}
+
+/// Attach `periods` to a request body (only for periods-declaring plugins).
+fn with_periods(body: String, periods: Option<Vec<PeriodBaseline>>) -> String {
+    let Some(p) = periods else { return body };
+    let mut v: Value = serde_json::from_str(&body).expect("planned body is JSON");
+    v["periods"] = json!(p);
+    v.to_string()
 }
 
 /// Value of one output series at `i` (JS `seriesValueAt` semantics):
@@ -134,7 +155,23 @@ pub struct Scheduler {
     next_token: u64,
     demand: Option<Demand>,
     bars: Vec<Value>,
+    /// Fetched boundary references (`None` = authoritative absence/invalid).
+    pcache: BTreeMap<PKey, Option<f64>>,
+    /// Fence generation for in-flight period lookups. A scope change raises
+    /// `pfloor` (every older lookup is obsolete); a canonical invalidation
+    /// only fences the lookups of the invalidated times (`pinv`).
+    pgen: u64,
+    pfloor: u64,
+    pinv: BTreeMap<i64, u64>,
+    /// Retryable (unavailable) lookups -> demand sequence of the failure.
+    /// Never a value: the key is retried on the next accepted demand.
+    pfail: BTreeMap<PKey, u64>,
+    /// Accepted-demand sequence.
+    dseq: u64,
 }
+
+/// Outcome of resolving the periods for a plan.
+enum PNeed { Fetch(PKey), Wait }
 
 fn older_key(d: &Demand, r: &OlderRange) -> String {
     format!("{}|{}|{}|{}|{}", d.scope_key, d.history_revision, r.from, r.to, d.exhausted as u8)
@@ -292,6 +329,11 @@ impl Coordinator {
                 if rt.loaded { supersede.push(json!({ "id": id, "inst": rt.instance })) }
             }
         }
+        if scope_changed {
+            let s = &mut self.sched;
+            s.pcache.clear(); s.pfail.clear(); s.pinv.clear(); s.pgen += 1; s.pfloor = s.pgen;
+        }
+        self.sched.dseq += 1;
         let mut view = View::default();
         if scope_changed && !self.sched.vals.is_empty() { self.sched.vals.clear(); view.clear = true }
         self.sched.demand = Some(d);
@@ -317,6 +359,7 @@ impl Coordinator {
         if self.sched.bars.is_empty() { return true }
         let hrev = if rt.live { d.history_revision } else { d.revision };
         let hist_ok = rt.hist.as_ref().is_some_and(|h| h.scope_key == d.scope_key && h.history_revision == hrev && h.keep_time == self.keep_time(d));
+        if rt.pwait.is_some_and(|q| q == self.sched.dseq) { return true }
         let live_ok = !rt.live || rt.live_basis.as_ref().is_some_and(|(k, r)| *k == d.scope_key && *r == d.revision);
         hist_ok && live_ok && self.pending_older(rt, d).is_none()
     }
@@ -390,6 +433,8 @@ impl Coordinator {
             && (live || match (h.to_time, want_to_time) { (_, None) => true, (None, Some(_)) => false, (Some(a), Some(b)) => a >= b }));
         let want = Self::want_json(&d);
         if !covered {
+            let times = self.times_of(from_idx, to_idx);
+            let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
             match plan_history_checked(&d.scope, d.revision, &self.sched.bars, ctx, from_idx, to_idx, d.exhausted, &d.invalid_times) {
                 Err(e) if e.code == "invalid_window" => {
                     self.reset(id);
@@ -412,13 +457,15 @@ impl Coordinator {
                         "range_from_time": plan.range_from_time, "range_to_time": plan.range_to_time, "coverage": cov });
                     self.sched.runtimes.get_mut(id).unwrap().status(&mut ev, id, "computing", "", json!({ "coverage": cov }));
                     let tok = self.token(id, Kind::History { keep_time, plan: meta, coverage: cov, need_before: plan.need_before, range: (plan.range_from_time, plan.range_to_time) });
-                    return Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": OP_HISTORY, "body": plan.body, "scope_key": d.scope_key, "revision": d.revision, "events": ev }));
+                    return Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": OP_HISTORY, "body": with_periods(plan.body, periods), "scope_key": d.scope_key, "revision": d.revision, "events": ev }));
                 }
             }
         }
         self.sched.runtimes.get_mut(id).unwrap().prune_older(&d);
         if let Some(older) = self.pending_older(&self.sched.runtimes[id], &d) {
             let key = older_key(&d, &older);
+            let times = self.times_of(older.from_index, older.to_index);
+            let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
             match plan_history_checked(&d.scope, d.revision, &self.sched.bars, ctx, older.from_index, older.to_index, d.exhausted, &d.invalid_times) {
                 Err(e) if e.code == "invalid_window" => {
                     let view = self.withdraw(id, &d, Some(older.from), Some(older.to));
@@ -435,13 +482,15 @@ impl Coordinator {
                     let meta = json!({ "trimmed_from": plan.trimmed_from, "input_to": plan.input_to, "output_from": plan.output_from,
                         "range_from_time": plan.range_from_time, "range_to_time": plan.range_to_time, "coverage": cov });
                     let tok = self.token(id, Kind::Older { key, plan: meta, coverage: cov, need_before: plan.need_before, range: (plan.range_from_time, plan.range_to_time) });
-                    return Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": OP_HISTORY, "body": plan.body, "scope_key": d.scope_key, "revision": d.revision, "events": ev }));
+                    return Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": OP_HISTORY, "body": with_periods(plan.body, periods), "scope_key": d.scope_key, "revision": d.revision, "events": ev }));
                 }
             }
         }
         // Live tick: LiveInit or bounded LiveUpdate from the mirrored tail.
         let cap = ctx + 1 + LIVE_REPLACE_SLACK;
         let tail = self.sched.bars[n.saturating_sub(cap)..].to_vec();
+        let times = self.times_of(n.saturating_sub(cap), n);
+        let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
         let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &tail, &d.invalid_times)?;
         if plan.op == 0 && plan.reason == "invalid_window" {
             let view = self.withdraw(id, &d, plan.touched.first().copied(), None);
@@ -463,7 +512,7 @@ impl Coordinator {
             return Ok(json!({ "act": "again", "events": ev }));
         }
         let tok = self.token(id, Kind::Live { op: plan.op, touched: plan.touched.clone() });
-        Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": plan.op, "body": plan.body, "scope_key": d.scope_key, "revision": d.revision, "events": ev }))
+        Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": plan.op, "body": with_periods(plan.body, periods), "scope_key": d.scope_key, "revision": d.revision, "events": ev }))
     }
 
     /// Mode label of the current demand (`source` / `aggregate`).
@@ -508,6 +557,17 @@ impl Coordinator {
     pub fn sched_invalidate(&mut self, times: &[i64]) -> Value {
         let mut view = View::default();
         let Some(&from) = times.iter().min() else { return view.json() };
+        {
+            // Scoped: only lookups of the invalidated times are fenced/evicted.
+            let s = &mut self.sched;
+            s.pgen += 1;
+            for &t in times {
+                s.pinv.insert(t, s.pgen);
+                if s.pinv.len() > PERIOD_CACHE_CAP * 8 { if let Some((_, g)) = s.pinv.pop_first() { s.pfloor = s.pfloor.max(g) } }
+            }
+            s.pcache.retain(|k, _| !times.contains(&(k.3 - 1)));
+            s.pfail.retain(|k, _| !times.contains(&(k.3 - 1)));
+        }
         let enabled: Vec<String> = self.sched.runtimes.keys().map(|id| format!("{id}/")).collect();
         for (k, col) in self.sched.vals.iter_mut() {
             let all = enabled.iter().any(|p| k.starts_with(p));
@@ -671,6 +731,13 @@ impl Coordinator {
                 rt.ctx_bars = ok(ctx.and_then(|c| c.get("bars"))).unwrap_or(0);
                 rt.ctx_per_tf = ctx.and_then(|c| c.get("per_tf")).and_then(Value::as_object)
                     .map(|m| m.iter().filter_map(|(k, v)| ok(Some(v)).map(|n| (k.clone(), n))).collect()).unwrap_or_default();
+                rt.periods = match ctx.and_then(|c| c.get("periods")) {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => match serde_json::from_value(v.clone()) {
+                        Ok(p) => p,
+                        Err(_) => { self.fault(id, "bad_descriptor", &mut ev); return json!({ "more": false, "events": ev }) }
+                    },
+                };
                 rt.loaded = true;
                 rt.hist = None;
                 rt.live_basis = None;
@@ -711,6 +778,7 @@ impl Coordinator {
                 }
                 json!({ "more": true, "events": ev })
             }
+            Kind::Period { .. } => json!({ "more": true, "events": ev }),
             Kind::Live { op, touched } => {
                 self.commit(id, true);
                 let rt = self.sched.runtimes.get_mut(id).unwrap();
@@ -730,6 +798,131 @@ impl Coordinator {
                 json!({ "more": true, "events": ev })
             }
         }
+    }
+
+    fn times_of(&self, from: usize, to: usize) -> Vec<i64> {
+        let n = self.sched.bars.len();
+        self.sched.bars[from.min(n)..to.min(n).max(from.min(n))].iter().filter_map(|b| b.get("time").and_then(Value::as_i64)).collect()
+    }
+
+    /// Boundary references covering every period touched by `times`, for a
+    /// periods-declaring plugin (`Ok(None)` otherwise: body unchanged, no
+    /// lookup). Resolution order: the exact canonical bar `start - 1` in the
+    /// shared mirror (no request), else the fetched cache; else the first
+    /// missing key is returned for a broker fetch. Never an earlier bar.
+    fn periods_for(&self, id: &str, d: &Demand, times: &[i64]) -> Result<Option<Vec<PeriodBaseline>>, PNeed> {
+        let kinds = &self.sched.runtimes[id].periods;
+        if kinds.is_empty() { return Ok(None) }
+        let Some(tfs) = tf_seconds(&d.scope.tf) else { return Ok(Some(Vec::new())) };
+        let mut want: Vec<(PeriodKind, i64)> = kinds.iter().flat_map(|k| times.iter().map(move |&t| (*k, bar_period_start(*k, tfs, t)))).collect();
+        want.sort();
+        want.dedup();
+        let field = if d.scope.mode == Mode::Aggregate { "ac" } else { "cvd_usdt" };
+        let bt = |v: &Value| v.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+        let mut out = Vec::with_capacity(want.len());
+        for (kind, start) in want {
+            let t = start - 1;
+            let value = if d.invalid_times.contains(&t) { None } else {
+                match self.sched.bars.binary_search_by(|b| bt(b).cmp(&t)) {
+                    Ok(i) => Some(input_bar(&self.sched.bars[i]).ok().and_then(|_| self.sched.bars[i].get(field).and_then(Value::as_f64)).filter(|x| x.is_finite())),
+                    Err(_) => None,
+                }.flatten().map(Some).or_else(|| {
+                    let k = (d.scope_key.clone(), d.history_revision, kind, start);
+                    self.sched.pcache.get(&k).copied()
+                }).ok_or_else(|| {
+                    let k = (d.scope_key.clone(), d.history_revision, kind, start);
+                    if self.sched.pfail.get(&k) == Some(&self.sched.dseq) { PNeed::Wait } else { PNeed::Fetch(k) }
+                })?
+            };
+            out.push(PeriodBaseline { kind, start, value });
+        }
+        Ok(Some(out))
+    }
+
+    /// A lookup is missing: issue it, or (unavailable on this demand) park
+    /// the plugin with status `waiting` until the next accepted demand. The
+    /// previous accepted values stay; nothing is computed with a fabricated null.
+    fn period_need(&mut self, id: &str, d: &Demand, need: PNeed, mut ev: Vec<Value>) -> Value {
+        match need {
+            PNeed::Fetch(k) => self.period_fetch(id, d, k, ev),
+            PNeed::Wait => {
+                let q = self.sched.dseq;
+                let rt = self.sched.runtimes.get_mut(id).unwrap();
+                rt.pwait = Some(q);
+                rt.status(&mut ev, id, "waiting", "period_unavailable", json!({}));
+                json!({ "act": "idle", "events": ev })
+            }
+        }
+    }
+
+    fn period_fetch(&mut self, id: &str, d: &Demand, key: PKey, ev: Vec<Value>) -> Value {
+        let gen = self.sched.pgen;
+        let (kind, start) = (key.2, key.3);
+        let tok = self.token(id, Kind::Period { key, gen });
+        json!({ "act": "period", "token": tok.id, "kind": kind, "start": start, "time": start - 1,
+            "scope": d.scope, "scope_key": d.scope_key, "history_revision": d.history_revision, "events": ev })
+    }
+
+    /// Broker response for a `period` action. `page`:
+    /// - `{bars, invalid_times}`: an admitted current-epoch scoped canonical
+    ///   page (`after = time - 1, limit = 1`). Only the EXACT renderable bar at
+    ///   `start - 1` gives a value; an invalid time or a different/no row is
+    ///   authoritative absence (`null`, cached for this basis).
+    /// - `{aborted: true}`: the driver cancelled an obsolete request: discarded,
+    ///   nothing recorded (the next plan re-resolves against current state).
+    /// - `null`, `{unavailable: ..}` or a malformed page (transport failure,
+    ///   timeout, non-OK, foreign epoch, stale row): RETRYABLE. Never cached
+    ///   and never a null value: the plugin waits and the same key is fetched
+    ///   again on the next accepted demand (same basis, no scope change).
+    /// Late responses (epoch/scope/basis fence, scope change, invalidation of
+    /// that boundary time) are discarded and re-resolved.
+    pub fn sched_period_done(&mut self, id: &str, token: u64, page: Option<&Value>) -> Value {
+        let ev: Vec<Value> = Vec::new();
+        let Some(rt) = self.sched.runtimes.get_mut(id) else { return json!({ "more": false, "events": ev }) };
+        let tok = match rt.inflight.take() {
+            Some(t) if t.id == token => t,
+            other => { rt.inflight = other; return json!({ "more": false, "events": ev }) }
+        };
+        let Kind::Period { key, gen } = tok.kind else { return json!({ "more": true, "events": ev }) };
+        let t = key.3 - 1;
+        let stale_epoch = tok.epoch != rt.epoch;
+        let s = &self.sched;
+        if stale_epoch || gen < s.pfloor || s.pinv.get(&t).is_some_and(|g| *g > gen) { return json!({ "more": true, "events": ev }) }
+        let Some(d) = s.demand.as_ref() else { return json!({ "more": false, "events": ev }) };
+        if d.scope_key != key.0 || d.history_revision != key.1 { return json!({ "more": true, "events": ev }) }
+        let field = if d.scope.mode == Mode::Aggregate { "ac" } else { "cvd_usdt" };
+        let page = page.filter(|p| p.is_object());
+        if page.is_some_and(|p| p.get("aborted").is_some()) { return json!({ "more": true, "events": ev }) }
+        let parsed = page.filter(|p| p.get("unavailable").is_none()).and_then(|p| {
+            let bars = p.get("bars")?.as_array()?;
+            let inv = p.get("invalid_times")?.as_array()?;
+            if inv.iter().any(|x| x.as_i64() == Some(t)) { return Some(None) }
+            match bars.first() {
+                Some(b) if b.get("time").and_then(Value::as_i64) == Some(t) => {
+                    // An exact row that is not a renderable bar is malformed (the
+                    // server lists non-renderable rows in invalid_times).
+                    input_bar(b).ok()?;
+                    b.get(field).and_then(Value::as_f64).filter(|x| x.is_finite()).map(Some)
+                }
+                Some(b) if b.get("time").and_then(Value::as_i64).is_none() => None,
+                _ => Some(None),
+            }
+        });
+        let q = s.dseq;
+        match parsed {
+            Some(value) => {
+                self.sched.pfail.remove(&key);
+                let c = &mut self.sched.pcache;
+                c.insert(key, value);
+                while c.len() > PERIOD_CACHE_CAP { c.pop_first(); }
+            }
+            None => {
+                let f = &mut self.sched.pfail;
+                f.insert(key, q);
+                while f.len() > PERIOD_CACHE_CAP { f.pop_first(); }
+            }
+        }
+        json!({ "more": true, "events": ev })
     }
 
     /// Driver-visible diagnostics (readonly).

@@ -14,7 +14,7 @@ impl Indicator for Echo {
             name: "e".into(),
             description: String::new(),
             abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 0, per_tf: Default::default() },
+            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: vec![] },
             params: vec![],
             inputs: vec![InputField::Price],
             outputs: vec![OutputSpec {
@@ -54,6 +54,7 @@ fn req() -> Vec<u8> {
         revision: 7,
         output_from: 1,
         bars,
+        periods: None,
     })
     .unwrap()
 }
@@ -125,12 +126,13 @@ fn history_is_stateless_and_isolated_from_live() {
     };
     let scope: HistoryRequest = serde_json::from_slice(&req()).unwrap();
     let init =
-        serde_json::to_vec(&LiveInit { scope: scope.scope.clone(), revision: 7, bars: scope.bars.clone() }).unwrap();
+        serde_json::to_vec(&LiveInit { scope: scope.scope.clone(), revision: 7, bars: scope.bars.clone(), periods: None }).unwrap();
     let upd = |seq: u64, t: i64| {
         serde_json::to_vec(&LiveUpdate {
             revision: 7,
             seq,
             ops: vec![LiveOp::Append { bar: InputBar { time: t, price_close: 9.0, ..Default::default() } }],
+            periods: None,
         })
         .unwrap()
     };

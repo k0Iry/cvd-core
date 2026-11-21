@@ -72,6 +72,7 @@ pub fn dispatch(c: &mut Coordinator, cmd: &Value) -> Result<Value, CoordError> {
             let tail = match cmd.get("tail") { Some(Value::Array(a)) => Some((a.clone(), usize_of(cmd, "len")?)), _ => None };
             Ok(c.sched_demand(d, bars, tail))
         }
+        "period_done" => Ok(c.sched_period_done(s("plugin")?, usize_of(cmd, "token")? as u64, match cmd.get("page") { Some(Value::Null) | None => None, Some(p) => Some(p) })),
         "superseded" => { c.sched_superseded(s("plugin")?); Ok(Value::Null) }
         "next" => Ok(c.sched_next(s("plugin")?)),
         "done" => Ok(c.sched_done(s("plugin")?, usize_of(cmd, "token")? as u64, cmd.get("error").and_then(Value::as_str), cmd.get("descriptor"), cmd.get("output"))),

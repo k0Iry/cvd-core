@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-17"
-import { createBookPanel, isBookDescriptor } from "./book-panel.js?v=local-wasm-17"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-17"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-18"
+import { createBookPanel, isBookDescriptor } from "./book-panel.js?v=local-wasm-18"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-18"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -792,6 +792,71 @@ function registryOp(op, fn) {
 let dataRevision = 0
 let probeInstance = 1 << 30
 
+// Opt-in period boundary reference: the scoped canonical /history row at
+// exactly `time` (after = time - 1, limit = 1). Bounded end to end (headers
+// AND body) by PERIOD_TIMEOUT_MS; `signal` aborts an obsolete request (the
+// rejection then reaches the driver as `aborted`). Resolves:
+//   {bars, invalid_times}  admitted current-epoch page (Rust takes only the
+//                          exact renderable row; invalid -> absence)
+//   {unavailable: reason}  retryable: timeout/network/non-OK/malformed/
+//                          foreign or unestablished epoch/stale row
+// A side lookup is READ-ONLY against page authority: it never adopts an
+// epoch, poisons, repairs or merges rows (absorbHistoryValidity is for pages).
+const PERIOD_TIMEOUT_MS = 8000
+async function fetchPeriodBar(scope, time, signal) {
+    const u = new URL("/history", location.origin)
+    u.searchParams.set("exchange", scope.exchange)
+    u.searchParams.set("symbol", scope.symbol)
+    u.searchParams.set("market", scope.market)
+    u.searchParams.set("tf", scope.tf)
+    u.searchParams.set("limit", 1)
+    if (scope.market !== "spot") u.searchParams.set("series", sourceSeries(scope.market))
+    u.searchParams.set("after", time - 1)
+    const ctl = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; ctl.abort() }, PERIOD_TIMEOUT_MS)
+    const onAbort = () => ctl.abort()
+    if (signal?.aborted) ctl.abort(); else signal?.addEventListener?.("abort", onAbort, { once: true })
+    try {
+        const r = await fetch(u, { cache: "no-store", signal: ctl.signal })
+        if (!r.ok) return { unavailable: `http ${r.status}` }
+        const data = await r.json()
+        if (ctl.signal.aborted) throw new DOMException("aborted", "AbortError")
+        return admitPeriodPage(data, time)
+    } catch (error) {
+        if (signal?.aborted) throw error
+        return { unavailable: timedOut ? "timeout" : "network" }
+    } finally {
+        clearTimeout(timer)
+        signal?.removeEventListener?.("abort", onAbort)
+    }
+}
+function admitPeriodPage(data, time) {
+    if (!data || typeof data !== "object" || !Array.isArray(data.bars) || !Array.isArray(data.invalid_times)) return { unavailable: "malformed" }
+    // Epoch: only the established current producer incarnation is authority
+    // (an epoch-less legacy page follows frameEpoch: current).
+    let epoch = producerEpoch
+    if (data.epoch !== undefined) {
+        if (!Number.isSafeInteger(data.epoch)) return { unavailable: "malformed" }
+        if (producerEpoch == null || data.epoch !== producerEpoch) return { unavailable: "foreign_epoch" }
+        epoch = data.epoch
+    }
+    const mark = (Array.isArray(data.validity) ? data.validity : []).find(m => m?.time === time && Number.isSafeInteger(m?.rev))
+    const invalid = { bars: [], invalid_times: [time] }
+    if (mark && !mark.valid) return invalid
+    if (data.invalid_times.includes(time)) return invalid
+    const row = data.bars[0]
+    if (row?.time !== time) return { bars: [], invalid_times: [] }      // authoritative absence of the exact row
+    // Known local authority: a poisoned bucket stays invalid unless this mark
+    // is a strictly newer same-epoch repair (decided read-only); an older row
+    // than the newest proven valid revision is stale -> retry later.
+    const p = invalidPoison.get(time)
+    const rev = mark?.valid ? mark.rev : 0
+    if (p && !(p.epoch === epoch ? rev > p.rev : rev > 0)) return invalid
+    const va = validAuth.get(time)
+    if (va && va.epoch === epoch && rev < va.rev) return { unavailable: "stale_row" }
+    return { bars: [row], invalid_times: [] }
+}
 function scopeNow() {
     return { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value, tf: tfSel.value, mode: currentMode() }
 }
@@ -974,7 +1039,7 @@ async function initLocalPlugins() {
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
-        localCompute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, log: (...a) => console.warn(...a) })
+        localCompute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
         // Adopt the CURRENT page lifecycle before any plugin/demand admission:
         // visibilitychange/pagehide may already have fired during the awaits above.
         syncLocalComputeLifecycle()

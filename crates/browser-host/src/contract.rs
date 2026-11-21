@@ -8,7 +8,7 @@ use cvd_indicator_sdk::wasm::{
     MAX_DESCRIPTOR_BYTES, MAX_INPUT_BYTES, MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, WASM_ABI_VERSION,
 };
 use cvd_indicator_sdk::author::{check_bars, LIVE_REPLACE_SLACK};
-use cvd_indicator_sdk::{codes, Descriptor, HistoryRequest, LiveInit, LiveOp, LiveUpdate, Output, PluginError};
+use cvd_indicator_sdk::{check_periods, codes, Descriptor, HistoryRequest, LiveInit, LiveOp, LiveUpdate, Output, PluginError};
 
 /// Host mirror of the SDK live window (author.rs `LiveState`): same cap
 /// `context + 1 + LIVE_REPLACE_SLACK`, fixed revision, exact seq, replace
@@ -20,6 +20,8 @@ pub struct LiveMirror {
     pub seq: u64,
     pub times: Vec<i64>,
     pub cap: usize,
+    /// Session timeframe (period admission of live updates).
+    pub tf: String,
 }
 
 #[derive(Debug)]
@@ -190,7 +192,9 @@ impl PluginSession {
                     return Err(HostError::new("invalid_input", "output_from beyond bars"));
                 }
                 admit(check_bars(&r.bars))?;
-                (r.bars[r.output_from..].iter().map(|b| b.time).collect(), None)
+                let out: Vec<i64> = r.bars[r.output_from..].iter().map(|b| b.time).collect();
+                admit(check_periods(&desc.context.periods, &r.scope.tf, r.periods.as_deref(), &out))?;
+                (out, None)
             }
             OP_LIVE_INIT => {
                 let r: LiveInit = serde_json::from_slice(body).map_err(|_| bad("live init"))?;
@@ -202,7 +206,8 @@ impl PluginSession {
                 let all: Vec<i64> = r.bars.iter().map(|b| b.time).collect();
                 let times = all[all.len().saturating_sub(cap)..].to_vec();
                 let from = times.len().saturating_sub(1);
-                (times[from..].to_vec(), Some(LiveMirror { revision: r.revision, seq: 0, times, cap }))
+                admit(check_periods(&desc.context.periods, &r.scope.tf, r.periods.as_deref(), &times[from..]))?;
+                (times[from..].to_vec(), Some(LiveMirror { revision: r.revision, seq: 0, times, cap, tf: r.scope.tf.clone() }))
             }
             OP_LIVE_UPDATE => {
                 let r: LiveUpdate = serde_json::from_slice(body).map_err(|_| bad("live update"))?;
@@ -245,7 +250,8 @@ impl PluginSession {
                         .position(|x| x == t)
                         .ok_or_else(|| HostError::new("invalid_input", "delta exceeds live window"))?,
                 };
-                let next = LiveMirror { revision: st.revision, seq: r.seq, times, cap: st.cap };
+                admit(check_periods(&desc.context.periods, &st.tf, r.periods.as_deref(), &times[from..]))?;
+                let next = LiveMirror { revision: st.revision, seq: r.seq, times, cap: st.cap, tf: st.tf.clone() };
                 (next.times[from..].to_vec(), Some(next))
             }
             _ => return Err(HostError::new("invalid_input", "unknown operation")),

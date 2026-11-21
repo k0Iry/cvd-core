@@ -153,7 +153,7 @@ pub fn plan_history_checked(scope: &Scope, revision: u64, bars: &[Value], contex
     };
     let range_from_time = (requested > 0).then(|| input[output_from].time);
     let range_to_time = (requested > 0).then(|| input[input.len() - 1].time);
-    let body = serde_json::to_string(&cvd_indicator_sdk::HistoryRequest { scope: scope.clone(), revision, output_from, bars: input })
+    let body = serde_json::to_string(&cvd_indicator_sdk::HistoryRequest { scope: scope.clone(), revision, output_from, bars: input, periods: None })
         .map_err(|e| invalid(e.to_string()))?;
     Ok(HistoryPlan { body, output_from, context, coverage, need_before, terminal: exhausted, trimmed_from, input_to, range_from_time, range_to_time })
 }
@@ -292,7 +292,7 @@ impl Coordinator {
         let revision = self.next_revision;
         self.next_revision += 1;
         let touched = window.last().map(|b| vec![b.time]).unwrap_or_default();
-        let body = serde_json::to_string(&cvd_indicator_sdk::LiveInit { scope: scope.clone(), revision, bars: window.clone() }).map_err(|e| invalid(e.to_string()))?;
+        let body = serde_json::to_string(&cvd_indicator_sdk::LiveInit { scope: scope.clone(), revision, bars: window.clone(), periods: None }).map_err(|e| invalid(e.to_string()))?;
         self.sessions.remove(plugin);
         self.pending.insert(plugin.to_string(), Session { scope_key: scope_key.to_string(), revision, seq: 0, window });
         Ok(LivePlan { op: OP_LIVE_INIT, body, seq: 0, session_revision: revision, reason, touched })
