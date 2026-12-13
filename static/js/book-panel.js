@@ -10,6 +10,8 @@
 // admits. Rows are the plugin's derived view of the supplied depth. Non-live
 // frames, disconnects, a silent feed and expired results withdraw rows.
 
+import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-21"
+
 export const BOOK_OP = 4
 export const BOOK_STALE_MS = 5000
 const VIEW_TICK_MS = 500
@@ -46,33 +48,13 @@ export function optionAvailability(descriptor, meta) {
     return out
 }
 
-// Privacy-safe fault diagnostic (host `err.diag`, re-validated by exact enum
-// here because the panel may be given any host). Kept per plugin INSTANCE,
-// bound to the fault code it accompanied; shown only while the coordinator's
-// current fault has that same code. No raw error text / loadKey / params.
-const DIAG_ENUMS = { origin: ["worker", "worker_error", "message_error", "deadline", "post_failed"], bucket: ["wasm_runtime", "wasm_compile", "wasm_link", "js"], phase: ["load", "compute"] }
-const DIAG_BUILD = /^local-wasm-\d{1,6}$/
-export function bookDiag(d, code, digest = null) {
-    if (!d || typeof d !== "object" || typeof code !== "string" || !/^[a-z_]{1,32}$/.test(code)) return null
-    const e = k => DIAG_ENUMS[k].includes(d[k]) ? d[k] : null
-    if (!e("origin")) return null
-    const b = k => typeof d[k] === "string" && DIAG_BUILD.test(d[k]) ? d[k] : null
-    return Object.freeze({ code, origin: e("origin"), bucket: e("bucket"), phase: e("phase"), hidden: typeof d.hidden === "boolean" ? d.hidden : null,
-        build: b("build"), workerBuild: b("workerBuild"), digest: typeof digest === "string" && /^[0-9a-f]{12}$/.test(digest) ? digest : null })
-}
-// Short artifact digest (12 hex) of an imported module's content hash, only
-// for the known hash formats (sha256 hex or `fnv64:<16 hex>:<len>`).
-export function shortDigest(hash) {
-    const m = /^(?:([0-9a-f]{64})|fnv64:([0-9a-f]{16}):\d+)$/.exec(typeof hash === "string" ? hash : "")
-    return m ? (m[1] ?? m[2]).slice(0, 12) : null
-}
-export function diagText(g) {
-    if (!g) return ""
-    const parts = [g.origin === "worker" ? "worker" : g.origin.replace("_", " "), g.bucket && g.bucket.replace("_", " "), g.phase,
-        g.hidden == null ? null : g.hidden ? "hidden" : "visible", g.build && `host ${g.build}`,
-        g.workerBuild && g.workerBuild !== g.build ? `worker ${g.workerBuild}` : null, g.digest && `wasm ${g.digest}`]
-    return parts.filter(Boolean).join(" · ")
-}
+// Privacy-safe fault diagnostic: the ONE shared sanitizer/formatter/digest in
+// host-bridge (same code path as bar plugins; it re-validates any host's
+// `err.diag`). Kept per plugin INSTANCE, bound to the fault code it
+// accompanied; shown only while the coordinator's current fault has that same
+// code. No raw error text / loadKey / params. Relative + versioned so the
+// served page resolves the SAME module instance as app.js, and file: tests work.
+export const bookDiag = faultDiag
 
 const fmt = (v, d) => Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–"
 const qtyFmt = v => v === 0 ? "" : v >= 1000 ? fmt(v, 0) : v >= 1 ? fmt(v, 3) : fmt(v, 4)
@@ -257,7 +239,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         const r = book("done", { plugin: id, token, error, public_code })
         if (!r.admit || plugins.get(id) !== p) counters.fenced++   // stale: never touches this instance's diagnostic
         else if (!error) { p.shown = { token, frame: f, out }; p.diag = null }
-        else { p.shown = null; p.diag = bookDiag(diag, error, p.digest) }
+        else { p.shown = null; p.diag = faultDiag(diag, error, p.digest) }
         run(r.actions)
         render()
     }
@@ -272,7 +254,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         if (p.loadSeq !== seq) return   // cancelled by suspend(); resume() reloads
         p.reload = false
         const r = book("loaded", { plugin: p.id, load_key: p.loadKey, ok, error: code, public_code: pub })
-        if (r.admit) { p.diag = ok ? null : bookDiag(diag, code, p.digest); run(r.actions) }
+        if (r.admit) { p.diag = ok ? null : faultDiag(diag, code, p.digest); run(r.actions) }
         render()
     }
 
@@ -362,7 +344,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
 
     // Diagnostic of the CURRENT fault only: bound to its code; a stale one
     // (other code, fault cleared) is never shown.
-    function faultDiag(p, v) { return v?.fault && p.diag && p.diag.code === v.fault ? p.diag : null }
+    function shownDiag(p, v) { return currentDiag(p.diag, v?.fault) }
 
     // Admitted, fresh view for a plugin (coordinator decides; token must match).
     function current(p) {
@@ -406,7 +388,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             const r = shown?.out
             const f = shown?.frame
             const age = v?.age_ms != null ? `${(v.age_ms / 1000).toFixed(1)}s` : ""
-            const diag = faultDiag(p, v)
+            const diag = shownDiag(p, v)
             const meta = v?.fault ? `fault ${v.hint ?? v.fault}` : v?.state === "starting" ? "starting…" : v?.state === "stale" ? "result stale — withdrawn"
                 : v?.state === "unavailable" ? `not computed — ${metaReason(v.missing, metaAvailability()) ?? "metadata missing"}`
                 : r ? `qty ${r.unit} · ${v.state === "updating" ? "updating" : "live"} ${age}` : ""
@@ -509,7 +491,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             plugins: [...plugins.values()].map(p => {
                 const v = views.get(p.id), s = current(p)
                 return { id: p.id, state: v?.fault ? (v.fatal ? "fault" : "ready") : v?.state === "starting" ? "starting" : "ready",
-                    fault: v?.fault ?? null, publicCode: v?.public_code ?? null, hint: v?.hint ?? null, diag: faultDiag(p, v), missing: v?.missing ?? [], rows: s?.out?.rows?.length ?? 0, unit: s?.out?.unit ?? null,
+                    fault: v?.fault ?? null, publicCode: v?.public_code ?? null, hint: v?.hint ?? null, diag: shownDiag(p, v), missing: v?.missing ?? [], rows: s?.out?.rows?.length ?? 0, unit: s?.out?.unit ?? null,
                     view: v?.state ?? null, seq: s?.frame.seq ?? null, generation: s?.frame.generation ?? null, bestBid: s?.out?.best_bid ?? null, ageMs: v?.age_ms ?? null }
             }), counters: { ...counters }, lastInput: lastInput && { ...lastInput } }),
     }

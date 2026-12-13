@@ -51,6 +51,32 @@ export function sanitizeDiag(d) {
         workerBuild: typeof d.workerBuild === "string" && BUILD_RE.test(d.workerBuild) ? d.workerBuild : null,
     })
 }
+// Shared by every browser-hosted indicator (book panel + bar plugins): bind a
+// host diag to the exact fault code it accompanied (re-validated, so any host
+// may be passed in), plus a 12-hex content-digest PREFIX only. No loadKey,
+// params, message text, paths or values ever enter the result.
+export function faultDiag(d, code, digest = null) {
+    const x = sanitizeDiag(d)
+    if (!x || typeof code !== "string" || !/^[a-z_]{1,32}$/.test(code)) return null
+    return Object.freeze({ code, ...x, digest: typeof digest === "string" && /^[0-9a-f]{12}$/.test(digest) ? digest : null })
+}
+/** 12-hex prefix of a known content-hash format (sha256 hex / `fnv64:<16 hex>:<len>`). */
+export function shortDigest(hash) {
+    const m = /^(?:([0-9a-f]{64})|fnv64:([0-9a-f]{16}):\d+)$/.exec(typeof hash === "string" ? hash : "")
+    return m ? (m[1] ?? m[2]).slice(0, 12) : null
+}
+/** The stored diagnostic only while the CURRENT fault has its code. */
+export function currentDiag(g, faultCode) {
+    return g && typeof faultCode === "string" && g.code === faultCode ? g : null
+}
+/** Fixed-vocabulary readable text (enum words, build IDs, digest prefix). */
+export function diagText(g) {
+    if (!g || typeof g.origin !== "string") return ""
+    const parts = [g.origin === "worker" ? "worker" : g.origin.replace("_", " "), g.bucket && g.bucket.replace("_", " "), g.phase,
+        g.hidden == null ? null : g.hidden ? "hidden" : "visible", g.build && `host ${g.build}`,
+        g.workerBuild && g.workerBuild !== g.build ? `worker ${g.workerBuild}` : null, g.digest && `wasm ${g.digest}`]
+    return parts.filter(Boolean).join(" · ")
+}
 const pageHidden = () => { const h = globalThis.document?.hidden; return typeof h === "boolean" ? h : null }
 const phaseOf = op => op === 0 ? "load" : "compute"
 const withDiag = (err, d) => { const x = sanitizeDiag(d); if (x) err.diag = x; return err }
@@ -339,7 +365,13 @@ const SLICE = 8
 const PERIOD_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000]
 
 export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid, onView, fetchPeriod = null, log = () => {}, schedule = f => setTimeout(f, 0), now = () => Date.now() }) {
-    const io = new Map()          // id -> { bytes, params } (Worker inputs only)
+    const io = new Map()          // id -> { bytes, params, loadKey, digest } (Worker inputs + diag identity)
+    // Per-plugin fault diagnostic (shared faultDiag). Bound ONLY when the
+    // coordinator admits a fault from that very completion (its status event
+    // with the same code); dropped on any other status (recovery/reload),
+    // clearFault, membership/loadKey/content change, and read back only while
+    // the current fault has its code. Never logged.
+    const diags = new Map()       // id -> frozen faultDiag
     const running = new Set()
     const busy = new Map()        // id -> instance with a Worker call in flight (this driver only)
     // Page lifecycle (tab hidden/pagehide): Safari suspends the page/Worker but
@@ -393,9 +425,13 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     const wantOf = w => ({ scopeKey: w.scope_key, revision: w.revision, historyRevision: w.history_revision, mode: w.mode })
     // Deliver every event; a callback exception never interrupts the rest
     // (the coordinator already committed them). Returns the first error.
-    function emit(events) {
+    function emit(events, cand = null) {
         let failed = null
         for (const e of events ?? []) {
+            if (e.ev === "status") {
+                const g = e.state === "fault" && cand && cand.id === e.id ? faultDiag(cand.diag, e.code, io.get(e.id)?.digest) : null
+                if (g && cand.code === e.code) diags.set(e.id, g); else diags.delete(e.id)
+            }
             try {
                 if (e.ev === "status") onStatus?.(e.id, { state: e.state, code: e.code, ...(e.coverage !== undefined ? { coverage: e.coverage } : {}), ...(e.needBefore !== undefined ? { needBefore: e.needBefore } : {}) })
                 else if (e.ev === "disable") { try { host.disable(e.inst) } catch (_) {} }
@@ -441,17 +477,18 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
                     continue
                 }
                 busy.set(id, a.inst)
+                let cand = null
                 if (a.act === "load") {
                     const p = io.get(id)
                     try { const { descriptor } = await host.load(a.inst, p.bytes, JSON.stringify(p.params ?? {})); r = coord.done(id, a.token, null, descriptor) }
-                    catch (error) { r = coord.done(id, a.token, code(error)) }
+                    catch (error) { r = coord.done(id, a.token, code(error)); cand = { id, code: code(error), diag: error?.diag } }
                 } else {
                     let raw = null, failure = null
-                    try { raw = await host.compute(a.inst, a.scope_key, a.revision, a.op, a.body) } catch (error) { failure = code(error) }
+                    try { raw = await host.compute(a.inst, a.scope_key, a.revision, a.op, a.body) } catch (error) { failure = code(error); cand = { id, code: failure, diag: error?.diag } }
                     r = failure ? coord.done(id, a.token, failure) : coord.doneOutput(id, a.token, raw)
                 }
                 busy.delete(id)
-                const fr = emit(r.events)
+                const fr = emit(r.events, cand)
                 if (fr) { presentationFailed(fr); break }
                 if (!r.more) break
             }
@@ -477,9 +514,13 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     }
 
     function setPlugins(list) {
-        for (const id of [...io.keys()]) if (!list.some(p => p.id === id)) io.delete(id)
+        for (const id of [...io.keys()]) if (!list.some(p => p.id === id)) { io.delete(id); diags.delete(id) }
         if (!list.length) abortPeriods()
-        for (const p of list) io.set(p.id, { bytes: p.bytes, params: p.params })
+        for (const p of list) {
+            const prev = io.get(p.id), digest = shortDigest(p.digest)
+            if (!prev || prev.loadKey !== p.loadKey || prev.digest !== digest) diags.delete(p.id)
+            io.set(p.id, { bytes: p.bytes, params: p.params, loadKey: p.loadKey, digest })
+        }
         const f = emit(coord.plugins(list.map(p => ({ id: p.id, load_key: p.loadKey }))).events)
         if (f) presentationFailed(f)
         kickAll()
@@ -520,7 +561,9 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     return {
         setPlugins, setDemand, suspend, resume,
         suspended: () => suspended,
-        clearFault: id => coord.clearFault(id),
+        clearFault: id => { diags.delete(id); return coord.clearFault(id) },
+        // Diagnostic of the CURRENT fault only (same code), else null.
+        diag: id => { const g = currentDiag(diags.get(id), coord.inspect(id)?.fault?.code); if (!g) diags.delete(id); return g },
         // Synchronous invalidation before a canonical bar changes: returns the
         // view diff the caller must apply before any stale write/readout.
         invalidate: times => coord.invalidate(times),

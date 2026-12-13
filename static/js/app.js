@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-20"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-20"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-20"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-21"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-21"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-21"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -205,8 +205,11 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             input.type = "checkbox"
             const name = make("span", "plugin-menu-name")
             const meta = make("span", "plugin-menu-meta")
-            el.append(input, name, meta)
-            r = { el, input, name, meta }
+            // Visible (not title-only) shared diagnostic line; touch users can read it.
+            const diag = make("span", "plugin-menu-diag")
+            diag.hidden = true
+            el.append(input, name, meta, diag)
+            r = { el, input, name, meta, diag }
             input.onchange = () => r.onchange?.(input.checked)
             if (onUninstall) {
                 const actions = make("span", "plugin-menu-actions")
@@ -234,6 +237,9 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         if (r.el.title !== item.title) r.el.title = item.title
         if (r.name.textContent !== item.name) r.name.textContent = item.name
         if (r.meta.textContent !== (item.meta ?? "")) r.meta.textContent = item.meta ?? ""
+        const diagLine = item.fault && item.diag ? `diagnostic: ${item.diag}` : ""
+        if (r.diag.textContent !== diagLine) r.diag.textContent = diagLine
+        if (r.diag.hidden !== !diagLine) r.diag.hidden = !diagLine
         if (r.input.checked !== item.checked) r.input.checked = item.checked
         if (r.input.disabled !== item.disabled) r.input.disabled = item.disabled
         r.el.dataset.state = item.disabled ? "unavailable" : "ready"
@@ -751,6 +757,10 @@ function pluginFault(plugin) {
 function faultText(fault) {
     return `${fault.state ?? "unavailable"}${fault.code ? " " + fault.code : ""}`
 }
+// Shared privacy-safe diagnostic of a bar plugin's CURRENT fault ("" if none).
+function pluginDiagText(plugin) {
+    return diagText(localCompute?.diag?.(plugin.id))
+}
 
 // Active = enabled, healthy, drawable, and selected in its exclusive group.
 function outputActive(output) {
@@ -988,6 +998,8 @@ function syncLocalCompute() {
     if (!localCompute) return
     localCompute.setPlugins([...localRecords.values()].filter(r => r.enabled && !isBookRecord(r)).map(r => ({
         id: r.id, bytes: r.bytes, params: r.params, loadKey: `${r.sha256}|${JSON.stringify(r.params)}`,
+        // Content hash only (the driver keeps a 12-hex prefix for fault diagnostics).
+        digest: r.sha256,
     })))
 }
 
@@ -1072,7 +1084,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-20", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-21", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
@@ -1221,7 +1233,7 @@ function pluginStateSummary() {
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
     for (const plugin of registry.plugins) {
         const fault = pluginFault(plugin)
-        if (fault && pluginEnabled(plugin)) notes.push(`${plugin.label} ${faultText(fault)}`)
+        if (fault && pluginEnabled(plugin)) { const dt = pluginDiagText(plugin); notes.push(`${plugin.label} ${faultText(fault)}${dt ? ` · diagnostic: ${dt}` : ""}`) }
     }
     return notes
 }
@@ -1256,19 +1268,21 @@ function renderIndicatorMenu() {
             const record = localRecords.get(plugin.id)
             const state = localCompute?.runtime(plugin.id)?.state
             const live = pluginEnabled(plugin) && !fault && state === "starting" ? " · starting" : ""
+            const dt = fault ? pluginDiagText(plugin) : ""
             return { id: plugin.id, name: plugin.label, meta: fault ? `${plugin.version} · ${faultText(fault)}` : `${plugin.version}${live}`,
-                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record?.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}`,
-                checked: pluginEnabled(plugin), disabled: false, fault: !!fault,
+                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record?.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}`,
+                checked: pluginEnabled(plugin), disabled: false, fault: !!fault, diag: dt,
                 params: (record?.descriptor?.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
         }),
         // Order-book plugins: same import/enable/params/uninstall row, panel status as meta.
         ...[...localRecords.values()].filter(isBookRecord).map(record => {
             const st = bookPanel?.state().plugins.find(p => p.id === record.id)
             const fault = st?.fault ? ` · fault ${st.hint ?? st.fault}` : ""
+            const dt = st?.fault ? diagText(st.diag) : ""
             const avail = optionAvailability(record.descriptor, bookPanel?.metaAvailability?.())
             return { id: record.id, name: record.descriptor.name || record.id, meta: `${record.descriptor.version} · order book${fault}`,
-                title: `${record.descriptor.name} ${record.descriptor.version} — ${record.descriptor.description ?? ""} · local file ${record.fileName ?? ""}`,
-                checked: record.enabled === true, disabled: false, fault: !!st?.fault,
+                title: `${record.descriptor.name} ${record.descriptor.version} — ${record.descriptor.description ?? ""} · local file ${record.fileName ?? ""}${dt ? ` · diagnostic: ${dt}` : ""}`,
+                checked: record.enabled === true, disabled: false, fault: !!st?.fault, diag: dt,
                 params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key], ...(avail[spec.key] ? { unavailable: avail[spec.key] } : {}) })) }
         }),
     ]

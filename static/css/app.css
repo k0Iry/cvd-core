@@ -259,6 +259,8 @@ input[type="password"] {
 .plugin-menu-action { font: inherit; font-size: 11px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer; }
 .plugin-menu-action:focus-visible, .plugin-import-btn:focus-visible { outline: 2px solid var(--accent); }
 .plugin-menu-row[data-fault="true"] .plugin-menu-meta { color: #eb5757; }
+.plugin-menu-diag { grid-column: 2 / -1; font-size: 11px; color: #eb5757; overflow-wrap: anywhere; white-space: normal; }
+.plugin-menu-diag[hidden] { display: none; }
 .plugin-menu-params { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0; font-size: 11px; }
 .plugin-menu-params[hidden] { display: none; }
 .plugin-param { display: inline-flex; gap: 4px; align-items: center; }

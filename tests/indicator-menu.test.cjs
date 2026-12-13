@@ -151,3 +151,33 @@ test('placement clamps to the visual viewport origin and extent (synthetic offse
     assert.equal(c.up, true)
     assert.ok(c.bottomPx >= 900 - (vv.y + vv.height) && c.maxHeight <= 640 - vv.y - 12, JSON.stringify(c))
 })
+
+// Visible diagnostic line (not title-only): touch users read it in innerText.
+test('faulting rows show a visible wrapping diag line; healthy/no-diag rows keep it hidden; in-place', () => {
+    const h = harness()
+    const diagOf = id => row(h, id).children.find(c => c.className === 'plugin-menu-diag')
+    const render = items => h.run(`indicatorMenu.render(${JSON.stringify(items)}, 3)`)
+    const base = (id, extra = {}) => ({ id, name: id, meta: '', title: id, checked: true, disabled: false, ...extra })
+    render([base('cvd'), base('flow'), base('bands')])
+    const input = row(h, 'cvd').children[0]
+    for (const id of ['cvd', 'flow', 'bands']) { assert.equal(diagOf(id).hidden, true); assert.equal(diagOf(id).textContent, '') }
+    // Bar-style and book-style items use the same generic field.
+    render([base('cvd', { fault: true, diag: 'worker trap at step 3' }), base('flow', { fault: true, diag: '' }), base('bands', { fault: false, diag: 'stale' })])
+    assert.equal(diagOf('cvd').hidden, false)
+    assert.equal(deepText(row(h, 'cvd')).includes('diagnostic: worker trap at step 3'), true)
+    assert.equal(diagOf('flow').hidden, true, 'fault without accepted diag: hidden')
+    assert.equal(diagOf('bands').hidden, true, 'no fault: hidden even if diag present')
+    assert.equal(row(h, 'cvd').children[0], input, 'reconciled in place (focus stable)')
+    render([base('cvd'), base('flow'), base('bands')])
+    assert.equal(diagOf('cvd').hidden, true); assert.equal(diagOf('cvd').textContent, '')
+    const css = fs.readFileSync(path.join(__dirname, '../static/css/app.css'), 'utf8')
+    assert.match(css, /\.plugin-menu-diag \{[^}]*grid-column: 2 \/ -1[^}]*overflow-wrap: anywhere/)
+    assert.match(css, /\.plugin-menu-diag\[hidden\] \{ display: none; \}/)
+})
+
+test('bar and book items both carry the shared diagText in item.diag', () => {
+    const src = fs.readFileSync(path.join(__dirname, '../static/js/app.js'), 'utf8')
+    assert.equal((src.match(/fault: !!(fault|st\?\.fault), diag: dt,/g) ?? []).length, 2)
+    assert.match(src, /const dt = fault \? pluginDiagText\(plugin\) : ""/)
+    assert.match(src, /const dt = st\?\.fault \? diagText\(st\.diag\) : ""/)
+})

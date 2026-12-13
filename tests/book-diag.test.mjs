@@ -6,7 +6,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { WasmPluginHost, sanitizeDiag, buildIdOf, HOST_BUILD } from '../static/wasm-host/host-bridge.js'
-import { createBookPanel, bookDiag, shortDigest, diagText } from '../static/js/book-panel.js'
+import { createBookPanel, bookDiag } from '../static/js/book-panel.js'
+import { shortDigest, diagText, faultDiag, currentDiag, createLocalCompute } from '../static/wasm-host/host-bridge.js'
 import { createCoordinator } from '../static/wasm-host/host-bridge.js'
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL('../static/wasm-host/cvd_browser_coordinator.wasm', import.meta.url))
 const flush = () => new Promise(r => setImmediate(r))
