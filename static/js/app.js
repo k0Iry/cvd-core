@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-19"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-19"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-19"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-20"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-20"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput } from "/wasm-host/host-bridge.js?v=local-wasm-20"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -973,6 +973,8 @@ function syncBookPanel() {
     bookPanel.setSource(bookSource())
     bookPanel.setPlugins([...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).map(r => ({
         id: r.id, name: r.descriptor?.name || r.id, bytes: r.bytes, params: r.params, loadKey: `${r.sha256}|${JSON.stringify(r.params)}`,
+        // Content hash only (panel keeps a 12-hex prefix for fault diagnostics; never the loadKey/params).
+        digest: r.sha256,
         // Generic opt-in metadata contract (no plugin-ID cases): projection
         // per `context.book`, compute gating per approved `book_requires`.
         bookMeta: r.descriptor?.context?.book ?? [], requires: bookRequires(r),
@@ -1070,7 +1072,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-20", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })

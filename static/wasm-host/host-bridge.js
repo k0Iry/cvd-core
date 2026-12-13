@@ -24,6 +24,36 @@ export const CAPS = Object.freeze({
     MAX_INSTANCE_ID: 2 ** 52 - 1
 })
 const LOAD_SCOPE = "__load"
+
+// ------------------------------------------------------------ Fault diagnostics
+// Privacy-safe, bounded fault metadata carried BESIDE the existing error code
+// (`err.diag`); it never changes fault codes, timeouts or recovery. Only exact
+// enums / the fixed build-ID scheme survive; no error text, file, parameter or
+// market content. Untrusted (Worker-reported) fields are re-validated here.
+const BUILD_RE = /^local-wasm-\d{1,6}$/
+const DIAG_ORIGINS = ["worker", "worker_error", "message_error", "deadline", "post_failed"]
+const DIAG_BUCKETS = ["wasm_runtime", "wasm_compile", "wasm_link", "js"]
+const DIAG_PHASES = ["load", "compute"]
+const pick = (v, allowed) => allowed.includes(v) ? v : null
+export function buildIdOf(url) {
+    try { const v = new URL(String(url)).searchParams.get("v"); return BUILD_RE.test(v ?? "") ? v : null } catch (_) { return null }
+}
+/** Trusted build ID of this host-bridge module (its versioned import URL). */
+export const HOST_BUILD = buildIdOf(import.meta.url)
+export function sanitizeDiag(d) {
+    if (!d || typeof d !== "object") return null
+    const origin = pick(d.origin, DIAG_ORIGINS)
+    if (!origin) return null
+    return Object.freeze({
+        origin, bucket: pick(d.bucket, DIAG_BUCKETS), phase: pick(d.phase, DIAG_PHASES),
+        hidden: typeof d.hidden === "boolean" ? d.hidden : null,
+        build: typeof d.build === "string" && BUILD_RE.test(d.build) ? d.build : null,
+        workerBuild: typeof d.workerBuild === "string" && BUILD_RE.test(d.workerBuild) ? d.workerBuild : null,
+    })
+}
+const pageHidden = () => { const h = globalThis.document?.hidden; return typeof h === "boolean" ? h : null }
+const phaseOf = op => op === 0 ? "load" : "compute"
+const withDiag = (err, d) => { const x = sanitizeDiag(d); if (x) err.diag = x; return err }
 const VALIDATE_SCOPE = "__validate"
 
 function checkLimits(base, over) {
@@ -60,7 +90,8 @@ export class WasmPluginHost {
     constructor(hostWasmBytes, exports, opts) {
         this.hostWasm = hostWasmBytes
         this.h = exports
-        this.workerUrl = opts.workerUrl || new URL("./plugin-worker.js", import.meta.url)
+        this.workerUrl = opts.workerUrl || new URL(`./plugin-worker.js${HOST_BUILD ? `?v=${HOST_BUILD}` : ""}`, import.meta.url)
+        this.build = HOST_BUILD
         this.limits = checkLimits(this._call("host_limits"), opts.limits || {})
         this.instances = new Map() // instance -> rec { worker, generation, busy }
         this.waiters = new Map() // request id -> { resolve, reject, timer, rec, instance, op }
@@ -108,14 +139,14 @@ export class WasmPluginHost {
                 // prove Safari suspension (queue load or clock changes also delay it).
                 const elapsedMs = Date.now() - t0
                 this.lastDeadline = { op, limitMs: ms, elapsedMs, lateMs: elapsedMs - ms, hidden: globalThis.document?.hidden ?? null }
-                this._kill(instance, rec, "deadline")
+                this._kill(instance, rec, "deadline", { origin: "deadline", phase: phaseOf(op) })
             }, ms)
             rec.busy = true
             this.waiters.set(id, { resolve, reject, timer, rec, instance, op })
             try {
                 rec.worker.postMessage({ ...msg, id, instance, generation, scopeKey, revision, op }, transfer || [])
             } catch (e) {
-                this._kill(instance, rec, "post_failed") // rejects this waiter with `post_failed`
+                this._kill(instance, rec, "post_failed", { origin: "post_failed", phase: phaseOf(op) }) // rejects this waiter with `post_failed`
             }
         })
     }
@@ -131,20 +162,24 @@ export class WasmPluginHost {
             if (v.verdict !== "accepted") { this.dropped++; return }
             if (m.type === "error") {
                 const fatal = m.fatal !== false || w.op === 0 // a failed load/validate leaves no instance behind
-                this._settle(m.id, (x) => x.reject(codeError(String(m.code), String(m.message))))
+                const wd = m.diag && typeof m.diag === "object" ? m.diag : {}
+                const diag = { origin: "worker", bucket: wd.bucket, phase: phaseOf(w.op), hidden: pageHidden(), build: this.build, workerBuild: wd.build }
+                this._settle(m.id, (x) => x.reject(withDiag(codeError(String(m.code), String(m.message)), diag)))
                 if (fatal) this._kill(instance, rec, null)
             } else this._settle(m.id, (x) => x.resolve(m))
         } catch (_) { this.dropped++ }
     }
 
     // Terminate exactly `rec` (no-op if already replaced) and settle its waiters.
-    _kill(instance, rec, code) {
+    _kill(instance, rec, code, diag = null) {
         if (this.instances.get(instance) !== rec) return
         try { rec.worker.terminate() } catch (_) {}
         this.instances.delete(instance)
         try { this._fence({ cmd: "retire", instance }) } catch (_) {}
         for (const [id, w] of [...this.waiters]) {
-            if (w.rec === rec) this._settle(id, (x) => x.reject(codeError(code || "terminated")))
+            if (w.rec === rec) this._settle(id, (x) => x.reject(diag
+                ? withDiag(codeError(code || "terminated"), { ...diag, phase: diag.phase ?? phaseOf(x.op), hidden: pageHidden(), build: this.build })
+                : codeError(code || "terminated")))
         }
     }
 
@@ -155,8 +190,8 @@ export class WasmPluginHost {
         const rec = { worker, generation, busy: false }
         this.instances.set(instance, rec)
         worker.onmessage = (ev) => this._onMessage(rec, instance, ev.data)
-        worker.onmessageerror = () => this._kill(instance, rec, "trap")
-        worker.onerror = (ev) => { if (ev && ev.preventDefault) ev.preventDefault(); this._kill(instance, rec, "trap") }
+        worker.onmessageerror = () => this._kill(instance, rec, "trap", { origin: "message_error" })
+        worker.onerror = (ev) => { if (ev && ev.preventDefault) ev.preventDefault(); this._kill(instance, rec, "trap", { origin: "worker_error" }) }
         return rec
     }
 

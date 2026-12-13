@@ -10,6 +10,17 @@ const dec = new TextDecoder()
 let host = null // trusted Rust host exports
 let plugin = null // untrusted plugin exports
 let identity = null
+// Trusted build ID of THIS worker file (from its own versioned URL, exact
+// scheme `local-wasm-N`), so a stale cached Worker is visible in diagnostics.
+const BUILD = (() => { try { const v = new URL(self.location.href).searchParams.get('v'); return /^local-wasm-\d{1,6}$/.test(v || '') ? v : null } catch (_) { return null } })()
+// Privacy-safe fault bucket: fixed classification only, never error text.
+function bucket (e) {
+  // Exception CLASS only; 'js' is not proof of a JS root cause.
+  if (e instanceof WebAssembly.RuntimeError) return 'wasm_runtime'
+  if (e instanceof WebAssembly.CompileError) return 'wasm_compile'
+  if (e instanceof WebAssembly.LinkError) return 'wasm_link'
+  return 'js'
+}
 
 function hostBytes () { return new Uint8Array(host.memory.buffer) }
 function hostPut (bytes) {
@@ -122,7 +133,8 @@ self.onmessage = async (ev) => {
     if (!code) code = (e instanceof WebAssembly.CompileError ? 'malformed_module' : 'trap')
     const fatal = m.type !== 'compute' || !NONFATAL.includes(code)
     if (fatal && host) { try { hostCall('host_poison', [], enc.encode(code === 'memory_limit' ? code : 'trap')) } catch (_) {} }
-    self.postMessage({ type: 'error', ...ids, code, message: String((e && e.message) || e), fatal })
+    const diag = { bucket: (e && e.code) ? null : bucket(e), phase: m.type === 'compute' ? 'compute' : m.type === 'load' ? 'load' : null, build: BUILD }
+    self.postMessage({ type: 'error', ...ids, code, message: String((e && e.message) || e), fatal, diag })
     if (fatal) self.close()
   }
 }

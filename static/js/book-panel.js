@@ -46,6 +46,34 @@ export function optionAvailability(descriptor, meta) {
     return out
 }
 
+// Privacy-safe fault diagnostic (host `err.diag`, re-validated by exact enum
+// here because the panel may be given any host). Kept per plugin INSTANCE,
+// bound to the fault code it accompanied; shown only while the coordinator's
+// current fault has that same code. No raw error text / loadKey / params.
+const DIAG_ENUMS = { origin: ["worker", "worker_error", "message_error", "deadline", "post_failed"], bucket: ["wasm_runtime", "wasm_compile", "wasm_link", "js"], phase: ["load", "compute"] }
+const DIAG_BUILD = /^local-wasm-\d{1,6}$/
+export function bookDiag(d, code, digest = null) {
+    if (!d || typeof d !== "object" || typeof code !== "string" || !/^[a-z_]{1,32}$/.test(code)) return null
+    const e = k => DIAG_ENUMS[k].includes(d[k]) ? d[k] : null
+    if (!e("origin")) return null
+    const b = k => typeof d[k] === "string" && DIAG_BUILD.test(d[k]) ? d[k] : null
+    return Object.freeze({ code, origin: e("origin"), bucket: e("bucket"), phase: e("phase"), hidden: typeof d.hidden === "boolean" ? d.hidden : null,
+        build: b("build"), workerBuild: b("workerBuild"), digest: typeof digest === "string" && /^[0-9a-f]{12}$/.test(digest) ? digest : null })
+}
+// Short artifact digest (12 hex) of an imported module's content hash, only
+// for the known hash formats (sha256 hex or `fnv64:<16 hex>:<len>`).
+export function shortDigest(hash) {
+    const m = /^(?:([0-9a-f]{64})|fnv64:([0-9a-f]{16}):\d+)$/.exec(typeof hash === "string" ? hash : "")
+    return m ? (m[1] ?? m[2]).slice(0, 12) : null
+}
+export function diagText(g) {
+    if (!g) return ""
+    const parts = [g.origin === "worker" ? "worker" : g.origin.replace("_", " "), g.bucket && g.bucket.replace("_", " "), g.phase,
+        g.hidden == null ? null : g.hidden ? "hidden" : "visible", g.build && `host ${g.build}`,
+        g.workerBuild && g.workerBuild !== g.build ? `worker ${g.workerBuild}` : null, g.digest && `wasm ${g.digest}`]
+    return parts.filter(Boolean).join(" · ")
+}
+
 const fmt = (v, d) => Number.isFinite(v) ? v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–"
 const qtyFmt = v => v === 0 ? "" : v >= 1000 ? fmt(v, 0) : v >= 1 ? fmt(v, 3) : fmt(v, 4)
 function priceDigits(rows) {
@@ -210,7 +238,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             const li = lastInput
             host.compute(p.instance, `book:${srcKey(f.source)}`, f.generation, BOOK_OP, body).then(
                 text => { li.ms = Math.round(performance.now() - t0); complete(a.plugin, a.token, null, text, p) },
-                err => complete(a.plugin, a.token, err?.code || "error", null, p, publicCode(err)))
+                err => complete(a.plugin, a.token, err?.code || "error", null, p, publicCode(err), err?.diag))
         }
     }
 
@@ -221,15 +249,15 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         return m ? m[1] : null
     }
 
-    function complete(id, token, error, text = null, p = plugins.get(id), public_code = null) {
+    function complete(id, token, error, text = null, p = plugins.get(id), public_code = null, diag = null) {
         const f = p?.inflight.get(token)
         p?.inflight.delete(token)
         let out = null
         if (!error) { try { out = JSON.parse(text) } catch (_) { error = "invalid_output" } }
         const r = book("done", { plugin: id, token, error, public_code })
-        if (!r.admit || plugins.get(id) !== p) counters.fenced++
-        else if (!error) p.shown = { token, frame: f, out }
-        else p.shown = null
+        if (!r.admit || plugins.get(id) !== p) counters.fenced++   // stale: never touches this instance's diagnostic
+        else if (!error) { p.shown = { token, frame: f, out }; p.diag = null }
+        else { p.shown = null; p.diag = bookDiag(diag, error, p.digest) }
         run(r.actions)
         render()
     }
@@ -238,13 +266,13 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         if (suspended) { p.reload = true; return }   // loaded by resume()
         const seq = p.loadSeq = (p.loadSeq ?? 0) + 1
         p.reload = true
-        let ok = true, code = null, pub = null
-        try { await host.load(p.instance, p.spec.bytes, JSON.stringify(p.spec.params ?? {})) } catch (err) { ok = false; code = err?.code || "load_failed"; pub = publicCode(err) }
+        let ok = true, code = null, pub = null, diag = null
+        try { await host.load(p.instance, p.spec.bytes, JSON.stringify(p.spec.params ?? {})) } catch (err) { ok = false; code = err?.code || "load_failed"; pub = publicCode(err); diag = err?.diag }
         if (plugins.get(p.id) !== p) { host.disable(p.instance); return }
         if (p.loadSeq !== seq) return   // cancelled by suspend(); resume() reloads
         p.reload = false
         const r = book("loaded", { plugin: p.id, load_key: p.loadKey, ok, error: code, public_code: pub })
-        if (r.admit) run(r.actions)
+        if (r.admit) { p.diag = ok ? null : bookDiag(diag, code, p.digest); run(r.actions) }
         render()
     }
 
@@ -256,7 +284,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         }
         for (const id of r.start ?? []) {
             const s = want.get(id)
-            const p = { id, name: s.name || id, loadKey: s.loadKey, spec: s, instance: nextInstance++, inflight: new Map(), shown: null }
+            const p = { id, name: s.name || id, loadKey: s.loadKey, spec: s, instance: nextInstance++, inflight: new Map(), shown: null, diag: null, digest: shortDigest(s.digest) }
             plugins.set(id, p)
             start(p)
         }
@@ -332,6 +360,10 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         }
     }
 
+    // Diagnostic of the CURRENT fault only: bound to its code; a stale one
+    // (other code, fault cleared) is never shown.
+    function faultDiag(p, v) { return v?.fault && p.diag && p.diag.code === v.fault ? p.diag : null }
+
     // Admitted, fresh view for a plugin (coordinator decides; token must match).
     function current(p) {
         const v = views.get(p.id)
@@ -374,15 +406,24 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             const r = shown?.out
             const f = shown?.frame
             const age = v?.age_ms != null ? `${(v.age_ms / 1000).toFixed(1)}s` : ""
+            const diag = faultDiag(p, v)
             const meta = v?.fault ? `fault ${v.hint ?? v.fault}` : v?.state === "starting" ? "starting…" : v?.state === "stale" ? "result stale — withdrawn"
                 : v?.state === "unavailable" ? `not computed — ${metaReason(v.missing, metaAvailability()) ?? "metadata missing"}`
                 : r ? `qty ${r.unit} · ${v.state === "updating" ? "updating" : "live"} ${age}` : ""
             box.dataset.view = v?.state ?? "none"
             setText(box.firstChild, `${p.name}${meta ? " · " + meta : ""}`)
+            // Readable fault diagnostic (current instance + current fault only).
+            const dt = diagText(diag)
+            if (dt) {
+                if (!p.dom.diag) { p.dom.diag = el("div", "book-diag"); p.dom.diag.setAttribute("role", "note") }
+                setText(p.dom.diag, `diagnostic: ${dt}`)
+            }
+            // Presence change re-lays the box (rare: fault set/cleared).
+            if (!!dt !== !!p.dom.hasDiag) { p.dom.hasDiag = !!dt; p.dom.shown = undefined }
             blocks.push(box)
             if (p.dom.shown === shown) continue
             p.dom.shown = shown
-            box.replaceChildren(box.firstChild)
+            box.replaceChildren(...[box.firstChild, dt ? p.dom.diag : null].filter(Boolean))
             if (r) {
                 counters.rowBuilds++
                 const d = priceDigits(r.rows)
@@ -468,7 +509,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             plugins: [...plugins.values()].map(p => {
                 const v = views.get(p.id), s = current(p)
                 return { id: p.id, state: v?.fault ? (v.fatal ? "fault" : "ready") : v?.state === "starting" ? "starting" : "ready",
-                    fault: v?.fault ?? null, publicCode: v?.public_code ?? null, hint: v?.hint ?? null, missing: v?.missing ?? [], rows: s?.out?.rows?.length ?? 0, unit: s?.out?.unit ?? null,
+                    fault: v?.fault ?? null, publicCode: v?.public_code ?? null, hint: v?.hint ?? null, diag: faultDiag(p, v), missing: v?.missing ?? [], rows: s?.out?.rows?.length ?? 0, unit: s?.out?.unit ?? null,
                     view: v?.state ?? null, seq: s?.frame.seq ?? null, generation: s?.frame.generation ?? null, bestBid: s?.out?.best_bid ?? null, ageMs: v?.age_ms ?? null }
             }), counters: { ...counters }, lastInput: lastInput && { ...lastInput } }),
     }
