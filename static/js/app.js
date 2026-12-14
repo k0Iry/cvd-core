@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-21"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-21"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-21"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-22"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-22"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-22"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -687,7 +687,7 @@ const backboneSeries = chart.addSeries(LightweightCharts.LineSeries, {
 let registry = buildRegistry([])
 let renderers = new Map()          // output key -> renderer
 let pluginPrefs = { enabled: {}, modes: {} }
-let discoveryError = ""
+let indicatorsUnavailable = ""
 let paneSummaryEls = []
 let pluginLayoutGeneration = 0
 const currentMode = () => useAggregateMode() ? "aggregate" : "source"
@@ -783,9 +783,9 @@ function forEachRenderer(callback) {
 // Replace the whole registry only when the descriptor signature changes;
 // renderers for removed/changed plugins are destroyed so nothing stale stays.
 // readout_only outputs get no renderer (never drawn, no native series).
-function applyPluginDescriptors(entries, error = "") {
-    discoveryError = error
-    const next = buildRegistry(entries)
+function applyPluginDescriptors(descriptors, error = "") {
+    indicatorsUnavailable = error
+    const next = buildRegistry(descriptors)
     if (next.signature === registry.signature) {
         registry = next
         renderPluginControls()
@@ -1068,7 +1068,7 @@ function approveMeta(descriptor, params, strict = false) {
 }
 
 function registryFromRecords() {
-    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r)).map(r => ({ id: r.id, status: "ready", descriptor: r.descriptor, error: null })), localUnavailable)
+    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r)).map(r => r.descriptor), localUnavailable)
 }
 
 function setImportNotice(kind, text) {
@@ -1084,7 +1084,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-21", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-22", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
@@ -1228,8 +1228,7 @@ async function setLocalParamsNow(id, values) {
 
 function pluginStateSummary() {
     const notes = []
-    if (discoveryError) notes.push(`Indicators unavailable: ${discoveryError}`)
-    for (const item of registry.pending) notes.push(`${item.id} ${item.status}${item.error?.code ? " " + item.error.code : ""}`)
+    if (indicatorsUnavailable) notes.push(`Indicators unavailable: ${indicatorsUnavailable}`)
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
     for (const plugin of registry.plugins) {
         const fault = pluginFault(plugin)
@@ -1247,8 +1246,7 @@ function renderPluginState() {
 }
 
 // Toolbar indicator multiselect: one trigger + popup of checkbox rows (one per
-// ready plugin plus disabled placeholders for configured-but-not-ready ones),
-// generated from discovery and reconciled in place across rerenders.
+// imported local plugin), reconciled in place across rerenders.
 let indicatorMenu = null
 function renderPluginControls() {
     renderPluginState()

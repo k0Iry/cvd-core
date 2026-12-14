@@ -183,7 +183,7 @@ globalThis.__cvd = {
         const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
         for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 200 && Math.abs(d[i] - 47) < 10 && Math.abs(d[i + 1] - 128) < 10 && Math.abs(d[i + 2] - 237) < 10) n++ } return n },
     // Registry change (pane removal/re-creation) through the app's own path.
-    applyLocalSubset: keep => applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && keep.includes(r.id)).map(r => ({ id: r.id, status: "ready", descriptor: r.descriptor, error: null }))),
+    applyLocalSubset: keep => applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && keep.includes(r.id)).map(r => r.descriptor)),
     pluginIds: () => [...localRecords.values()].filter(r => !isBookRecord(r)).map(r => r.id),
     seriesHandle: key => renderers.get(key)?.seriesHandle?.(),
     segmentedInfo: () => [...renderers.values()].filter(r => r.output.kind === "segmented_lines").map(r => ({ key: r.output.key, count: r.seriesCount(), entries: r.entries().map(e => ({ kind: e.kind, marker: e.marker, width: e.lineWidth, color: e.color, points: e.series.data().length })) })),
@@ -191,7 +191,7 @@ globalThis.__cvd = {
     settle: () => new Promise(r => { const t = () => localCompute && localCompute.idle() ? requestAnimationFrame(() => requestAnimationFrame(r)) : setTimeout(t, 20); t() }),
     localHost: () => localHost, localRecords: () => localRecords, localValues: () => localValues, localCompute: () => localCompute,
     faults: () => Object.fromEntries([...localRecords.keys()].map(id => [id, localCompute?.fault(id)]).filter(([, f]) => f)),
-    registry: () => ({ plugins: registry.plugins.map(p => p.id), pending: registry.pending.map(p => ({ id: p.id, status: p.status })) }),
+    registry: () => ({ plugins: registry.plugins.map(p => p.id), rejected: registry.rejected.map(p => ({ id: p.id, message: p.message })) }),
     epoch: () => baseEpoch,
     // Actual LWC series state per plugin (not app-level prefs).
     pluginSeries: id => [...renderers.values()].filter(r => r.output.pluginId === id).map(r => { const s = r.seriesHandle?.(); return { key: r.output.key, visible: !!s && s.options().visible !== false, points: s ? s.data().length : 0 } }),

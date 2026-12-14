@@ -92,31 +92,24 @@ export function normalizeDescriptor(raw) {
 
 const isBarKind = output => !output.readoutOnly && (output.kind === "histogram" || output.kind === "dual_range")
 
-// `entries` are parsed discovery items { id, status, descriptor, error }.
-// Returns { plugins, pending, rejected, panes, signature }:
-//  * plugins: status "ready" with a valid descriptor (whose id must match);
-//  * pending: configured but not drawable yet/anymore (starting, failed,
-//    disabled, unavailable) -> labelled controls, refreshed by the app;
-//  * rejected: ready but invalid descriptors (never half-registered).
-export function buildRegistry(entries) {
+// `descriptors` are approved local plugin descriptors (record ids already
+// validated against descriptor ids on import/restore).
+// Returns { plugins, rejected, panes, signature }:
+//  * plugins: valid descriptors;
+//  * rejected: duplicate or invalid descriptors (never half-registered).
+export function buildRegistry(descriptors) {
     const plugins = []
-    const pending = []
     const rejected = []
     const seen = new Set()
-    for (const entry of Array.isArray(entries) ? entries : []) {
-        if (!entry) continue
-        if (seen.has(entry.id)) { rejected.push({ id: entry.id, message: `duplicate indicator id ${entry.id}` }); continue }
-        seen.add(entry.id)
-        if (entry.status !== "ready" || !entry.descriptor) {
-            pending.push({ id: entry.id, status: entry.status === "ready" ? "unavailable" : entry.status, error: entry.error ?? null })
-            continue
-        }
+    for (const descriptor of Array.isArray(descriptors) ? descriptors : []) {
+        if (!descriptor) continue
+        const id = descriptor.id
+        if (seen.has(id)) { rejected.push({ id, message: `duplicate indicator id ${id}` }); continue }
+        seen.add(id)
         try {
-            const plugin = normalizeDescriptor(entry.descriptor)
-            if (plugin.id !== entry.id) throw new Error(`descriptor id ${plugin.id} does not match ${entry.id}`)
-            plugins.push(plugin)
+            plugins.push(normalizeDescriptor(descriptor))
         } catch (error) {
-            rejected.push({ id: entry.id, message: String(error?.message ?? error) })
+            rejected.push({ id, message: String(error?.message ?? error) })
         }
     }
     const panes = [{ id: "price", label: "Price", outputs: [], groups: new Map() }]
@@ -144,7 +137,7 @@ export function buildRegistry(entries) {
     }
     panes.forEach((pane, index) => { pane.index = index })
     const signature = JSON.stringify(plugins.map(p => [p.id, p.version, p.outputs.map(o => [o.id, o.kind, o.paneId, o.readoutOnly, o.layers, o.style])]))
-    return { plugins, pending, rejected, panes, signature }
+    return { plugins, rejected, panes, signature }
 }
 
 // The active output of an exclusive group: persisted choice, else first declared.
@@ -614,25 +607,24 @@ export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, 
         return { label: 'Quality unknown', tooltip: 'No retained source evidence for this bar; coverage unknown.' };
     }
     const entries = q.sources.filter(s => s && typeof s === 'object');
+    const stale = (latest || q.retained === true) && (!Number.isFinite(now) || now - q.observed_at_ms > STALE_MS ||
+        !Number.isFinite(q.status_observed_at_ms) || now - q.status_observed_at_ms > STALE_MS);
+    const prefix = `${retainedNote(q)}${stale ? (q.retained === true ? 'Retained observation stale. ' : 'Latest snapshot stale. ') : ''}`;
     if (!aggregate) {
         const source = entries.find(s => s.exchange === scope?.exchange && s.market === scope?.market);
         if (!source) return { label: 'Quality unknown', tooltip: 'No matching source observation for this selection; coverage unknown.' };
-        const stale = (latest || q.retained === true) && (!Number.isFinite(now) || now - q.observed_at_ms > STALE_MS ||
-            !Number.isFinite(q.status_observed_at_ms) || now - q.status_observed_at_ms > STALE_MS);
         const missing = source.contribution === 'missing' || source.contribution === 'carried';
         const recovering = ['starting', 'recovering', 'needs_backfill', 'unavailable'].includes(source.recovery);
         const label = missing ? 'Source missing' : recovering ? 'Source recovering' : source.recovery !== 'live' ? 'Source unknown' : 'Source ·';
         return { label: stale ? (label === 'Source ·' ? 'Source stale' : `${label} · stale`) : label,
-            tooltip: `${retainedNote(q)}${stale ? (q.retained === true ? 'Retained observation stale. ' : 'Latest snapshot stale. ') : ''}${source.exchange} ${source.market}: ${source.contribution || 'unknown'}, recovery ${source.recovery || 'unknown'}; bar ${source.bar_time ?? 'unknown'}, last trade ${stamp(source.last_trade_ms)}. Inputs observed ${stamp(q.observed_at_ms)}; status observed ${stamp(q.status_observed_at_ms)}. Aggregate delivery observation only, not proof of selected-feed completeness; ${q.bar_state === 'elapsed' ? 'elapsed is not final' : 'bar forming'}.` };
+            tooltip: `${prefix}${source.exchange} ${source.market}: ${source.contribution || 'unknown'}, recovery ${source.recovery || 'unknown'}; bar ${source.bar_time ?? 'unknown'}, last trade ${stamp(source.last_trade_ms)}. Inputs observed ${stamp(q.observed_at_ms)}; status observed ${stamp(q.status_observed_at_ms)}. Aggregate delivery observation only, not proof of selected-feed completeness; ${q.bar_state === 'elapsed' ? 'elapsed is not final' : 'bar forming'}.` };
     }
     const sources = entries.map(s => `${s.exchange || '?'} ${s.market || '?'}: ${s.contribution || 'unknown'}, recovery ${s.recovery || 'unknown'} (bar ${s.bar_time ?? 'unknown'}, last trade ${stamp(s.last_trade_ms)})`);
-    const stale = (latest || q.retained === true) && (!Number.isFinite(now) || now - q.observed_at_ms > STALE_MS ||
-        !Number.isFinite(q.status_observed_at_ms) || now - q.status_observed_at_ms > STALE_MS);
     const missing = entries.some(s => s.contribution === 'missing' || s.contribution === 'carried');
     const recovery = entries.some(s => ['starting', 'recovering', 'needs_backfill', 'unavailable'].includes(s.recovery));
     const unknownRecovery = entries.length !== q.sources.length || entries.some(s => !['starting','live','recovering','needs_backfill','unavailable'].includes(s.recovery));
     const partial = missing || recovery || (Number.isFinite(q.expected_sources) && Number.isFinite(q.present_sources) && q.present_sources < q.expected_sources);
     const label = stale ? (missing ? 'Quality missing · stale' : recovery ? 'Quality recovering · stale' : 'Quality stale')
         : missing ? 'Quality missing' : recovery ? 'Quality recovering' : partial ? 'Quality partial' : unknownRecovery ? 'Quality unknown' : 'Quality ·';
-    return { label, tooltip: `${retainedNote(q)}${stale ? (q.retained === true ? 'Retained observation stale. ' : 'Latest snapshot stale. ') : ''}${q.bar_state === 'elapsed' ? 'Elapsed, not final. ' : 'Forming. '}Coverage ${q.coverage || 'unverified'}; ${q.present_sources ?? '?'} / ${q.expected_sources ?? '?'} same-bucket participants, not completeness. Inputs observed ${stamp(q.observed_at_ms)}; recovery status observed ${stamp(q.status_observed_at_ms)}. ${sources.join('; ')}` };
+    return { label, tooltip: `${prefix}${q.bar_state === 'elapsed' ? 'Elapsed, not final. ' : 'Forming. '}Coverage ${q.coverage || 'unverified'}; ${q.present_sources ?? '?'} / ${q.expected_sources ?? '?'} same-bucket participants, not completeness. Inputs observed ${stamp(q.observed_at_ms)}; recovery status observed ${stamp(q.status_observed_at_ms)}. ${sources.join('; ')}` };
 }

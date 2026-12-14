@@ -58,15 +58,19 @@ test('approved-descriptor projection: panes, groups, readout_only, widths and CS
     assert.equal(plugin.outputs[0].style.color.startsWith('#'), true, 'unsafe colour replaced by palette')
     assert.equal(plugin.outputs[0].style.lineWidth, undefined, 'out-of-range CSS width falls back to renderer default')
     assert.equal(plugin.label.length, 60, 'display text bounded')
+    // buildRegistry takes raw APPROVED descriptors (record/descriptor id
+    // agreement is enforced upstream at restore/import; see restore test below).
     const reg = buildRegistry([
-        { id: 'p', status: 'ready', descriptor: d([{ key: 'x', pane: 'separate', pane_group: 'g', type: 'histogram' }, { key: 'y', pane: 'separate', pane_group: 'g', type: 'dual_range' },
-            { key: 'z', pane: 'separate', pane_group: 'g', type: 'line' }, { key: 't', pane: 'separate', pane_group: 'g', type: 'line', readout_only: true }]) },
-        { id: 'p', status: 'ready', descriptor: d([{ key: 'q', pane: 'price', type: 'line' }], { version: '2' }) },
-        { id: 'starting.one', status: 'starting', descriptor: null },
-        { id: 'mismatch', status: 'ready', descriptor: d([{ key: 'q', pane: 'price', type: 'line' }]) },
+        d([{ key: 'x', pane: 'separate', pane_group: 'g', type: 'histogram' }, { key: 'y', pane: 'separate', pane_group: 'g', type: 'dual_range' },
+            { key: 'z', pane: 'separate', pane_group: 'g', type: 'line' }, { key: 't', pane: 'separate', pane_group: 'g', type: 'line', readout_only: true }]),
+        d([{ key: 'q', pane: 'price', type: 'line' }], { version: '2' }),
+        null,
+        { id: 'malformed', version: '1', name: 'M' },
     ])
-    assert.deepEqual(reg.rejected.map(r => r.message), ['duplicate indicator id p', 'descriptor id p does not match mismatch'])
-    assert.deepEqual(reg.pending, [{ id: 'starting.one', status: 'starting', error: null }])
+    assert.deepEqual(reg.rejected.map(r => r.id), ['p', 'malformed'])
+    assert.equal(reg.rejected[0].message, 'duplicate indicator id p')
+    assert.ok(reg.rejected[1].message, 'malformed descriptor (no outputs) rejected, not half-registered')
+    assert.deepEqual(reg.plugins.map(p => [p.id, p.version]), [['p', '1']], 'first copy wins; duplicate never replaces it')
     assert.equal(reg.panes[1].outputs.find(o => o.id === 't').readoutOnly, true)
     const widths = normalizeDescriptor(d([{ key: 's', pane: 'price', type: 'segmented_lines', layers: 3, widths: [2, 4, 6] }, { key: 'l', pane: 'price', type: 'line', widths: [5] }, { key: 'e', pane: 'price', type: 'line' }]))
     assert.deepEqual(widths.outputs[0].layers.map(l => l.lineWidth), [2, 4, 6])
@@ -80,4 +84,26 @@ test('approved-descriptor projection: panes, groups, readout_only, widths and CS
     assert.equal(activeGroupOutput(group, undefined).key, 'p/x', 'first declared is the default mode')
     assert.equal(activeGroupOutput(group, 'p/y').key, 'p/y')
     assert.equal(activeGroupOutput(group, 'p/missing').key, 'p/x')
+})
+
+// Restore boundary: the record/descriptor id agreement buildRegistry relies on
+// is enforced when stored records are restored (validRecord + Rust approval),
+// so a mismatched record never reaches the registry.
+test('restore boundary: stored record whose descriptor id mismatches its record id is skipped', async () => {
+    const fs = require('node:fs')
+    const { harness, TEST_DESCRIPTORS } = require('./app-harness.cjs')
+    const coord = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || path.join(__dirname, '../static/wasm-host/cvd_browser_coordinator.wasm'))
+    const h = harness({}, { descriptors: null })
+    const rec = (id, descriptor) => ({ id, descriptor, bytes: new Uint8Array([0, 97, 115, 109]).buffer, sha256: 'ab', enabled: true, importedAt: 1, params: {} })
+    h.run(`(() => { const bytes = ${JSON.stringify([...coord])}; let n = 0
+        fetch = async () => { if (n++) throw new Error('no host in unit test'); return { arrayBuffer: async () => new Uint8Array(bytes).buffer } }
+        openPluginDb = async () => ({ all: async () => __stored })
+    })()`)
+    h.run(`var __stored = []`)
+    const cvd = TEST_DESCRIPTORS[0]
+    h.run(`__stored = [(${rec})('cvd', ${JSON.stringify(cvd)}), (${rec})('other', ${JSON.stringify(cvd)})]`)
+    await h.run('initLocalPlugins()')
+    assert.deepEqual(h.run('JSON.stringify([...localRecords.keys()])'), '["cvd"]')
+    assert.equal(h.run('JSON.stringify(registry.plugins.map(p => p.id))'), '["cvd"]')
+    assert.match(h.run('importNotice.text'), /1 stored plugin record\(s\) were invalid and skipped/)
 })

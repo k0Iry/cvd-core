@@ -1,197 +1,161 @@
 {
-  "_comment": "Synthetic host envelopes for plugin-ui tests: /indicators discovery shape, /history base bars (no server indicator results), one live append and one legacy server indicator frame that the current app must ignore. Values are hand-made, not an independent numerical oracle.",
-  "discovery": {
-    "api_version": 1,
-    "indicators": [
-      {
-        "descriptor": {
-          "abi": 1,
-          "context": {
-            "bars": 0,
-            "per_tf": {}
-          },
-          "description": "Established cumulative taker quote delta from the host (projection, not recomputed)",
-          "id": "cvd",
-          "inputs": [
-            "cvd",
-            "aggregate_cvd"
-          ],
-          "live": true,
-          "name": "Cumulative Volume Delta (CVD)",
-          "outputs": [
-            {
-              "colors": [
-                "#56ccf2"
-              ],
-              "key": "cvd",
-              "label": "CVD",
-              "pane": "separate",
-              "pane_group": null,
-              "readout_only": false,
-              "type": "line",
-              "widths": []
-            }
-          ],
-          "params": [],
-          "version": "1.0.0"
-        },
-        "error": null,
-        "id": "cvd",
-        "modes": [
-          "source",
-          "aggregate"
-        ],
-        "restarts": 0,
-        "status": "ready",
-        "version": "1.0.0"
+  "_comment": "Synthetic plugin-ui fixture: approved local plugin descriptors (as fed from validated import/restore records), /history base bars (no server indicator results), one live append and one legacy server indicator frame that the current app must ignore. Values are hand-made, not an independent numerical oracle.",
+  "descriptors": [
+    {
+      "abi": 1,
+      "context": {
+        "bars": 0,
+        "per_tf": {}
       },
-      {
-        "descriptor": {
-          "abi": 1,
-          "context": {
-            "bars": 0,
-            "per_tf": {}
-          },
-          "description": "Per-bar Delta, or Buy/Sell nominal taker quote turnover (no FX conversion)",
-          "id": "flow",
-          "inputs": [
-            "delta",
-            "aggregate_delta",
-            "quote_volume",
-            "aggregate_quote_volume"
+      "description": "Established cumulative taker quote delta from the host (projection, not recomputed)",
+      "id": "cvd",
+      "inputs": [
+        "cvd",
+        "aggregate_cvd"
+      ],
+      "live": true,
+      "name": "Cumulative Volume Delta (CVD)",
+      "outputs": [
+        {
+          "colors": [
+            "#56ccf2"
           ],
-          "live": true,
-          "name": "Flow",
-          "outputs": [
-            {
-              "colors": [
-                "#27ae60",
-                "#eb5757"
-              ],
-              "key": "delta",
-              "label": "Delta",
-              "pane": "separate",
-              "pane_group": "flow",
-              "readout_only": false,
-              "type": "histogram",
-              "widths": []
-            },
-            {
-              "colors": [
-                "#27ae60",
-                "#eb5757"
-              ],
-              "key": "buy_sell",
-              "label": "Buy/Sell",
-              "pane": "separate",
-              "pane_group": "flow",
-              "readout_only": false,
-              "type": "dual_range",
-              "widths": []
-            },
-            {
-              "colors": [
-                "#27ae60",
-                "#eb5757"
-              ],
-              "key": "total",
-              "label": "Total",
-              "pane": "separate",
-              "pane_group": "flow",
-              "readout_only": true,
-              "type": "line",
-              "widths": []
-            }
-          ],
-          "params": [],
-          "version": "1.0.0"
-        },
-        "error": null,
-        "id": "flow",
-        "modes": [
-          "source",
-          "aggregate"
-        ],
-        "restarts": 0,
-        "status": "ready",
-        "version": "1.0.0"
+          "key": "cvd",
+          "label": "CVD",
+          "pane": "separate",
+          "pane_group": null,
+          "readout_only": false,
+          "type": "line",
+          "widths": []
+        }
+      ],
+      "params": [],
+      "version": "1.0.0"
+    },
+    {
+      "abi": 1,
+      "context": {
+        "bars": 0,
+        "per_tf": {}
       },
-      {
-        "descriptor": {
-          "abi": 1,
-          "context": {
-            "bars": 500,
-            "per_tf": {}
-          },
-          "description": "Example plugin: rolling high/low midline and range width",
-          "id": "example.range",
-          "inputs": [
-            "price",
-            "aggregate_price"
+      "description": "Per-bar Delta, or Buy/Sell nominal taker quote turnover (no FX conversion)",
+      "id": "flow",
+      "inputs": [
+        "delta",
+        "aggregate_delta",
+        "quote_volume",
+        "aggregate_quote_volume"
+      ],
+      "live": true,
+      "name": "Flow",
+      "outputs": [
+        {
+          "colors": [
+            "#27ae60",
+            "#eb5757"
           ],
-          "live": true,
-          "name": "Range (example)",
-          "outputs": [
-            {
-              "colors": [
-                "#bb6bd9"
-              ],
-              "key": "mid",
-              "label": "Mid",
-              "pane": "price",
-              "pane_group": null,
-              "readout_only": false,
-              "type": "line",
-              "widths": []
-            },
-            {
-              "colors": [
-                "#bb6bd9",
-                "#bb6bd9"
-              ],
-              "key": "width",
-              "label": "Range",
-              "pane": "separate",
-              "pane_group": "range",
-              "readout_only": false,
-              "type": "histogram",
-              "widths": []
-            }
-          ],
-          "params": [
-            {
-              "default": 20,
-              "key": "length",
-              "label": "Length",
-              "max": 500,
-              "min": 2,
-              "type": "int"
-            },
-            {
-              "default": "high_low",
-              "key": "source",
-              "label": "Price source",
-              "options": [
-                "high_low",
-                "close"
-              ],
-              "type": "choice"
-            }
-          ],
-          "version": "0.1.0"
+          "key": "delta",
+          "label": "Delta",
+          "pane": "separate",
+          "pane_group": "flow",
+          "readout_only": false,
+          "type": "histogram",
+          "widths": []
         },
-        "error": null,
-        "id": "example.range",
-        "modes": [
-          "source",
-          "aggregate"
-        ],
-        "restarts": 0,
-        "status": "ready",
-        "version": "0.1.0"
-      }
-    ]
-  },
+        {
+          "colors": [
+            "#27ae60",
+            "#eb5757"
+          ],
+          "key": "buy_sell",
+          "label": "Buy/Sell",
+          "pane": "separate",
+          "pane_group": "flow",
+          "readout_only": false,
+          "type": "dual_range",
+          "widths": []
+        },
+        {
+          "colors": [
+            "#27ae60",
+            "#eb5757"
+          ],
+          "key": "total",
+          "label": "Total",
+          "pane": "separate",
+          "pane_group": "flow",
+          "readout_only": true,
+          "type": "line",
+          "widths": []
+        }
+      ],
+      "params": [],
+      "version": "1.0.0"
+    },
+    {
+      "abi": 1,
+      "context": {
+        "bars": 500,
+        "per_tf": {}
+      },
+      "description": "Example plugin: rolling high/low midline and range width",
+      "id": "example.range",
+      "inputs": [
+        "price",
+        "aggregate_price"
+      ],
+      "live": true,
+      "name": "Range (example)",
+      "outputs": [
+        {
+          "colors": [
+            "#bb6bd9"
+          ],
+          "key": "mid",
+          "label": "Mid",
+          "pane": "price",
+          "pane_group": null,
+          "readout_only": false,
+          "type": "line",
+          "widths": []
+        },
+        {
+          "colors": [
+            "#bb6bd9",
+            "#bb6bd9"
+          ],
+          "key": "width",
+          "label": "Range",
+          "pane": "separate",
+          "pane_group": "range",
+          "readout_only": false,
+          "type": "histogram",
+          "widths": []
+        }
+      ],
+      "params": [
+        {
+          "default": 20,
+          "key": "length",
+          "label": "Length",
+          "max": 500,
+          "min": 2,
+          "type": "int"
+        },
+        {
+          "default": "high_low",
+          "key": "source",
+          "label": "Price source",
+          "options": [
+            "high_low",
+            "close"
+          ],
+          "type": "choice"
+        }
+      ],
+      "version": "0.1.0"
+    }
+  ],
   "history": {
     "bars": [
       {

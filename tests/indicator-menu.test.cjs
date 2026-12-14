@@ -63,16 +63,18 @@ test('Escape closes and returns focus; outside pointer closes; inside pointer do
     assert.equal(h.run('pluginMenuEl.hidden'), true)
 })
 
-test.skip('RETIRED(server indicator transport; browser computes locally, see B-browser.md) empty, pending and failed entries are understandable and disabled', () => {
+test('empty registry is understandable; duplicate/invalid descriptors are rejected with a visible note, never half-registered', () => {
     const empty = harness({}, { descriptors: [] })
     assert.match(trigger(empty).label, /Indicators · 0/)
-    assert.match(empty.run('__menuEmpty().textContent'), /No indicators available/)
-    const h = harness({}, { descriptors: [...TEST_DESCRIPTORS,
-        { id: 'x.pending', status: 'starting', descriptor: null },
-        { id: 'x.bad', status: 'failed', descriptor: null, error: { code: 'incompatible' } }] })
-    assert.equal(row(h, 'x.pending').children[0].disabled, true)
-    assert.match(row(h, 'x.bad').title, /failed incompatible/)
+    assert.match(empty.run('__menuEmpty().textContent'), /No local indicators imported/)
+    const h = harness({}, { descriptors: [...TEST_DESCRIPTORS, TEST_DESCRIPTORS[0],
+        entry({ id: 'x.bad', version: '0.0.1', name: 'Bad' })] })
+    assert.equal(h.run('JSON.stringify(registry.plugins.map(p => p.id))'), '["cvd","flow","bands"]')
+    assert.equal(row(h, 'x.bad'), undefined)
     assert.match(trigger(h).label, /Indicators · 3/)
+    const notes = h.run('pluginStateSummary().join("\\n")')
+    assert.match(notes, /cvd rejected: duplicate indicator id cvd/)
+    assert.match(notes, /x\.bad rejected: /)
 })
 
 test('rows are keyed generically for arbitrary plugin ids', () => {
@@ -97,7 +99,7 @@ test('trigger is a disclosure, not a menu popup; tooltip says selected', () => {
 })
 
 test('Tab order follows CURRENT rendered rows; Shift+Tab from first returns to trigger; trigger Shift+Tab / empty Tab close', () => {
-    const h = harness({}, { descriptors: [...TEST_DESCRIPTORS, { id: 'x.pending', status: 'starting', descriptor: null }] })
+    const h = harness()
     const key = (target, shiftKey = false) => h.run(`(() => { let p = false; __menuKeydown({ key: 'Tab', shiftKey: ${shiftKey}, target: ${target}, preventDefault() { p = true } }); return p })()`)
     trigger(h).onclick()
     // Tab from trigger enters first enabled row.
@@ -107,7 +109,7 @@ test('Tab order follows CURRENT rendered rows; Shift+Tab from first returns to t
     assert.equal(key('__control("cvd")', true), true)
     assert.equal(h.run('document.activeElement'), trigger(h))
     assert.equal(h.run('pluginMenuEl.hidden'), false)
-    // Tab from LAST enabled row (bands; x.pending is disabled) closes.
+    // Tab from LAST enabled row (bands) closes.
     key('__control("bands")')
     assert.equal(h.run('pluginMenuEl.hidden'), true)
     // Shift+Tab from trigger leaves backwards natively and closes.

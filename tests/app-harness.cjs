@@ -3,11 +3,11 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-// Synthetic discovery entries in the real host shape ({id, status,
-// descriptor}) with SDK v1 descriptors. `bands` is a generic segmented_lines
+// Synthetic approved local plugin descriptors (SDK v1), fed directly to the
+// registry as the app does from validated records. `bands` is a generic segmented_lines
 // test plugin with arbitrary synthetic values, not any real algorithm. Real
 // plugin WASM numerics are exercised only by the Chromium gates.
-const entry = descriptor => ({ id: descriptor.id, status: 'ready', descriptor: { abi: 1, context: { bars: 0 }, params: [], inputs: [], live: true, ...descriptor } })
+const entry = descriptor => ({ abi: 1, context: { bars: 0 }, params: [], inputs: [], live: true, ...descriptor })
 const out = (key, label, pane, pane_group, colors, type, extra = {}) => ({ key, label, pane, pane_group, colors, widths: [], readout_only: false, type, ...extra })
 const TEST_DESCRIPTORS = [
     entry({ id: 'cvd', version: '1.0.0', name: 'Cumulative Volume Delta (CVD)', outputs: [out('cvd', 'CVD', 'separate', null, ['#56ccf2'], 'line')] }),
@@ -81,9 +81,9 @@ function __applyLocal(id, mode, output) {
         localValues.set(k, col)
     }
 }
-{ const real = applyPluginDescriptors; applyPluginDescriptors = (entries, ...rest) => {
-    for (const e of entries || []) if (e && e.descriptor && !localRecords.has(e.id)) localRecords.set(e.id, { id: e.id, name: e.id, enabled: true, descriptor: e.descriptor, params: {} })
-    return real(entries, ...rest) } }
+{ const real = applyPluginDescriptors; applyPluginDescriptors = (descriptors, ...rest) => {
+    for (const d of descriptors || []) if (d && typeof d.id === 'string' && !localRecords.has(d.id)) localRecords.set(d.id, { id: d.id, name: d.id, enabled: true, descriptor: d, params: {} })
+    return real(descriptors, ...rest) } }
 // Rows live in the popup (outside the toolbar); collect them at any depth.
 function __pluginRows(node = pluginMenuEl, found = []) { for (const c of node.children ?? []) { if (c.dataset?.plugin) found.push(c); else __pluginRows(c, found) } return found }
 const __menuEmpty = () => { const walk = n => n.dataset?.empty !== undefined ? n : (n.children ?? []).map(walk).find(Boolean); return walk(pluginMenuEl) }

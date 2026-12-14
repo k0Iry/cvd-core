@@ -1,5 +1,5 @@
 // Generic plugin UI behaviour on the real app.js. tests/fixtures/plugin-web.json
-// holds small hand-made host envelopes (/indicators discovery shape, /history
+// holds small hand-made fixtures (approved local plugin descriptors, /history
 // base bars, one live append, one legacy server indicator frame that must be
 // ignored); its values are synthetic, not an independent numerical oracle.
 // Scope-change clearing of local results is covered in tests/local-compute.test.mjs.
@@ -15,7 +15,7 @@ const live = h => h.series.filter(item => !item.removed)
 const respond = body => `async () => ({ ok: true, json: async () => (${JSON.stringify(body)}) })`
 
 async function realHarness(options = {}) {
-    const h = harness({}, { descriptors: options.discovery ?? FIXTURE.discovery.indicators, projection: false })
+    const h = harness({}, { descriptors: options.descriptors ?? FIXTURE.descriptors, projection: false })
     h.run(`modeConnectionsReady = true; fetch = ${respond(options.history ?? FIXTURE.history)}`)
     await h.run('loadInitial()')
     h.flushFrames(); h.writes.length = 0

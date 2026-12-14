@@ -38,7 +38,7 @@ if want coordinator; then
     sha256sum "$A" ) > "$OUT/coordinator.log" 2>&1; record coordinator $?
 fi
 if want node; then
-  ( inject node && node --test tests/*.test.cjs tests/*.test.mjs static/js/*.test.cjs ) > "$OUT/node-tests.log" 2>&1; record node $?
+  ( inject node && node --test tests/*.test.cjs tests/*.test.mjs ) > "$OUT/node-tests.log" 2>&1; record node $?
 fi
 # Real-LWC plugin renderer regression (penultimate/historical update,
 # null<->value, both band edges, empty->update->clear occupancy).

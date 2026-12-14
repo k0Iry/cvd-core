@@ -13,6 +13,10 @@ import * as panelMod from '../static/js/book-panel.js'
 
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL('../static/wasm-host/cvd_browser_coordinator.wasm', import.meta.url))
 const { harness } = createRequire(import.meta.url)('./app-harness.cjs')
+// The exact versioned host-bridge specifier book-panel.js imports (no hardcoded build tag).
+const PANEL_SRC = fs.readFileSync(new URL('../static/js/book-panel.js', import.meta.url), 'utf8')
+const BRIDGE_VERSION = PANEL_SRC.match(/from "\.\.\/wasm-host\/host-bridge\.js\?v=([\w.-]+)"/)?.[1]
+const importVersionedBridge = () => { assert.ok(BRIDGE_VERSION, 'book-panel imports a versioned host-bridge'); return import(`../static/wasm-host/host-bridge.js?v=${BRIDGE_VERSION}`) }
 const INPUT_FIELDS = ['po', 'ph', 'pl', 'price_close', 'apo', 'aph', 'apl', 'apc', 'cvd_usdt', 'ac', 'delta_usdt', 'ad', 'bvb', 'abvb', 'svb', 'asvb', 'buy_volume_usdt', 'agb', 'sell_volume_usdt', 'ags']
 const wire = t => Object.fromEntries([['time', t], ...INPUT_FIELDS.map((f, i) => [f, i + t / 60]), ['trades', 3]])
 const bars = n => Array.from({ length: n }, (_, i) => wire((i + 1) * 60))
@@ -41,7 +45,7 @@ const noLeak = (x, ctx = '') => assert.doesNotMatch(JSON.stringify(x) ?? '', /se
 test('shared helpers: one sanitizer for book + bars, unknown metadata dropped, digest prefix only', async () => {
   // file: tests import the unversioned URL; the panel imports the versioned
   // one (same URL as app.js in the served page) -> the SAME shared function.
-  const versioned = await import('../static/wasm-host/host-bridge.js?v=local-wasm-21')
+  const versioned = await importVersionedBridge()
   assert.equal(panelMod.bookDiag, versioned.faultDiag, 'book panel uses the shared function')
   assert.equal(versioned.faultDiag.toString(), faultDiag.toString())
   const g = faultDiag({ ...DIAG, message: SECRET, path: '/x', params: { a: 1 }, loadKey: 'k' }, 'trap', shortDigest(SHA))

@@ -32,12 +32,12 @@ test -s "$COORD" || { echo "FAIL coordinator artifact missing: $COORD"; exit 1; 
 sha256sum "$COORD" > "$OUT/coordinator.sha256"; cat "$OUT/coordinator.sha256"
 echo "== node $(node --version): browser-free unit suite"
 set +e
-CVD_COORDINATOR_WASM=$COORD node --test --test-reporter=tap tests/*.test.cjs tests/*.test.mjs static/js/*.test.cjs > "$OUT/node-tests.log" 2>&1
+CVD_COORDINATOR_WASM=$COORD node --test --test-reporter=tap tests/*.test.cjs tests/*.test.mjs > "$OUT/node-tests.log" 2>&1
 rc=$?; set -e
 tail -n 9 "$OUT/node-tests.log"
 [ "$rc" -eq 0 ] || { grep -n '^not ok' "$OUT/node-tests.log" || true; echo "FAIL node suite rc=$rc"; exit "$rc"; }
 inject inventory
-read -r et ep es <<<"${NODE_UNIT_EXPECT:-281 280 1}"
+read -r et ep es <<<"${NODE_UNIT_EXPECT:-282 282 0}"
 n() { sed -n "s/^# $1 \([0-9]*\)$/\1/p" "$OUT/node-tests.log"; }
 got="$(n tests) $(n pass) $(n fail) $(n skipped)"
 [ "$got" = "$et $ep 0 $es" ] || { echo "FAIL node inventory tests/pass/fail/skipped=$got expected $et $ep 0 $es"; exit 1; }
