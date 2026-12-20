@@ -107,11 +107,15 @@ test('B1: authoritative absence (current epoch, no exact row) is null and cached
   demand(c, 1, 1, bars); await tick(10)
   assert.equal(value(take(pending)), null)
   await tick()
-  demand(c, 2, 1, bars); await tick(10)      // same history basis: cached absence, no request
+  demand(c, 2, 1, bars); await tick(10)      // identical non-live resend: history reused, no recomputation
+  assert.equal(a.requests.length, 1)
+  assert.equal(pending.length, 0, 'no recomputation for unchanged data')
+  bars = bars.map((b, i) => i === bars.length - 1 ? { ...b, price_close: (b.price_close ?? 0) + 1 } : b)
+  demand(c, 3, 1, bars); await tick(10)      // real numeric change, same basis: cached absence, no request
   assert.equal(a.requests.length, 1)
   assert.equal(value(take(pending)), null)
   await tick()
-  demand(c, 3, 2, bars); await tick(10)      // new history basis (reseed): refetched
+  demand(c, 4, 2, bars); await tick(10)      // new history basis (reseed): refetched
   assert.equal(a.requests.length, 2)
 })
 

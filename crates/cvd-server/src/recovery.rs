@@ -25,6 +25,9 @@ use crate::{
 pub(crate) mod spot;
 pub use spot::{enqueue_spot, SpotInput};
 
+#[path = "recovery_backfill.rs"]
+pub(crate) mod backfill;
+
 const MAX_REPLAY_PAGES: usize = 100;
 pub const RECOVERY_CHANNEL_CAPACITY: usize = 8_192;
 const RECOVERY_ATTEMPTS: usize = 20;
@@ -52,6 +55,14 @@ pub struct RecoveryDiagnostics {
     pub rest_latest_ms: Option<i64>,
     pub rest_count: usize,
     pub detail: Option<String>,
+    /// In-memory, non-authoritative Binance startup scan progress. Never
+    /// exposed; every use still requires the boundary predecessor proof.
+    #[serde(skip)]
+    pub(crate) binance_scan: Option<backfill::BinanceScanHint>,
+    /// In-memory, non-serialized Coinbase spot cursorless boundary search
+    /// progress, keyed by the exact durable boundary. Never exposed.
+    #[serde(skip)]
+    pub(crate) spot_scan: Option<backfill::SpotScanHint>,
 }
 
 impl Default for RecoveryDiagnostics {
@@ -66,6 +77,8 @@ impl Default for RecoveryDiagnostics {
             rest_latest_ms: None,
             rest_count: 0,
             detail: None,
+            binance_scan: None,
+            spot_scan: None,
         }
     }
 }
@@ -185,6 +198,12 @@ impl RecoveryCoordinator {
             }
             rest.iter().position(|trade| trade.timestamp_ms >= self.anchor.from_ms).unwrap_or(rest.len())
         };
+        // Cursorless spot handoff: a strictly earlier trade in the batch is the
+        // replay origin, so the first handed-off ID must be its successor.
+        let predecessor = match self.anchor.cursor {
+            None if self.spot_target.is_some() => rest[..start].iter().filter_map(|t| t.id.parse::<u64>().ok()).max(),
+            _ => None,
+        };
 
         let buffered_ids: HashSet<&str> = self.buffer.iter().map(|trade| trade.id.as_str()).collect();
         let buffered_overlap = rest.iter().rev().find(|trade| buffered_ids.contains(trade.id.as_str())).cloned();
@@ -216,7 +235,20 @@ impl RecoveryCoordinator {
         let mut seen = HashSet::new();
         handoff.retain(|trade| seen.insert(trade.id.clone()));
         if self.spot_target.is_some() {
-            if let Err(error) = validate_spot_handoff(&self.anchor, &handoff) {
+            let proof = match predecessor {
+                Some(origin) => {
+                    if handoff.iter().any(|t| {
+                        t.timestamp_ms >= self.anchor.from_ms && t.id.parse::<u64>().is_ok_and(|id| id <= origin)
+                    }) {
+                        return RecoveryDecision::Hole(format!(
+                            "spot history is not ordered across the durable boundary after trade {origin}"
+                        ));
+                    }
+                    RecoveryAnchor { cursor: Some(origin.to_string()), from_ms: self.anchor.from_ms }
+                }
+                None => self.anchor.clone(),
+            };
+            if let Err(error) = validate_spot_handoff(&proof, &handoff) {
                 return RecoveryDecision::Hole(format!("spot history has not closed the ID gap: {error}"));
             }
         }
@@ -330,33 +362,29 @@ async fn binance_before_with_base(
     {
         return Ok(());
     }
-    if cursor.is_none() {
-        validate_binance_startup_window(from_ms.unwrap(), current.timestamp_ms)?;
+    // Without a trade cursor (startup), walk sub-hour windows chronologically
+    // from the durable boundary to the first aggregate trade, proven contiguous
+    // with it; then replay strictly by gap-checked `fromId` pages. Each call is
+    // bounded by MAX_REPLAY_PAGES; ingested trades advance the cursor, so the
+    // next call resumes from it, and closed minutes persist through the outbox.
+    let mut pages = 0;
+    let mut next_id = match cursor {
+        Some(id) => id + 1,
+        None => {
+            let to_ms = current.timestamp_ms;
+            backfill::binance_locate_start(state, shard, base_url, product, from_ms.unwrap(), to_ms, &mut pages).await?
+        }
+    };
+    anyhow::ensure!(next_id <= target, "Binance replay has a trade ID gap");
+    if next_id == target {
+        return Ok(());
     }
-    let mut next_id = cursor.map(|id| id + 1);
-    for _ in 0..MAX_REPLAY_PAGES {
-        let mut request =
-            state.http.get(base_url).query(&[("symbol", product.to_uppercase()), ("limit", "1000".into())]);
-        request = if let Some(id) = next_id {
-            request.query(&[("fromId", id)])
-        } else {
-            request.query(&[("startTime", from_ms.unwrap()), ("endTime", current.timestamp_ms)])
-        };
-        let rows: Vec<AggTrade> = request.send().await?.error_for_status()?.json().await?;
+    loop {
+        let rows =
+            backfill::binance_page(state, base_url, product, &mut pages, &[("fromId", next_id.to_string())]).await?;
         anyhow::ensure!(!rows.is_empty(), "Binance replay not yet available; retaining cursor for retry");
         for row in rows {
-            anyhow::ensure!(
-                row.symbol.as_deref().is_none_or(|native| native == product),
-                "Binance replay symbol mismatch"
-            );
-            if row.id >= target {
-                anyhow::ensure!(
-                    row.id == target && next_id.is_none_or(|expected| expected == target),
-                    "Binance replay has a trade ID gap"
-                );
-                return Ok(());
-            }
-            anyhow::ensure!(next_id.is_none_or(|expected| row.id == expected), "Binance replay has a trade ID gap");
+            anyhow::ensure!(row.id == next_id && row.id < target, "Binance replay has a trade ID gap");
             let price: f64 = row.price.parse()?;
             let (base, quote) = crate::binance::trade_volumes(market, price, row.quantity.parse()?, contract_size)?;
             ingest_trade(
@@ -374,13 +402,12 @@ async fn binance_before_with_base(
                 },
             )
             .await?;
-            next_id = Some(row.id + 1);
-            if next_id == Some(target) {
+            next_id = row.id + 1;
+            if next_id == target {
                 return Ok(());
             }
         }
     }
-    anyhow::bail!("Binance replay page budget exhausted; retaining cursor for next retry")
 }
 
 fn validate_binance_startup_window(from_ms: i64, to_ms: i64) -> Result<()> {
@@ -423,6 +450,7 @@ async fn fetch_recent_with_spot_base(
         (Exchange::Coinbase, Market::Spot) => {
             let url = format!("{spot_base}/products/{}/trades", symbol.coinbase_spot_product().unwrap());
             let mut after = None;
+            let mut complete = false;
             for _ in 0..MAX_REPLAY_PAGES {
                 let mut request = state.http.get(&url).query(&[("limit", "1000")]);
                 if let Some(after) = &after {
@@ -433,6 +461,7 @@ async fn fetch_recent_with_spot_base(
                     response.headers().get("cb-after").and_then(|header| header.to_str().ok()).map(str::to_string);
                 let rows: Vec<CoinbaseSpotTrade> = response.json().await?;
                 if rows.is_empty() {
+                    complete = true;
                     break;
                 }
                 for row in rows {
@@ -448,18 +477,28 @@ async fn fetch_recent_with_spot_base(
                 if cursor.is_some()
                     && trades.iter().map(|t| t.timestamp_ms).max().is_some_and(|latest| latest < from_ms)
                 {
+                    complete = true;
                     break;
                 }
+                // Cursorless: only a strictly earlier trade proves coverage; trades
+                // sharing the boundary millisecond may continue on an older page.
                 if trades
                     .iter()
-                    .any(|trade| cursor.as_ref().map_or(trade.timestamp_ms <= from_ms, |cursor| &trade.id == cursor))
+                    .any(|trade| cursor.as_ref().map_or(trade.timestamp_ms < from_ms, |cursor| &trade.id == cursor))
                 {
+                    complete = true;
                     break;
                 }
                 if next.is_none() || next == after {
+                    complete = true;
                     break;
                 }
                 after = next;
+            }
+            if !complete && cursor.is_none() && !trades.iter().any(|trade| trade.timestamp_ms < from_ms) {
+                // Page budget ran out at the boundary: never present a possibly
+                // split boundary millisecond as covered.
+                trades.retain(|trade| trade.timestamp_ms > from_ms);
             }
         }
 
@@ -485,7 +524,13 @@ pub(crate) async fn store_recovery(shard: &crate::Shard, diagnostics: RecoveryDi
     if current.needs_backfill() {
         false
     } else {
+        // The worker's diagnostics snapshot never carries the spot search
+        // hint; keep the one the chronological pass retained.
+        let spot_scan = current.spot_scan.take();
         *current = diagnostics;
+        if current.spot_scan.is_none() {
+            current.spot_scan = spot_scan;
+        }
         true
     }
 }
@@ -573,6 +618,10 @@ mod spot_tests;
 #[cfg(test)]
 #[path = "recovery_outage_tests.rs"]
 mod outage_tests;
+
+#[cfg(test)]
+#[path = "recovery_backfill_tests.rs"]
+mod backfill_tests;
 
 #[cfg(test)]
 mod tests {

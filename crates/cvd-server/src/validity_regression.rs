@@ -1,0 +1,313 @@
+//! Independent black-box regression for the /history live-validity overlay
+//! (review a75abf4 fable.txt, bug 1 and bug 6).
+//!
+//! Drives ONLY the production producer (`flush_second` / `push_publish`,
+//! outbox -> `persist_bar` via `Outbox::drain`), the production DDL
+//! (`init_db`) and the production `/history` handler. It never reads or
+//! writes the overlay's marks/caches directly.
+//!
+//! Opt-in: `TEST_DATABASE_URL` must point at a disposable test database
+//! (database name must contain "test"). Each test creates a unique private
+//! schema, runs `init_db` in it, and drops it afterwards. Run serially, e.g.
+//!   TEST_DATABASE_URL=... cargo test -p cvd-server validity_regression -- --ignored --test-threads=1
+//!
+//! The snapshot test interleaves deterministically (no sleep) through the
+//! test-only `HISTORY_AFTER_PAGE_READ` hook: a late other-source commit lands
+//! after the page rows are read and before seeds/prices/CVD/flow are read.
+
+use super::*;
+use futures::FutureExt;
+
+const BASE: i64 = 1_700_000_000 - 1_700_000_000 % 3600; // hour-aligned seconds
+const PRICE: f64 = 100.0;
+
+struct Producer {
+    exchange: Exchange,
+    market: Market,
+    symbol: Symbol,
+    aggs: [aggregator::BucketAgg; 5],
+    cvd_closed: f64,
+}
+
+impl Producer {
+    fn new(exchange: Exchange, market: Market, symbol: Symbol) -> Self {
+        Self {
+            exchange,
+            market,
+            symbol,
+            aggs: std::array::from_fn(|_| aggregator::BucketAgg::new()),
+            cvd_closed: 0.0,
+        }
+    }
+
+    /// One completed second carrying `buy_usdt` of buys at PRICE.
+    async fn second(&mut self, state: &AppState, sec: i64, buy_usdt: f64) {
+        let snap = aggregator::SecSnapshot {
+            sec,
+            open_price: PRICE,
+            high_price: PRICE,
+            low_price: PRICE,
+            last_price: PRICE,
+            delta_usdt: buy_usdt,
+            buy_volume_base: buy_usdt / PRICE,
+            sell_volume_base: 0.0,
+            buy_volume_usdt: buy_usdt,
+            sell_volume_usdt: 0.0,
+            trades: 1,
+        };
+        let [a1, a5, a15, a30, a1h] = &mut self.aggs;
+        flush_second(state, self.exchange, self.market, self.symbol, a1, a5, a15, a30, a1h, &mut self.cvd_closed, &snap).await;
+    }
+}
+
+/// 1m bucket label (end second) of the minute starting at `start`.
+fn m1_time(start: i64) -> i64 {
+    start + 59
+}
+
+async fn with_private_db<F, Fut>(f: F)
+where
+    F: FnOnce(PgPool) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let url = std::env::var("TEST_DATABASE_URL").expect("opt-in: set TEST_DATABASE_URL to a disposable test database");
+    let db = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    assert!(database.contains("test"), "refusing non-test database {database:?}");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let schema = format!("cvd_validity_regr_{}_{}", std::process::id(), nanos);
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\"")).execute(&db).await.unwrap();
+    sqlx::query(&format!("SET search_path TO \"{schema}\"")).execute(&db).await.unwrap();
+    init_db(&db).await.unwrap();
+    let empty: i64 = sqlx::query_scalar("SELECT count(*) FROM bars").fetch_one(&db).await.unwrap();
+    assert_eq!(empty, 0, "private schema must start empty");
+    let outcome = std::panic::AssertUnwindSafe(f(db.clone())).catch_unwind().await;
+    let _ = sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE")).execute(&db).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn app(db: PgPool) -> Arc<AppState> {
+    let mut state = tests::state().await;
+    state.db = db;
+    Arc::new(state)
+}
+
+/// Production /history handler; returns the JSON body.
+async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
+    let uri: axum::http::Uri = format!("/history?{query}").parse().unwrap();
+    let q = Query::<Params>::try_from_uri(&uri).unwrap();
+    let resp = history(State(state.clone()), q).await.into_response();
+    assert!(resp.status().is_success(), "{query}: {}", resp.status());
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn times(v: &serde_json::Value, key: &str) -> Vec<i64> {
+    v[key].as_array().unwrap().iter().map(|x| if key == "bars" { x["time"].as_i64().unwrap() } else { x.as_i64().unwrap() }).collect()
+}
+
+const N: i64 = 1700;
+const Q: &str = "exchange=binance&market=spot&symbol=BTC&tf=1m";
+
+/// Publish N closed Binance spot 1m bars (minute k carries k+1 USDT) and persist them.
+async fn publish_1700(state: &AppState) -> Vec<i64> {
+    let mut p = Producer::new(Exchange::Binance, Market::Spot, Symbol::Btc);
+    for k in 0..=N {
+        p.second(state, BASE + 60 * k + 30, (k + 1) as f64).await;
+    }
+    state.outbox.drain(&state.db).await.unwrap();
+    (0..N).map(|k| m1_time(BASE + 60 * k)).collect()
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn validity_overlay_evicted_oldest_page_is_returned_valid() {
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let all = publish_1700(&state).await;
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM bars WHERE exchange='binance' AND market='spot' AND symbol='BTC' AND tf='1m'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(rows, N, "all closed bars persisted");
+        let page = get_history(&state, &format!("{Q}&limit=100&before={}", all[100])).await;
+        assert_eq!(times(&page, "bars"), all[..100].to_vec(), "oldest 100 published bars served");
+        assert!(times(&page, "invalid_times").is_empty(), "no valid bar reported invalid: {:?}", page["invalid_times"]);
+        assert!(page["validity"].as_array().unwrap().iter().all(|m| m["valid"] == true), "no invalid validity mark");
+        for (k, b) in page["bars"].as_array().unwrap().iter().enumerate() {
+            let cvd: f64 = ((k as i64 + 1) * (k as i64 + 2) / 2) as f64;
+            assert_eq!(b["cvd_usdt"].as_f64(), Some(cvd), "bar {k} content");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn validity_overlay_explicit_invalid_remains_invalid() {
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let all = publish_1700(&state).await;
+        // Live corrections to non-renderable, NOT persisted: the DB keeps the
+        // older valid rows. One bucket long evicted from memory, one resident.
+        let (old, recent) = (all[4], all[N as usize - 10]);
+        for t in [old, recent] {
+            let mut bad = tests::bar(t, 1.0);
+            bad.price_close = f64::NAN;
+            push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, bad).await;
+        }
+        let page = get_history(&state, &format!("{Q}&limit=100&before={}", all[100])).await;
+        assert!(!times(&page, "bars").contains(&old), "invalidated evicted bucket withdrawn");
+        assert_eq!(times(&page, "invalid_times"), vec![old], "only the explicit invalid bucket is invalid");
+        assert_eq!(times(&page, "bars").len(), 99, "the other 99 oldest bars stay valid");
+        assert!(page["validity"].as_array().unwrap().iter().any(|m| m["time"] == old && m["valid"] == false));
+        let latest = get_history(&state, &format!("{Q}&limit=100")).await;
+        assert!(!times(&latest, "bars").contains(&recent));
+        assert_eq!(times(&latest, "invalid_times"), vec![recent]);
+        assert_eq!(times(&latest, "bars").len(), 99);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn validity_overlay_latest_valid_page_is_correct() {
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let all = publish_1700(&state).await;
+        let page = get_history(&state, &format!("{Q}&limit=100")).await;
+        assert_eq!(times(&page, "bars"), all[N as usize - 100..].to_vec());
+        assert!(times(&page, "invalid_times").is_empty());
+        assert_eq!(page["newest_time"].as_i64(), all.last().copied());
+        for b in page["bars"].as_array().unwrap() {
+            let k = (b["time"].as_i64().unwrap() - 59 - BASE) / 60;
+            let cvd: f64 = ((k + 1) * (k + 2) / 2) as f64;
+            assert_eq!(b["cvd_usdt"].as_f64(), Some(cvd));
+            assert_eq!(b["delta_usdt"].as_f64(), Some((k + 1) as f64));
+            assert_eq!(b["ac"].as_f64(), Some(cvd), "single source aggregate");
+        }
+        let marks = page["validity"].as_array().unwrap();
+        assert!(marks.iter().all(|m| m["valid"] == true));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn validity_overlay_late_cross_source_finalization_keeps_select_aggregate() {
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let mut binance = Producer::new(Exchange::Binance, Market::Spot, Symbol::Btc);
+        let mut coinbase = Producer::new(Exchange::Coinbase, Market::Spot, Symbol::Btc);
+        let m = BASE;
+        coinbase.second(&state, m + 10, 100.0).await; // coinbase partial, live
+        binance.second(&state, m + 20, 50.0).await;
+        binance.second(&state, m + 70, 1.0).await; // binance closes M, publishes snapshot aggregate
+        coinbase.second(&state, m + 55, 200.0).await; // late coinbase trades in M
+        coinbase.second(&state, m + 75, 1.0).await; // coinbase finalizes M after binance publish
+        state.outbox.drain(&state.db).await.unwrap();
+        let t = m1_time(m);
+        // Actual recomputation from persisted rows of every source in the category.
+        let (cvd, delta, bvb, svb, bvu, svu): (f64, f64, f64, f64, f64, f64) = sqlx::query_as(
+            "SELECT SUM(cvd_usdt), SUM(delta_usdt), SUM(buy_volume_base), SUM(sell_volume_base), \
+             SUM(buy_volume_usdt), SUM(sell_volume_usdt) \
+             FROM bars WHERE symbol='BTC' AND tf='1m' AND market='spot' AND time=$1",
+        )
+        .bind(t)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!((cvd, delta), (350.0, 350.0), "DB holds both finalized sources");
+        assert_eq!((bvb, svb, bvu, svu), (3.5, 0.0, 350.0, 0.0), "DB flow holds both finalized sources");
+        let expect = |label: &str, bar: &serde_json::Value| {
+            assert_eq!(bar["cvd_usdt"].as_f64(), Some(50.0), "{label}: own cvd");
+            assert_eq!(bar["ac"].as_f64(), Some(cvd), "{label}: aggregate CVD = recompute, not stale snapshot");
+            assert_eq!(bar["ad"].as_f64(), Some(delta), "{label}: aggregate delta = recompute");
+            assert_eq!(bar["abvb"].as_f64(), Some(bvb), "{label}: aggregate buy base = recompute");
+            assert_eq!(bar["asvb"].as_f64(), Some(svb), "{label}: aggregate sell base = recompute");
+            assert_eq!(bar["agb"].as_f64(), Some(bvu), "{label}: aggregate buy usdt = recompute");
+            assert_eq!(bar["ags"].as_f64(), Some(svu), "{label}: aggregate sell usdt = recompute");
+        };
+        let bar_at = |page: &serde_json::Value| page["bars"].as_array().unwrap().iter().find(|b| b["time"] == t).expect("bar M served").clone();
+        let page = get_history(&state, &format!("{Q}&limit=10")).await;
+        assert!(times(&page, "invalid_times").is_empty());
+        let live = bar_at(&page);
+        expect("live process", &live);
+        // Fresh process over the same DB (restart): hydrate from persisted rows only.
+        let fresh = app(state.db.clone()).await;
+        hydrate_shard(&fresh, Exchange::Binance, Market::Spot, Symbol::Btc).await.unwrap();
+        hydrate_shard(&fresh, Exchange::Coinbase, Market::Spot, Symbol::Btc).await.unwrap();
+        let fresh_page = get_history(&fresh, &format!("{Q}&limit=10")).await;
+        assert!(times(&fresh_page, "invalid_times").is_empty());
+        let rehydrated = bar_at(&fresh_page);
+        expect("fresh rehydrate", &rehydrated);
+        for k in ["cvd_usdt", "delta_usdt", "ac", "ad", "abvb", "asvb", "agb", "ags"] {
+            assert_eq!(live[k], rehydrated[k], "{k}: same bar identical before and after restart");
+        }
+    })
+    .await;
+}
+
+/// Second connection to the same private schema (the page transaction holds the pool's only one).
+async fn other_connection(db: &PgPool) -> PgPool {
+    let schema: String = sqlx::query_scalar("SELECT current_schema()").fetch_one(db).await.unwrap();
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let other = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    sqlx::query(&format!("SET search_path TO \"{schema}\"")).execute(&other).await.unwrap();
+    other
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn history_page_reads_one_snapshot_despite_late_other_source_commit() {
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let mut binance = Producer::new(Exchange::Binance, Market::Spot, Symbol::Btc);
+        for k in 0..=3 {
+            binance.second(&state, BASE + 60 * k + 30, (k + 1) as f64).await;
+        }
+        state.outbox.drain(&state.db).await.unwrap();
+        let t0 = m1_time(BASE);
+        let other = other_connection(&state.db).await;
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let late = {
+            let (state, other, committed) = (state.clone(), other.clone(), committed.clone());
+            async move {
+                // Coinbase spot finalizes minute 0 and commits on another connection
+                // while the page transaction is open (page rows already read).
+                let mut coinbase = Producer::new(Exchange::Coinbase, Market::Spot, Symbol::Btc);
+                coinbase.second(&state, BASE + 30, 100.0).await;
+                coinbase.second(&state, BASE + 90, 1.0).await;
+                state.outbox.drain(&other).await.unwrap();
+                let n: i64 = sqlx::query_scalar("SELECT count(*) FROM bars WHERE exchange='coinbase' AND time=$1")
+                    .bind(t0)
+                    .fetch_one(&other)
+                    .await
+                    .unwrap();
+                assert_eq!(n, 1, "late other-source row committed");
+                committed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let hook = std::sync::Mutex::new(Some(Box::pin(late) as HistoryHook));
+        let page = HISTORY_AFTER_PAGE_READ.scope(hook, get_history(&state, &format!("{Q}&limit=10"))).await;
+        assert!(committed.load(std::sync::atomic::Ordering::SeqCst), "hook ran inside the page read");
+        assert_eq!(times(&page, "bars"), vec![t0, m1_time(BASE + 60), m1_time(BASE + 120)]);
+        assert!(times(&page, "invalid_times").is_empty());
+        for (k, b) in page["bars"].as_array().unwrap().iter().enumerate() {
+            let k = k as i64;
+            let cvd = ((k + 1) * (k + 2) / 2) as f64;
+            assert_eq!(b["ac"].as_f64(), Some(cvd), "bar {k}: aggregate CVD from the page snapshot only");
+            assert_eq!(b["ad"].as_f64(), Some((k + 1) as f64), "bar {k}: aggregate delta from the page snapshot only");
+            assert_eq!(b["agb"].as_f64(), Some((k + 1) as f64), "bar {k}: aggregate buy usdt from the page snapshot only");
+            assert_eq!(b["apo"].as_f64(), Some(PRICE), "bar {k}: aggregate price from the page snapshot only");
+        }
+        // The commit was real: the next page (new snapshot) includes it.
+        let next = get_history(&state, &format!("{Q}&limit=10")).await;
+        let b0 = &next["bars"][0];
+        assert_eq!((b0["ac"].as_f64(), b0["ad"].as_f64()), (Some(101.0), Some(101.0)), "next snapshot sees the late source");
+        other.close().await;
+    })
+    .await;
+}

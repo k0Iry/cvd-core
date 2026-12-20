@@ -44,6 +44,18 @@ BTC and ETH on Binance spot (USDT/USDC), Binance perpetuals (USDT/USDC linear
 and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
 [instruments](docs/instruments.md).
 
+## Operations notes
+
+- **History:** `/history` pages come from PostgreSQL. For closed bars the
+  database's recomputed cross-source aggregates are authoritative; live
+  validity marks withdraw only bars whose inputs really differ, so paging
+  back in a long-running session no longer returns empty pages.
+- **Browser cache:** the chart keeps a soft cap of about 9,600 bars. Past it,
+  the oldest side outside the visible range is trimmed and re-fetched when
+  you scroll back.
+- **Long outages:** sources recover long gaps on their own. If one reports
+  `needs_backfill`, see [backfill](docs/backfill.md).
+
 ## For developers
 
 - Write your own indicator: see the

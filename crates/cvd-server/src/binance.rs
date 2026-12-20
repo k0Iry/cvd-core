@@ -6,7 +6,7 @@ use tokio::time::{self, Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::ingestion::{ingest_trade, Trade};
-use crate::models::{AggTrade, BinanceCombinedMsg};
+use crate::models::AggTrade;
 use crate::types::{Exchange, Market, QuantitySemantics, Symbol};
 use crate::AppState;
 use tokio_tungstenite::MaybeTlsStream;
@@ -17,6 +17,49 @@ pub(crate) fn market_symbols(market: Market) -> Result<Vec<&'static crate::types
         crate::types::INSTRUMENTS.iter().filter(|i| i.exchange == Exchange::Binance && i.market == market).collect();
     anyhow::ensure!(!sources.is_empty(), "unsupported Binance market {}", market.as_str());
     Ok(sources)
+}
+
+/// Combined-stream frame decoded with its aggTrade body in a single pass
+/// (no intermediate `serde_json::Value`). Any decode failure skips the frame,
+/// exactly as the former two-step decode did.
+#[derive(Deserialize)]
+struct CombinedAggTrade {
+    stream: String,
+    data: AggTrade,
+}
+
+/// exchangeInfo is re-checked at most hourly instead of on every reconnect.
+/// Only successful validations/loads are cached, so failures retry at once.
+const METADATA_TTL: Duration = Duration::from_secs(3600);
+
+type MetadataCache<V> = std::sync::Mutex<HashMap<Market, (Instant, V)>>;
+
+fn validated_markets() -> &'static MetadataCache<()> {
+    static CACHE: std::sync::OnceLock<MetadataCache<()>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn coinm_contract_sizes() -> &'static MetadataCache<HashMap<Symbol, f64>> {
+    static CACHE: std::sync::OnceLock<MetadataCache<HashMap<Symbol, f64>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+async fn cached_metadata<V, F, Fut>(cache: &MetadataCache<V>, market: Market, ttl: Duration, load: F) -> Result<V>
+where
+    V: Clone,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<V>>,
+{
+    let hit = {
+        let entries = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.get(&market).filter(|(at, _)| at.elapsed() < ttl).map(|(_, value)| value.clone())
+    };
+    if let Some(value) = hit {
+        return Ok(value);
+    }
+    let value = load().await?;
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(market, (Instant::now(), value.clone()));
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -86,6 +129,10 @@ pub async fn validate_market_metadata(market: Market) -> Result<()> {
     if market == Market::Coinm {
         return Ok(());
     } // inverse contractSize checked below
+    cached_metadata(validated_markets(), market, METADATA_TTL, || fetch_and_validate_market(market)).await
+}
+
+async fn fetch_and_validate_market(market: Market) -> Result<()> {
     let url = if market.is_spot() {
         "https://api.binance.com/api/v3/exchangeInfo"
     } else {
@@ -104,6 +151,10 @@ pub async fn validate_market_metadata(market: Market) -> Result<()> {
 }
 
 async fn load_contract_sizes() -> Result<HashMap<Symbol, f64>> {
+    cached_metadata(coinm_contract_sizes(), Market::Coinm, METADATA_TTL, fetch_contract_sizes).await
+}
+
+async fn fetch_contract_sizes() -> Result<HashMap<Symbol, f64>> {
     let info: ExchangeInfo = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?
@@ -201,7 +252,7 @@ pub async fn run_binance_market_engine(
                         write.send(Message::Pong(payload)).await?;
                     }
                     Message::Text(txt) => {
-                        let combined: BinanceCombinedMsg = match serde_json::from_str(&txt) {
+                        let combined: CombinedAggTrade = match serde_json::from_str(&txt) {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
@@ -211,10 +262,7 @@ pub async fn run_binance_market_engine(
                             None => continue,
                         };
 
-                        let t: AggTrade = match serde_json::from_value(combined.data) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
+                        let t = combined.data;
                         if t.event_type != "aggTrade" {
                             continue;
                         }
@@ -289,6 +337,49 @@ mod tests {
             assert_eq!(engine.last_trade_id.as_deref(), Some("3"));
             assert_eq!(engine.sec.trades, 1);
         }
+    }
+
+    #[test]
+    fn combined_frame_decodes_trade_in_one_pass_and_rejects_bad_bodies() {
+        let frame: CombinedAggTrade = serde_json::from_str(
+            r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1,"s":"BTCUSDT","a":42,"p":"100.5","q":"2","f":1,"l":2,"T":1001,"m":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(frame.stream, "btcusdt@aggTrade");
+        assert_eq!((frame.data.id, frame.data.trade_time, frame.data.is_buyer_maker), (42, 1001, true));
+        assert_eq!((frame.data.price.as_str(), frame.data.quantity.as_str()), ("100.5", "2"));
+        for skipped in [
+            r#"{"result":null,"id":1}"#,
+            r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade"}}"#,
+            r#"{"stream":"btcusdt@aggTrade","data":[]}"#,
+        ] {
+            assert!(serde_json::from_str::<CombinedAggTrade>(skipped).is_err(), "{skipped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_info_is_cached_on_success_only_and_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = MetadataCache::<u32>::default();
+        let calls = AtomicUsize::new(0);
+        let load = |ok: bool| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if ok {
+                    Ok(7)
+                } else {
+                    Err(anyhow!("exchangeInfo unavailable"))
+                }
+            }
+        };
+        assert!(cached_metadata(&cache, Market::Spot, METADATA_TTL, || load(false)).await.is_err());
+        assert_eq!(cached_metadata(&cache, Market::Spot, METADATA_TTL, || load(true)).await.unwrap(), 7);
+        assert_eq!(cached_metadata(&cache, Market::Spot, METADATA_TTL, || load(false)).await.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "failure retried, success reused");
+        assert_eq!(cached_metadata(&cache, Market::Usdm, METADATA_TTL, || load(true)).await.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "markets are cached independently");
+        assert!(cached_metadata(&cache, Market::Spot, Duration::ZERO, || load(false)).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "expired entries are refetched");
     }
 
     #[test]

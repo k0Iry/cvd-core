@@ -54,7 +54,20 @@ pub struct Demand {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Hist { scope_key: String, history_revision: u64, keep_time: Option<i64>, to_time: Option<i64>, blocked: bool }
+struct Hist {
+    scope_key: String,
+    history_revision: u64,
+    keep_time: Option<i64>,
+    to_time: Option<i64>,
+    blocked: bool,
+    /// Non-live reuse fence: the canonical inputs this History was computed
+    /// on (history basis, mirror edit generation, invalid set, exhaustion).
+    /// A data-revision bump that changed none of them needs no recompute.
+    basis: u64,
+    edit: u64,
+    invalid: Vec<i64>,
+    exhausted: bool,
+}
 
 #[derive(Debug, Clone)]
 enum Kind {
@@ -67,7 +80,7 @@ enum Kind {
 }
 
 #[derive(Debug, Clone)]
-struct Token { id: u64, epoch: u64, scope_key: String, revision: u64, history_revision: u64, mode: String, snap: Vec<Value>, kind: Kind }
+struct Token { id: u64, epoch: u64, scope_key: String, revision: u64, history_revision: u64, edit: u64, invalid: Vec<i64>, exhausted: bool, mode: String, snap: Vec<Value>, kind: Kind }
 
 #[derive(Debug, Default)]
 struct Rt {
@@ -83,6 +96,14 @@ struct Rt {
     periods: Vec<PeriodKind>,
     hist: Option<Hist>,
     live_basis: Option<(String, u64)>,
+    /// Newest canonical time whose output was admitted on the current basis
+    /// (History range end before any stale cutoff, or a live touched time).
+    /// A live (re)init only outputs its newest bar, so bars after this time
+    /// and before the tail are caught up by History before such an init.
+    out_to: Option<i64>,
+    /// A live catch-up History is owed: plan it through the newest cached
+    /// bar (beyond a bounded `want_to_index`), else the reinit gap persists.
+    catch_up: bool,
     older_done: BTreeSet<String>,
     older_cov: BTreeMap<String, (String, usize)>,
     tail_cov: Option<(String, usize)>,
@@ -168,6 +189,9 @@ pub struct Scheduler {
     pfail: BTreeMap<PKey, u64>,
     /// Accepted-demand sequence.
     dseq: u64,
+    /// Mirror edit generation: bumped only when the canonical content of the
+    /// mirror (or the validity of its buckets) actually changes.
+    edit: u64,
 }
 
 /// Outcome of resolving the periods for a plan.
@@ -245,6 +269,8 @@ impl Coordinator {
             rt.loaded = false;
             rt.hist = None;
             rt.live_basis = None;
+            rt.out_to = None;
+            rt.catch_up = false;
             rt.older_done.clear();
             rt.older_cov.clear();
             rt.tail_cov = None;
@@ -296,7 +322,10 @@ impl Coordinator {
         let t = |v: &Value| v.get("time").and_then(Value::as_i64);
         let scope_changed = self.sched.demand.as_ref().is_some_and(|o| o.scope_key != d.scope_key);
         match (bars, tail) {
-            (Some(b), _) => self.sched.bars = b,
+            (Some(b), _) => {
+                if b != self.sched.bars { self.sched.edit += 1 }
+                self.sched.bars = b
+            }
             (None, Some((tail, len))) => {
                 if scope_changed || self.sched.demand.is_none() { return json!({ "need_full": true }) }
                 let mut m = std::mem::take(&mut self.sched.bars);
@@ -307,8 +336,19 @@ impl Coordinator {
                         self.sched.bars = m;
                         return json!({ "need_full": true });
                     }
-                    m.truncate(cut);
-                    m.extend(tail);
+                    let same = cut + tail.len() == m.len() && m[cut..] == tail[..];
+                    if !same {
+                        let old = m.split_off(cut);
+                        m.extend(tail);
+                        if m.len() != len {
+                            // Not applied: restore the mirror unchanged.
+                            m.truncate(cut);
+                            m.extend(old);
+                            self.sched.bars = m;
+                            return json!({ "need_full": true });
+                        }
+                        self.sched.edit += 1;
+                    }
                 }
                 if m.len() != len {
                     self.sched.bars = m;
@@ -326,12 +366,15 @@ impl Coordinator {
                 let rt = self.sched.runtimes.get_mut(&id).unwrap();
                 rt.hist = None;
                 rt.live_basis = None;
+                rt.out_to = None;
+                rt.catch_up = false;
                 if rt.loaded { supersede.push(json!({ "id": id, "inst": rt.instance })) }
             }
         }
         if scope_changed {
             let s = &mut self.sched;
             s.pcache.clear(); s.pfail.clear(); s.pinv.clear(); s.pgen += 1; s.pfloor = s.pgen;
+            s.edit += 1;
         }
         self.sched.dseq += 1;
         let mut view = View::default();
@@ -357,11 +400,35 @@ impl Coordinator {
     fn up_to_date(&self, rt: &Rt) -> bool {
         let Some(d) = &self.sched.demand else { return true };
         if self.sched.bars.is_empty() { return true }
-        let hrev = if rt.live { d.history_revision } else { d.revision };
-        let hist_ok = rt.hist.as_ref().is_some_and(|h| h.scope_key == d.scope_key && h.history_revision == hrev && h.keep_time == self.keep_time(d));
+        let hist_ok = rt.hist.as_ref().is_some_and(|h| self.hist_current(h, rt.live, d) && h.keep_time == self.keep_time(d)
+            && (rt.live || self.covers_to(h, d)));
         if rt.pwait.is_some_and(|q| q == self.sched.dseq) { return true }
         let live_ok = !rt.live || rt.live_basis.as_ref().is_some_and(|(k, r)| *k == d.scope_key && *r == d.revision);
         hist_ok && live_ok && self.pending_older(rt, d).is_none()
+    }
+
+    /// Non-live range coverage: `h` reaches the demanded bounded end. Reuse
+    /// on unchanged inputs never skips an expanded `want_to_index`.
+    fn covers_to(&self, h: &Hist, d: &Demand) -> bool {
+        let n = self.sched.bars.len();
+        let from_idx = d.want_from_index.min(n);
+        let to_idx = d.want_to_index.unwrap_or(n).min(n).max(from_idx);
+        let want = if to_idx > 0 { self.sched.bars.get(to_idx - 1).and_then(|b| b.get("time")).and_then(Value::as_i64) } else { None };
+        match (h.to_time, want) { (_, None) => true, (None, Some(_)) => false, (Some(a), Some(b)) => a >= b }
+    }
+
+    /// Whether `h` was computed on the current basis. Live plugins: the
+    /// history basis. Non-live: the data revision, or (safe reuse) unchanged
+    /// canonical inputs under the same history basis.
+    fn hist_current(&self, h: &Hist, live: bool, d: &Demand) -> bool {
+        if h.scope_key != d.scope_key { return false }
+        if live { return h.history_revision == d.history_revision }
+        // Every non-live acceptance requires unchanged canonical inputs (an
+        // invalidation withdraws values and bumps `edit` even on the same
+        // data revision); a different revision additionally needs the same
+        // history basis and an unblocked result.
+        h.edit == self.sched.edit && h.exhausted == d.exhausted && h.invalid == d.invalid_times
+            && (h.history_revision == d.revision || (!h.blocked && h.basis == d.history_revision))
     }
 
     pub fn sched_pending(&self, id: &str) -> bool {
@@ -381,6 +448,9 @@ impl Coordinator {
             scope_key: d.scope_key.clone(),
             revision: d.revision,
             history_revision: d.history_revision,
+            edit: self.sched.edit,
+            invalid: d.invalid_times.clone(),
+            exhausted: d.exhausted,
             mode: serde_json::to_value(&d.scope.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
             snap: self.sched.bars[n.saturating_sub(SNAP)..].to_vec(),
             kind,
@@ -426,11 +496,11 @@ impl Coordinator {
         let n = self.sched.bars.len();
         let hrev = if live { d.history_revision } else { d.revision };
         let from_idx = d.want_from_index.min(n);
-        let to_idx = d.want_to_index.unwrap_or(n).min(n).max(from_idx);
+        let to_idx = if live && rt.catch_up { n } else { d.want_to_index.unwrap_or(n).min(n) }.max(from_idx);
         let keep_time = self.keep_time(&d);
         let want_to_time = if to_idx > 0 { self.sched.bars.get(to_idx - 1).and_then(|b| b.get("time")).and_then(Value::as_i64) } else { None };
-        let covered = rt.hist.as_ref().is_some_and(|h| h.scope_key == d.scope_key && h.history_revision == hrev && h.keep_time == keep_time
-            && (live || match (h.to_time, want_to_time) { (_, None) => true, (None, Some(_)) => false, (Some(a), Some(b)) => a >= b }));
+        let covered = rt.hist.as_ref().is_some_and(|h| self.hist_current(h, live, &d) && h.keep_time == keep_time
+            && (live || self.covers_to(h, &d)));
         let want = Self::want_json(&d);
         if !covered {
             let times = self.times_of(from_idx, to_idx);
@@ -439,7 +509,9 @@ impl Coordinator {
                 Err(e) if e.code == "invalid_window" => {
                     self.reset(id);
                     let rt = self.sched.runtimes.get_mut(id).unwrap();
-                    rt.hist = Some(Hist { scope_key: d.scope_key.clone(), history_revision: hrev, keep_time, to_time: want_to_time, blocked: true });
+                    rt.hist = Some(Hist { scope_key: d.scope_key.clone(), history_revision: hrev, keep_time, to_time: want_to_time, blocked: true,
+                        basis: d.history_revision, edit: self.sched.edit, invalid: d.invalid_times.clone(), exhausted: d.exhausted });
+                    rt.out_to = want_to_time;
                     rt.tail_cov = Some(("unavailable".into(), 0));
                     rt.live_basis = None;
                     rt.prune_older(&d);
@@ -488,10 +560,32 @@ impl Coordinator {
         }
         // Live tick: LiveInit or bounded LiveUpdate from the mirrored tail.
         let cap = ctx + 1 + LIVE_REPLACE_SLACK;
-        let tail = self.sched.bars[n.saturating_sub(cap)..].to_vec();
-        let times = self.times_of(n.saturating_sub(cap), n);
+        let times = if self.sched.runtimes[id].periods.is_empty() { Vec::new() } else { self.times_of(n.saturating_sub(cap), n) };
         let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
-        let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &tail, &d.invalid_times)?;
+        // Borrow the mirror tail in place (no per-tick clone of the window).
+        let bars = std::mem::take(&mut self.sched.bars);
+        let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &bars[n.saturating_sub(cap)..], &d.invalid_times);
+        self.sched.bars = bars;
+        let plan = plan?;
+        // A (re)init outputs only its newest bar. If admitted outputs stop
+        // before the bar preceding it (long hidden/asleep catch-up beyond the
+        // window, failed session, ...), catch the missed bars up with the
+        // canonical History first; the invalid-boundary reinit keeps its own
+        // fail-closed semantics.
+        if plan.op == OP_LIVE_INIT && plan.reason != "invalid" {
+            let o = self.sched.runtimes[id].out_to;
+            let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let k = o.map_or(n, |o| self.sched.bars.partition_point(|b| bt(b) <= o));
+            if k + 1 < n {
+                self.pending.remove(id);
+                let from = self.sched.bars.get(k).map(bt);
+                let rt = self.sched.runtimes.get_mut(id).unwrap();
+                rt.hist = None;
+                rt.catch_up = true;
+                ev.push(json!({ "ev": "log", "msg": "local plugin live catch-up via history", "id": id, "from": from }));
+                return Ok(json!({ "act": "again", "events": ev }));
+            }
+        }
         if plan.op == 0 && plan.reason == "invalid_window" {
             let view = self.withdraw(id, &d, plan.touched.first().copied(), None);
             let rt = self.sched.runtimes.get_mut(id).unwrap();
@@ -561,6 +655,7 @@ impl Coordinator {
             // Scoped: only lookups of the invalidated times are fenced/evicted.
             let s = &mut self.sched;
             s.pgen += 1;
+            s.edit += 1;
             for &t in times {
                 s.pinv.insert(t, s.pgen);
                 if s.pinv.len() > PERIOD_CACHE_CAP * 8 { if let Some((_, g)) = s.pinv.pop_first() { s.pfloor = s.pfloor.max(g) } }
@@ -719,6 +814,12 @@ impl Coordinator {
         }
         let stale_from = if tok.revision != d.revision { changed_from_time(&tok.snap, &self.sched.bars) } else { None };
         let want = json!({ "scope_key": tok.scope_key, "revision": tok.revision, "history_revision": tok.history_revision, "mode": tok.mode });
+        // Newest current bar before the stale cutoff (outputs there were admitted).
+        let before_stale = stale_from.and_then(|sf| {
+            let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let i = self.sched.bars.partition_point(|b| bt(b) < sf);
+            (i > 0).then(|| bt(&self.sched.bars[i - 1]))
+        });
         let rt = self.sched.runtimes.get_mut(id).unwrap();
         let out = output.cloned().unwrap_or(Value::Null);
         match tok.kind {
@@ -747,7 +848,13 @@ impl Coordinator {
             Kind::History { keep_time, plan, coverage, need_before, range } => {
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
                 let hrev = if rt.live { tok.history_revision } else { tok.revision };
-                rt.hist = Some(Hist { scope_key: tok.scope_key.clone(), history_revision: hrev, keep_time, to_time: range.1, blocked: false });
+                rt.hist = Some(Hist { scope_key: tok.scope_key.clone(), history_revision: hrev, keep_time, to_time: range.1, blocked: false,
+                    basis: tok.history_revision, edit: tok.edit, invalid: tok.invalid.clone(), exhausted: tok.exhausted });
+                rt.catch_up = false;
+                rt.out_to = match (range.1, stale_from) {
+                    (Some(to), Some(sf)) if sf <= to => before_stale,
+                    (to, _) => to,
+                };
                 rt.tail_cov = Some((coverage, need_before));
                 rt.prune_older(&d);
                 let (c, nb) = rt.aggregate();
@@ -785,6 +892,23 @@ impl Coordinator {
                 rt.ops[(op - 2) as usize] += 1;
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
                 rt.live_basis = Some((tok.scope_key.clone(), tok.revision));
+                // Coverage follows ADMITTED outputs: touched times at/after the
+                // stale cutoff were not merged, and older outputs there were
+                // computed on replaced inputs, so coverage ends before it.
+                if let Some(&t) = touched.iter().filter(|&&t| stale_from.map_or(true, |s| t < s)).max() {
+                    rt.out_to = Some(rt.out_to.map_or(t, |o| o.max(t)))
+                }
+                if let Some(sf) = stale_from {
+                    if rt.out_to.is_some_and(|o| o >= sf) { rt.out_to = before_stale }
+                    // Overlay values at/after the cutoff were computed on
+                    // replaced inputs: evict them so the catch-up History is
+                    // not overwritten by them (LiveInit only re-emits the tail).
+                    let pre = format!("{id}/");
+                    for (k, col) in self.sched.vals.iter_mut() {
+                        if !k.starts_with(&pre) { continue }
+                        if let Some((_, ov)) = &mut col.ov { let _ = ov.split_off(&sf); }
+                    }
+                }
                 let view = self.merge(id, &tok.mode, true, &out, stale_from, (None, None), d.history_revision);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "live", "op": op, "touched": touched, "stale_from": stale_from, "view": view.json() }));
                 let rt = rt_mut(self, id);

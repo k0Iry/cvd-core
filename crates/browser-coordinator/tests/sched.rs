@@ -316,3 +316,317 @@ fn scope_change_clears_and_drop_values_is_explicit() {
     let r = call(&mut c, json!({ "cmd": "demand", "scope": s2, "scope_key": "s2", "revision": 9, "history_revision": 9, "bars": bars(10), "want_from_index": 0, "want_to_index": 10 }));
     assert_eq!(r["view"]["clear"], true);
 }
+
+
+// ---- real scheduling: live catch-up, repeated live, non-live reuse ---------
+
+/// Deterministic per-bar plugin (value = time + 0.5): History outputs
+/// `bars[output_from..]`, LiveInit only its newest bar, LiveUpdate its ops.
+fn sim_output(op: u64, body: &Value) -> Value {
+    let times: Vec<i64> = match op {
+        1 => body["bars"].as_array().unwrap()[body["output_from"].as_u64().unwrap() as usize..].iter().map(|b| b["time"].as_i64().unwrap()).collect(),
+        2 => vec![body["bars"].as_array().unwrap().last().unwrap()["time"].as_i64().unwrap()],
+        3 => body["ops"].as_array().unwrap().iter().map(|o| o["bar"]["time"].as_i64().unwrap()).collect(),
+        _ => unreachable!(),
+    };
+    let vals = times.iter().map(|t| json!(*t as f64 + 0.5)).collect();
+    line(&times, vals)
+}
+/// Drive `next`/`done` until idle; returns the compute ops issued.
+fn drive(c: &mut Coordinator) -> Vec<u64> {
+    let mut ops = Vec::new();
+    for _ in 0..64 {
+        let n = next(c);
+        match n["act"].as_str().unwrap() {
+            "idle" => return ops,
+            "again" => continue,
+            "compute" => {
+                let op = n["op"].as_u64().unwrap();
+                ops.push(op);
+                let body: Value = serde_json::from_str(n["body"].as_str().unwrap()).unwrap();
+                done_out(c, &n["token"], sim_output(op, &body));
+            }
+            a => panic!("unexpected act {a}: {n}"),
+        }
+    }
+    panic!("no quiescence: {ops:?}")
+}
+fn tick(c: &mut Coordinator, rev: u64, from: i64, to: i64) {
+    let tail: Vec<Value> = (from..=to).map(|i| bar(i * 60, 0.0)).collect();
+    let r = call(c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": rev, "history_revision": 1,
+        "tail": tail, "len": to, "want_from_index": 0, "want_to_index": to }));
+    assert_eq!(r["need_full"], false, "{r}");
+}
+/// Same accepted values as a fresh coordinator computing the full cache once.
+fn full_values(live: bool, n: i64, invalid: &[i64]) -> Value {
+    let mut c = Coordinator::new();
+    call(&mut c, json!({ "cmd": "plugins", "list": [{ "id": "a", "load_key": "k" }] }));
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 1, "history_revision": 1, "bars": bars(n),
+        "want_from_index": 0, "want_to_index": n, "invalid_times": invalid }));
+    let l = next(&mut c);
+    done(&mut c, &l["token"], None, Some(json!({ "live": live, "context": { "bars": 2 } })));
+    drive(&mut c);
+    c.sched_values_json("a")
+}
+fn missing(c: &Coordinator, n: i64) -> Vec<i64> {
+    let v = c.sched_values_json("a");
+    (3..=n).map(|i| i * 60).filter(|t| v["a/x|source"].get(t.to_string()).is_none()).collect()
+}
+
+#[test]
+fn live_catch_up_beyond_window_outputs_every_bar_with_full_parity() {
+    let mut c = loaded(true);
+    assert_eq!(drive(&mut c), vec![1, 2]);
+    // Hidden tab / sleep: 200 bars arrive at once (> context + 1 + slack), no history basis change.
+    tick(&mut c, 2, 301, 500);
+    let ops = drive(&mut c);
+    assert_eq!(ops, vec![1, 2], "catch-up History before the reinit, then live");
+    assert_eq!(missing(&c, 500), Vec::<i64>::new(), "no hole between the old session and the new tail");
+    assert_eq!(c.sched_values_json("a"), full_values(true, 500, &[]), "resume == full");
+}
+
+#[test]
+fn repeated_live_and_gap_ticks_stay_bounded_and_complete() {
+    let mut c = loaded(true);
+    drive(&mut c);
+    let mut n = 300;
+    let mut rev = 1;
+    for round in 0..3 {
+        for _ in 0..4 {
+            rev += 1; n += 1;
+            tick(&mut c, rev, n, n);
+            assert_eq!(drive(&mut c), vec![3], "ordinary close is one bounded LiveUpdate (round {round})");
+        }
+        // within-window catch-up: still a bounded delta, never a History
+        rev += 1; tick(&mut c, rev, n + 1, n + 40); n += 40;
+        assert_eq!(drive(&mut c), vec![3]);
+        // beyond-window gap: one History catch-up then reinit
+        rev += 1; tick(&mut c, rev, n + 1, n + 150); n += 150;
+        assert_eq!(drive(&mut c), vec![1, 2]);
+        assert_eq!(missing(&c, n), Vec::<i64>::new());
+        // the forming bar keeps updating in place
+        rev += 1;
+        let r = call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": rev, "history_revision": 1,
+            "tail": [bar(n * 60, 7.0)], "len": n, "want_from_index": 0, "want_to_index": n }));
+        assert_eq!(r["need_full"], false);
+        assert_eq!(drive(&mut c), vec![3]);
+    }
+    assert_eq!(c.sched_values_json("a"), full_values(true, n, &[]));
+}
+
+#[test]
+fn failed_live_session_after_missed_bars_is_caught_up() {
+    let mut c = loaded(true);
+    drive(&mut c);
+    tick(&mut c, 2, 301, 310);
+    let u = next(&mut c);
+    assert_eq!(u["op"], 3);
+    done(&mut c, &u["token"], Some("sequence_gap"), None);
+    // the reinit would only output bar 310: bars 301..309 must come from History
+    assert_eq!(drive(&mut c), vec![1, 2]);
+    assert_eq!(missing(&c, 310), Vec::<i64>::new());
+}
+
+#[test]
+fn catch_up_spanning_invalid_bucket_fails_closed_like_full() {
+    let mut c = loaded(true);
+    drive(&mut c);
+    let tail: Vec<Value> = (301..=500).map(|i| bar(i * 60, 0.0)).collect();
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1,
+        "tail": tail, "len": 500, "want_from_index": 0, "want_to_index": 500, "invalid_times": [350 * 60] }));
+    drive(&mut c);
+    assert_eq!(call(&mut c, json!({ "cmd": "inspect", "plugin": "a" }))["code"], "invalid_input_window");
+    let v = c.sched_values_json("a");
+    assert!(v["a/x|source"].as_object().map_or(true, |m| !m.contains_key(&(350 * 60).to_string())), "never bridged");
+    assert_eq!(v, full_values(true, 500, &[350 * 60]), "resume == full at an invalid boundary");
+}
+
+#[test]
+fn non_live_skips_recompute_only_when_inputs_are_unchanged() {
+    let mut c = loaded(false);
+    assert_eq!(drive(&mut c), vec![1]);
+    // data revision bump with an identical tail: nothing to recompute
+    let r = call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1,
+        "tail": [bar(300 * 60, 0.0)], "len": 300, "want_from_index": 0, "want_to_index": 300 }));
+    assert_eq!(r["need_full"], false);
+    assert_eq!(call(&mut c, json!({ "cmd": "pending", "plugin": "a" })), false);
+    assert_eq!(drive(&mut c), Vec::<u64>::new());
+    // identical full resend: still nothing
+    demand(&mut c, 3, 1, &bars(300));
+    assert_eq!(drive(&mut c), Vec::<u64>::new());
+    // changed forming bar: recompute
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 4, "history_revision": 1,
+        "tail": [bar(300 * 60, 3.0)], "len": 300, "want_from_index": 0, "want_to_index": 300 }));
+    assert_eq!(drive(&mut c), vec![1]);
+    // validity change on identical bars: recompute (fails closed)
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 5, "history_revision": 1,
+        "tail": [bar(300 * 60, 3.0)], "len": 300, "want_from_index": 0, "want_to_index": 300, "invalid_times": [100 * 60] }));
+    drive(&mut c);
+    assert_eq!(call(&mut c, json!({ "cmd": "inspect", "plugin": "a" }))["code"], "invalid_input_window");
+    // explicit invalidation of a cached bucket with the same demand inputs re-plans
+    let mut c = loaded(false);
+    drive(&mut c);
+    call(&mut c, json!({ "cmd": "invalidate", "times": [200 * 60] }));
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1,
+        "tail": [bar(300 * 60, 0.0)], "len": 300, "want_from_index": 0, "want_to_index": 300 }));
+    assert_eq!(drive(&mut c), vec![1], "withdrawn values are recomputed, never assumed current");
+}
+
+// ---- review a75abf4: bounded catch-up, reuse fence inputs, stale live coverage ----
+
+#[test]
+fn bounded_live_demand_catch_up_terminates_and_covers_tail() {
+    let mut c = Coordinator::new();
+    call(&mut c, json!({ "cmd": "plugins", "list": [{ "id": "a", "load_key": "k" }] }));
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 1, "history_revision": 1, "bars": bars(500),
+        "want_from_index": 0, "want_to_index": 300 }));
+    let l = next(&mut c);
+    done(&mut c, &l["token"], None, Some(json!({ "live": true, "context": { "bars": 2 } })));
+    let ops = drive(&mut c); // panics on a recompute loop
+    assert_eq!(ops.iter().filter(|&&o| o == 2).count(), 1, "{ops:?}");
+    assert_eq!(missing(&c, 500), Vec::<i64>::new());
+    assert_eq!(drive(&mut c), Vec::<u64>::new(), "quiescent");
+    // bounded beyond-window catch-up on a later tick also terminates
+    let tail: Vec<Value> = (501..=700).map(|i| bar(i * 60, 0.0)).collect();
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1,
+        "tail": tail, "len": 700, "want_from_index": 0, "want_to_index": 300 }));
+    drive(&mut c);
+    assert_eq!(missing(&c, 700), Vec::<i64>::new());
+}
+
+#[test]
+fn inflight_history_reuse_fence_uses_token_inputs_not_current_demand() {
+    // newly invalid bucket under identical bars/history basis
+    let mut c = loaded(false);
+    let h = next(&mut c);
+    assert_eq!(h["op"], 1);
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1,
+        "tail": [bar(300 * 60, 0.0)], "len": 300, "want_from_index": 0, "want_to_index": 300, "invalid_times": [100 * 60] }));
+    let body: Value = serde_json::from_str(h["body"].as_str().unwrap()).unwrap();
+    done_out(&mut c, &h["token"], sim_output(1, &body));
+    assert_eq!(call(&mut c, json!({ "cmd": "pending", "plugin": "a" })), true, "invalid outputs must be replanned");
+    drive(&mut c);
+    assert_eq!(call(&mut c, json!({ "cmd": "inspect", "plugin": "a" }))["code"], "invalid_input_window");
+    // exhaustion change while in flight
+    let mut c = loaded(false);
+    let h = next(&mut c);
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1,
+        "tail": [bar(300 * 60, 0.0)], "len": 300, "want_from_index": 0, "want_to_index": 300, "exhausted": true }));
+    let body: Value = serde_json::from_str(h["body"].as_str().unwrap()).unwrap();
+    done_out(&mut c, &h["token"], sim_output(1, &body));
+    assert_eq!(drive(&mut c), vec![1], "exhaustion change is replanned");
+}
+
+#[test]
+fn same_revision_invalidation_replans_history() {
+    let mut c = loaded(false);
+    assert_eq!(drive(&mut c), vec![1]);
+    call(&mut c, json!({ "cmd": "invalidate", "times": [200 * 60] }));
+    assert!(!missing(&c, 300).is_empty());
+    demand(&mut c, 1, 1, &bars(300)); // same revision resent
+    assert_eq!(drive(&mut c), vec![1], "withdrawn values are recomputed");
+    assert_eq!(missing(&c, 300), Vec::<i64>::new());
+}
+
+#[test]
+fn stale_live_completion_coverage_reflects_admitted_outputs_only() {
+    let mut c = loaded(true);
+    drive(&mut c);
+    tick(&mut c, 2, 301, 310);
+    let u = next(&mut c);
+    assert_eq!(u["op"], 3);
+    // replace 310 + append 311 while the update is in flight
+    let r = call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 3, "history_revision": 1,
+        "tail": [bar(310 * 60, 4.0), bar(311 * 60, 0.0)], "len": 311, "want_from_index": 0, "want_to_index": 311 }));
+    assert_eq!(r["need_full"], false);
+    let body: Value = serde_json::from_str(u["body"].as_str().unwrap()).unwrap();
+    let r = done_out(&mut c, &u["token"], sim_output(3, &body));
+    assert_eq!(evs(&r, "result")[0]["stale_from"], 310 * 60);
+    let u2 = next(&mut c);
+    assert_eq!(u2["op"], 3, "corrective update");
+    done(&mut c, &u2["token"], Some("sequence_gap"), None);
+    drive(&mut c);
+    assert_eq!(missing(&c, 311), Vec::<i64>::new(), "bar 310 recovered");
+}
+
+// ---- review a75abf4 (2): expanded bounded non-live demand, stale live overlay ----
+
+/// Content-dependent plugin: value = the bar's `price_close` (detects stale inputs).
+fn sim_px(op: u64, body: &Value) -> Value {
+    let bs: Vec<Value> = match op {
+        1 => body["bars"].as_array().unwrap()[body["output_from"].as_u64().unwrap() as usize..].to_vec(),
+        2 => vec![body["bars"].as_array().unwrap().last().unwrap().clone()],
+        3 => body["ops"].as_array().unwrap().iter().map(|o| o["bar"].clone()).collect(),
+        _ => unreachable!(),
+    };
+    let times: Vec<i64> = bs.iter().map(|b| b["time"].as_i64().unwrap()).collect();
+    line(&times, bs.iter().map(|b| b["price_close"].clone()).collect())
+}
+fn drive_px(c: &mut Coordinator) -> Vec<u64> {
+    let mut ops = Vec::new();
+    for _ in 0..64 {
+        let n = next(c);
+        match n["act"].as_str().unwrap() {
+            "idle" => return ops,
+            "again" => continue,
+            "compute" => {
+                let op = n["op"].as_u64().unwrap();
+                ops.push(op);
+                let body: Value = serde_json::from_str(n["body"].as_str().unwrap()).unwrap();
+                done_out(c, &n["token"], sim_px(op, &body));
+            }
+            a => panic!("unexpected act {a}: {n}"),
+        }
+    }
+    panic!("no quiescence: {ops:?}")
+}
+fn tick_k(c: &mut Coordinator, rev: u64, i: i64, k: f64) {
+    let r = call(c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": rev, "history_revision": 1,
+        "tail": [bar(i * 60, k)], "len": i, "want_from_index": 0, "want_to_index": i }));
+    assert_eq!(r["need_full"], false, "{r}");
+}
+
+#[test]
+fn non_live_reuse_still_covers_expanded_bounded_demand() {
+    let mut c = Coordinator::new();
+    call(&mut c, json!({ "cmd": "plugins", "list": [{ "id": "a", "load_key": "k" }] }));
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 1, "history_revision": 1, "bars": bars(500),
+        "want_from_index": 0, "want_to_index": 300 }));
+    let l = next(&mut c);
+    done(&mut c, &l["token"], None, Some(json!({ "live": false, "context": { "bars": 2 } })));
+    assert_eq!(drive(&mut c), vec![1]);
+    // unchanged canonical inputs + history basis, newer revision, wider range
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 2, "history_revision": 1, "bars": bars(500),
+        "want_from_index": 0, "want_to_index": 500 }));
+    assert_eq!(call(&mut c, json!({ "cmd": "pending", "plugin": "a" })), true, "expanded range is not up to date");
+    assert_eq!(drive(&mut c), vec![1]);
+    assert_eq!(missing(&c, 500), Vec::<i64>::new());
+    assert_eq!(c.sched_values_json("a"), full_values(false, 500, &[]));
+    // narrowing back within coverage under the same inputs still reuses
+    call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 3, "history_revision": 1, "bars": bars(500),
+        "want_from_index": 0, "want_to_index": 400 }));
+    assert_eq!(drive(&mut c), Vec::<u64>::new());
+}
+
+#[test]
+fn stale_live_completion_evicts_obsolete_overlay_before_catch_up_history() {
+    let mut c = loaded(true);
+    assert_eq!(drive_px(&mut c), vec![1, 2]);
+    // replacement update of 300 in flight
+    tick_k(&mut c, 2, 300, 1.0);
+    let u = next(&mut c);
+    assert_eq!(u["op"], 3);
+    // replace 300 again + append beyond the live window while in flight
+    let mut tail = vec![bar(300 * 60, 2.0)];
+    tail.extend((301..=500).map(|i| bar(i * 60, 0.0)));
+    let r = call(&mut c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": 3, "history_revision": 1,
+        "tail": tail, "len": 500, "want_from_index": 0, "want_to_index": 500 }));
+    assert_eq!(r["need_full"], false);
+    let body: Value = serde_json::from_str(u["body"].as_str().unwrap()).unwrap();
+    let r = done_out(&mut c, &u["token"], sim_px(3, &body));
+    assert_eq!(evs(&r, "result")[0]["stale_from"], 300 * 60);
+    assert_eq!(drive_px(&mut c), vec![1, 2], "catch-up History then reinit");
+    let v = c.sched_values_json("a");
+    assert_eq!(v["a/x|source"][(300 * 60).to_string()], bar(300 * 60, 2.0)["price_close"], "corrected bar 300, not the obsolete overlay");
+    assert_eq!(missing(&c, 500), Vec::<i64>::new());
+}

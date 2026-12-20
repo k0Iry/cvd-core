@@ -114,7 +114,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../static/j
 test('changed frontend modules share one coherent import version', () => {
     const html = fs.readFileSync(require('node:path').join(__dirname, '../static/index.html'), 'utf8')
     const versions = new Set([...html.matchAll(/\.js\?v=([\w-]+)/g), ...source.matchAll(/\?v=([\w-]+)/g)].map(m => m[1]))
-    assert.deepEqual([...versions], ['local-wasm-22'])
+    assert.deepEqual([...versions], ['local-wasm-23'])
 })
 
 test('charts keep LWC 5.1 series stacking on hover (5.2+ default is true)', () => {
@@ -150,7 +150,7 @@ function harness() {
         fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
         requestAnimationFrame: callback => callback(),
         setInterval: (callback, delay) => { timers.set(++nextTimer, { callback, delay }); return nextTimer },
-        clearInterval: timer => timers.delete(timer), setTimeout: noop, WebSocket: MockSocket,
+        clearInterval: timer => timers.delete(timer), setTimeout: noop, clearTimeout: noop, WebSocket: MockSocket,
         exchangeSel: { value: 'binance' }, symbolSel: { value: 'BTC' }, marketSel: { value: 'spot' }, tfSel: { value: '1m' },
         statusEl: {}, historyPageSize: () => 2,
         chart: { timeScale: () => ({ getVisibleLogicalRange: () => null }) },

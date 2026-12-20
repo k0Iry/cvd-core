@@ -313,6 +313,36 @@ fn apply_side(side: &mut BTreeMap<i64, f64>, levels: &[[String; 2]], lo: i64, hi
     Ok(())
 }
 
+/// Parse and validate a whole side of an incremental event without touching
+/// the book (any malformed level rejects the event before mutation).
+fn parse_levels(levels: &[[String; 2]]) -> Result<Vec<(i64, f64)>, SyncError> {
+    levels
+        .iter()
+        .map(|[p, q]| Ok((parse_price(p).ok_or(SyncError::BadLevel)?, parse_qty(q).ok_or(SyncError::BadLevel)?)))
+        .collect()
+}
+
+/// In-place application of pre-validated levels inside coverage; records the
+/// previous value of every touched price (in order) for exact rollback.
+fn apply_parsed(
+    side: &mut BTreeMap<i64, f64>,
+    levels: &[(i64, f64)],
+    lo: i64,
+    hi: i64,
+    is_bid: bool,
+    undo: &mut Vec<(bool, i64, Option<f64>)>,
+) {
+    for &(p, q) in levels {
+        if p < lo || p > hi {
+            continue; // outside coverage: unknown territory, never reported
+        }
+        let prev = if q == 0.0 { side.remove(&p) } else { side.insert(p, q) };
+        if prev != Some(q) || q == 0.0 {
+            undo.push((is_bid, p, prev));
+        }
+    }
+}
+
 impl BookSync {
     #[cfg(test)]
     pub fn new(native_symbol: &str) -> Self {
@@ -418,19 +448,31 @@ impl BookSync {
         }
     }
 
-    /// Transactional: the whole event is applied to copies and checked as a
-    /// completed update before it replaces the book.
+    /// Transactional without copying the book: every level of the event is
+    /// parsed and validated BEFORE any mutation, then applied in place with an
+    /// undo log; the completed update is checked and, on any violation, the
+    /// log is replayed in reverse so the book (levels, sequence id, event time,
+    /// receipt instant) is exactly as before. Cost is O(event levels), not
+    /// O(book levels).
     fn apply(&mut self, ev: &DiffEvent, rx: Instant) -> Result<(), SyncError> {
         if ev.bids.len() > MAX_LEVELS_PER_SIDE || ev.asks.len() > MAX_LEVELS_PER_SIDE {
             return Err(SyncError::BadLevel);
         }
-        let mut bids = self.bids.clone();
-        let mut asks = self.asks.clone();
-        apply_side(&mut bids, &ev.bids, self.bid_floor, i64::MAX)?;
-        apply_side(&mut asks, &ev.asks, 0, self.ask_ceiling)?;
-        Self::check(&bids, &asks)?;
-        self.bids = bids;
-        self.asks = asks;
+        let bids = parse_levels(&ev.bids)?;
+        let asks = parse_levels(&ev.asks)?;
+        let mut undo: Vec<(bool, i64, Option<f64>)> = Vec::with_capacity(bids.len() + asks.len());
+        apply_parsed(&mut self.bids, &bids, self.bid_floor, i64::MAX, true, &mut undo);
+        apply_parsed(&mut self.asks, &asks, 0, self.ask_ceiling, false, &mut undo);
+        if let Err(e) = Self::check(&self.bids, &self.asks) {
+            for (is_bid, p, prev) in undo.into_iter().rev() {
+                let side = if is_bid { &mut self.bids } else { &mut self.asks };
+                match prev {
+                    Some(q) => side.insert(p, q),
+                    None => side.remove(&p),
+                };
+            }
+            return Err(e);
+        }
         self.phase = Phase::Live { last_u: ev.last };
         self.last_event_ms = ev.event_time;
         self.last_applied_rx = Some(rx);
@@ -1218,3 +1260,7 @@ async fn run_generation(
 #[cfg(test)]
 #[path = "orderbook_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "orderbook_inplace_tests.rs"]
+mod inplace_tests;

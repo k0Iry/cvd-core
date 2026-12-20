@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-22"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-22"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-22"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-23"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-23"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-23"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -25,6 +25,24 @@ const CONFIG = {
     FETCH_COOLDOWN: 300,
     // Periodic live catch-up: reconciles the open socket against stored history.
     LIVE_RECONCILE_MS: 30000,
+    // Bounded canonical cache for long sessions: once it exceeds the cap, the
+    // oldest side (never the viewport, its render buffer or declared warm-up
+    // context) is dropped down to cap - trim, so full resets stay rare.
+    CACHE_MAX_BARS: 9600,
+    CACHE_TRIM_BARS: 1600,
+    // Bounds one /history request including its response body.
+    HISTORY_TIMEOUT_MS: 15000,
+    // First-load retry backoff (doubles per failure, capped).
+    INITIAL_RETRY_MS: 1000,
+    INITIAL_RETRY_MAX_MS: 30000,
+    // Half-open socket detection. Armed only after the first server
+    // {type:"heartbeat"} frame (sent every 15 s), so older servers without
+    // heartbeats keep quiet-but-healthy sockets.
+    // Before any first frame the same window applies, so an opened socket that
+    // never speaks (and a socket that never opens) cannot stay "syncing".
+    WS_HEARTBEAT_STALE_MS: 45000,
+    WS_LIVENESS_CHECK_MS: 5000,
+    WS_CONNECT_TIMEOUT_MS: 20000,
 }
 
 const THEMES = {
@@ -1084,7 +1102,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-22", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-23", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
@@ -1962,9 +1980,27 @@ async function fetchHistory(limit, before = null, after = null) {
     if (requestedMarket !== "spot") u.searchParams.set("series", sourceSeries(requestedMarket))
     if (before != null) u.searchParams.set("before", before)
     if (after != null) u.searchParams.set("after", after)
-    const r = await fetch(u, { signal })
-    if (!r.ok) throw new Error(`History HTTP ${r.status}`)
-    const data = await r.json()
+    // Per-request controller: aborted by a source reset (historyController)
+    // or by the timeout, which bounds headers AND body. A timeout is a real
+    // error (reported, never swallowed as a stale AbortError).
+    const request = new AbortController()
+    const forward = () => request.abort()
+    if (signal.aborted) request.abort()
+    else signal.addEventListener("abort", forward, { once: true })
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; request.abort() }, CONFIG.HISTORY_TIMEOUT_MS)
+    let data
+    try {
+        const r = await untilAborted(fetch(u, { signal: request.signal }), request.signal)
+        if (!r.ok) throw new Error(`History HTTP ${r.status}`)
+        data = await untilAborted(r.json(), request.signal)
+    } catch (error) {
+        if (timedOut && !signal.aborted) throw new Error(`History request timed out after ${CONFIG.HISTORY_TIMEOUT_MS} ms`)
+        throw error
+    } finally {
+        clearTimeout(timer)
+        signal.removeEventListener("abort", forward)
+    }
     if (signal.aborted || generation !== historyGeneration) throw new DOMException("Stale history", "AbortError")
     assertSourceSeries(data, requestedMarket, requestedExchange, requestedSymbol)
     absorbHistoryValidity(data)
@@ -1978,6 +2014,19 @@ async function fetchHistory(limit, before = null, after = null) {
     // Server-computed `indicators` blocks (legacy backend, removed in lane E)
     // are deliberately ignored: only browser WASM outputs are displayed.
     return data
+}
+
+// Settles with `promise`, or rejects with AbortError once `signal` aborts
+// (covers fetch implementations or bodies that ignore the signal).
+function untilAborted(promise, signal) {
+    if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"))
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"))
+        signal.addEventListener("abort", onAbort, { once: true })
+        promise.then(
+            value => { signal.removeEventListener("abort", onAbort); resolve(value) },
+            error => { signal.removeEventListener("abort", onAbort); reject(error) })
+    })
 }
 
 // ---- Canonical validity (producer -> browser boundary) ----
@@ -2190,7 +2239,89 @@ function mergeHistoryBars(bars) {
 function setMergedBars(bars, keepRange = null) {
     const previous = page.bars
     keepRange = reanchorRange(previous, bars, keepRange)
-    if (bars === previous && !initialViewportPending) return
+    if (bars === previous && !initialViewportPending) { boundCache(keepRange); return }
+    const qualityOnly = !initialViewportPending && applyQualityOnlyPrefix(previous, bars)
+    applyMergedBars(bars, keepRange, previous)
+    if (qualityOnly) updateFlowReadout()
+    boundCache(keepRange)
+}
+
+const withoutQuality = bar => { const { quality, ...rest } = bar; return rest }
+// Interior (non-newest) bars whose ONLY difference is `quality` (evidence
+// metadata, never a compute input) are patched in place into the canonical and
+// rendered arrays: no setBars, no chart setData, no history recompute. Any
+// other difference leaves everything untouched for the full path. The newest
+// bar keeps its tail contract.
+function applyQualityOnlyPrefix(previous, bars) {
+    if (!previous.length || bars.length < previous.length) return false
+    const patches = []
+    for (let index = 0; index < previous.length - 1; index++) {
+        const old = previous[index], next = bars[index]
+        if (old === next) continue
+        if (!old || !next || old.time !== next.time || !equalBarData(withoutQuality(old), withoutQuality(next))) return false
+        patches.push(index)
+    }
+    if (!patches.length) return false
+    for (const index of patches) {
+        const old = previous[index]
+        previous[index] = bars[index]
+        const rendered = index - renderedWindow.start
+        if (renderedWindow.bars[rendered] === old) renderedWindow.bars[rendered] = bars[index]
+        if (renderedPreviousBar === old) renderedPreviousBar = bars[index]
+    }
+    return true
+}
+
+function maxWarmupContext() {
+    let need = 0
+    for (const record of localRecords.values()) {
+        const bars = Number(record?.enabled ? record.descriptor?.context?.bars : 0)
+        if (Number.isFinite(bars) && bars > need) need = Math.ceil(bars)
+    }
+    for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && Number.isFinite(c.needBefore)) need = Math.max(need, Math.ceil(c.needBefore))
+    return need
+}
+
+// Enabled bar (non-book) plugins compute from canonical requested origins
+// (localRequestedFrom, user older pages); window-origin-sensitive results are
+// only stable for the same origin, so those origins are never advanced.
+const hasOriginDependentPlugins = () => [...localRecords.values()].some(r => r?.enabled && !isBookRecord(r))
+
+// Long sessions: drop the oldest cached side once over the cap. Never while
+// an older/warm-up page is being merged, never inside the viewport, its render
+// buffer, the edge trigger or declared warm-up context. With origin-dependent
+// plugins only bars older than every requested origin's full context go
+// (origins untouched; retained warm-up stays a promotable warm-up page);
+// without them the cache start simply becomes the requested origin, so no
+// retained bar is ever unreachable. Timestamps reanchor the viewport.
+function boundCache(keepRange = null) {
+    const count = page.bars.length
+    if (count <= CONFIG.CACHE_MAX_BARS || initialViewportPending || page.loadingOlder) return
+    const range = keepRange ?? currentChartRange()
+    if (!range || !Number.isFinite(range.from) || !Number.isFinite(range.to)) return
+    const context = maxWarmupContext()
+    const margin = context + CONFIG.RENDER_WINDOW_BUFFER + CONFIG.EDGE_TRIGGER
+    let cut = Math.min(count - (CONFIG.CACHE_MAX_BARS - CONFIG.CACHE_TRIM_BARS), Math.floor(range.from) - margin)
+    const dependent = hasOriginDependentPlugins()
+    if (dependent) {
+        const origins = [localRequestedFrom ?? page.bars[0].time, ...localOlderPages.map(p => p.from)]
+        cut = Math.min(cut, lowerBoundByTime(page.bars, Math.min(...origins)) - context)
+    }
+    if (cut <= 0) return
+    const bars = page.bars.slice(cut)
+    const start = bars[0].time
+    if (dependent) {
+        localWarmupPages = localWarmupPages.filter(p => p.to >= start).map(p => p.from < start ? { from: start, to: p.to } : p)
+    } else {
+        localRequestedFrom = start
+        localOlderPages = []
+        localWarmupPages = []
+    }
+    page.reachedStart = false
+    setBars(bars, { from: range.from - cut, to: range.to - cut })
+}
+
+function applyMergedBars(bars, keepRange, previous) {
     if (initialViewportPending || !previous.length || bars.length < previous.length ||
         previous.some((bar, index) => index < previous.length - 1 && bar !== bars[index]) ||
         bars[previous.length - 1]?.time !== previous.at(-1).time) {
@@ -2247,6 +2378,7 @@ function applyRealtimeBase(payload) {
         noteBaseRev(payload)
         applyTailBars([b])
         noteDataChanged("history")
+        boundCache()
         return
     }
     noteBaseRev(payload)
@@ -2266,6 +2398,7 @@ function applyRealtimeBase(payload) {
     }
     applyTailBars([b])
     if (statusEl.textContent === "no stored history yet") statusEl.textContent = "live · history starting"
+    boundCache()
 }
 
 function applyTailBars(bars, keepRange = null) {
@@ -2437,6 +2570,10 @@ chart.subscribeCrosshairMove(param => {
 
 function stopRealtimeSocket() {
     wsGeneration += 1
+    if (wsReleaseTimers) {
+        wsReleaseTimers()
+        wsReleaseTimers = null
+    }
     if (pingTimer) {
         clearInterval(pingTimer)
         pingTimer = null
@@ -2447,6 +2584,8 @@ function stopRealtimeSocket() {
         socket.close()
     }
 }
+
+let wsReleaseTimers = null
 
 async function catchUpHistory(generation, buffered) {
     let after = page.confirmedTime == null ? null : page.confirmedTime - 1
@@ -2500,6 +2639,8 @@ function connectWs() {
     url.searchParams.set("market", requestedMarket)
     url.searchParams.set("tf", tfSel.value)
     if (requestedMarket !== "spot") url.searchParams.set("series", sourceSeries(requestedMarket))
+    // Opt in to {type:"heartbeat"} frames; servers that predate it ignore it.
+    url.searchParams.set("heartbeat", "1")
 
     const generation = ++wsGeneration
     // Live fences are per connection; results already stored stay valid.
@@ -2507,10 +2648,27 @@ function connectWs() {
     const socket = new WebSocket(url)
     ws = socket
     let syncing = true
+    // One reconciler per connection: the foreign-epoch retry, the periodic
+    // timer and onopen never run catch-up concurrently.
+    let reconciling = false
     const buffered = new Map()
     let historySyncTimer = null
+    let resyncTimer = null
+    let livenessTimer = null
+    let connectTimer = null
+    let lastFrameAt = null
+    const releaseTimers = () => {
+        clearInterval(historySyncTimer)
+        clearTimeout(resyncTimer)
+        clearInterval(livenessTimer)
+        clearTimeout(connectTimer)
+        historySyncTimer = resyncTimer = livenessTimer = connectTimer = null
+    }
+    wsReleaseTimers = releaseTimers
 
     const syncHistory = async () => {
+        if (reconciling || generation !== wsGeneration) return
+        reconciling = true
         syncing = true
         try {
             if (!await catchUpHistory(generation, buffered)) return
@@ -2527,32 +2685,80 @@ function connectWs() {
             // tied to this connection instead of recycling the socket.
             if (error?.foreignEpoch) {
                 statusEl.textContent = "resyncing"
-                setTimeout(() => { if (generation === wsGeneration && syncing) syncHistory() }, 1000)
+                clearTimeout(resyncTimer)
+                resyncTimer = setTimeout(() => {
+                    resyncTimer = null
+                    if (generation === wsGeneration && syncing) syncHistory()
+                }, 1000)
                 return
             }
             reportHistoryError(error)
             socket.close()
+        } finally {
+            reconciling = false
         }
     }
 
+    const handleClose = () => {
+        releaseTimers()
+        if (generation !== wsGeneration) return
+        wsGeneration += 1
+        wsReleaseTimers = null
+        const reconnectGeneration = wsGeneration
+        statusEl.textContent = "reconnecting"
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
+        ws = null
+        setTimeout(() => {
+            if (reconnectGeneration === wsGeneration && !updatesSuspended) connectWs()
+        }, 3000)
+    }
+
+    // Half-open socket: no frame (heartbeat or data) within the stale window.
+    // Reconnect now instead of waiting for the close handshake/TCP timeout of
+    // a dead peer. The window runs from onopen, then from the latest frame;
+    // it stays armed whether or not a heartbeat has been seen yet.
+    const checkLiveness = () => {
+        if (generation !== wsGeneration) return
+        if (Date.now() - lastFrameAt <= CONFIG.WS_HEARTBEAT_STALE_MS) return
+        console.warn("realtime socket silent; reconnecting")
+        try { socket.close() } catch { /* already closing */ }
+        handleClose()
+    }
+
+    connectTimer = setTimeout(() => {
+        connectTimer = null
+        if (generation !== wsGeneration) return
+        console.warn("realtime socket did not open; reconnecting")
+        try { socket.close() } catch { /* already closing */ }
+        handleClose()
+    }, CONFIG.WS_CONNECT_TIMEOUT_MS)
+
     socket.onopen = async () => {
+        clearTimeout(connectTimer)
+        connectTimer = null
         if (generation !== wsGeneration) return
         statusEl.textContent = "syncing"
         if (pingTimer) clearInterval(pingTimer)
         pingTimer = setInterval(() => {
             if (ws?.readyState === WebSocket.OPEN) ws.send("ping")
         }, 15000)
-        await syncHistory()
-        if (generation !== wsGeneration || syncing) return
+        // Installed per connection regardless of how the first catch-up ends
+        // (a foreign-epoch retry still gets periodic reconciliation).
         historySyncTimer = setInterval(() => {
-            if (!syncing) syncHistory()
+            if (generation === wsGeneration && !syncing && !reconciling) syncHistory()
         }, CONFIG.LIVE_RECONCILE_MS)
+        lastFrameAt = Date.now()
+        livenessTimer = setInterval(checkLiveness, CONFIG.WS_LIVENESS_CHECK_MS)
+        await syncHistory()
     }
 
     socket.onmessage = ev => {
         if (generation !== wsGeneration) return
+        lastFrameAt = Date.now()
         try {
             const payload = JSON.parse(ev.data)
+            // Server liveness heartbeat: not a source frame.
+            if (payload?.type === "heartbeat") return
             // Legacy server indicator frames are ignored (browser computes).
             if (typeof payload?.type === "string" && payload.type.startsWith("indicator")) return
             assertSourceSeries(payload, requestedMarket, requestedExchange, requestedSymbol)
@@ -2571,17 +2777,29 @@ function connectWs() {
         }
     }
 
-    socket.onclose = () => {
-        if (historySyncTimer) clearInterval(historySyncTimer)
-        if (generation !== wsGeneration) return
-        wsGeneration += 1
-        const reconnectGeneration = wsGeneration
-        statusEl.textContent = "reconnecting"
-        if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
-        ws = null
-        setTimeout(() => {
-            if (reconnectGeneration === wsGeneration && !updatesSuspended) connectWs()
-        }, 3000)
+    socket.onclose = handleClose
+}
+
+let initialRetryTimer = null
+// First page of a source/timeframe. A failure under the current generation
+// retries with capped backoff; any reload (new generation) cancels it.
+async function loadInitialFor(generation, attempt) {
+    try {
+        await loadInitial()
+        if (generation === historyGeneration) {
+            modeConnectionsReady = true
+            ensureModeConnections()
+        }
+    } catch (error) {
+        if (generation !== historyGeneration) return
+        reportHistoryError(error)
+        const delay = Math.min(CONFIG.INITIAL_RETRY_MS * 2 ** attempt, CONFIG.INITIAL_RETRY_MAX_MS)
+        statusEl.textContent = "history error · retrying"
+        clearTimeout(initialRetryTimer)
+        initialRetryTimer = setTimeout(() => {
+            initialRetryTimer = null
+            if (generation === historyGeneration) loadInitialFor(generation, attempt + 1)
+        }, delay)
     }
 }
 
@@ -2597,6 +2815,8 @@ async function reload() {
     historyController.abort()
     historyController = new AbortController()
     const generation = ++historyGeneration
+    clearTimeout(initialRetryTimer)
+    initialRetryTimer = null
     stopRealtimeSocket()
     restartSourceStatus()
     syncBookPanel()
@@ -2604,7 +2824,8 @@ async function reload() {
     pendingChartRange = null
     initialViewportPending = false
     page.bars = []
-    timelineTimes = []
+    // timelineTimes is NOT reset here: setBars([]) must see the old grid to
+    // clear the backbone (an empty new source would otherwise keep it).
     page.oldestTime = null
     page.newestTime = null
     page.confirmedTime = null
@@ -2613,15 +2834,7 @@ async function reload() {
     setBars([])
     lastAfterFetchAt = 0
     lastBeforeFetchAt = 0
-    try {
-        await loadInitial()
-        if (generation === historyGeneration) {
-            modeConnectionsReady = true
-            ensureModeConnections()
-        }
-    } catch (error) {
-        if (generation === historyGeneration) reportHistoryError(error)
-    }
+    await loadInitialFor(generation, 0)
 }
 
 async function resumeUpdates() {

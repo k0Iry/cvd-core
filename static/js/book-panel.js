@@ -10,10 +10,14 @@
 // admits. Rows are the plugin's derived view of the supplied depth. Non-live
 // frames, disconnects, a silent feed and expired results withdraw rows.
 
-import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-22"
+import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-23"
 
 export const BOOK_OP = 4
 export const BOOK_STALE_MS = 5000
+// Hidden longer than this: the /book socket is closed (server-side demand is
+// released, no wire) and the return resyncs over a fresh socket. Shorter hides
+// keep the socket (no snapshot churn) but frames are not parsed or admitted.
+export const HIDDEN_WIRE_MS = 15000
 const VIEW_TICK_MS = 500
 const INSTANCE_BASE = 2 ** 29
 
@@ -93,7 +97,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     }
     let nextInstance = INSTANCE_BASE
     let views = new Map()
-    const counters = { frames: 0, computes: 0, fenced: 0, renders: 0, rowBuilds: 0 }
+    const counters = { frames: 0, computes: 0, fenced: 0, renders: 0, rowBuilds: 0, hidden: 0, bodies: 0 }
     let lastInput = null
     // Page lifecycle (tab hidden/pagehide). Safari suspends the page and its
     // Workers while the host deadline timer keeps wall time, so a call in
@@ -107,6 +111,12 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     // (no new tick needed); an expired frame is withdrawn by the existing stale
     // rules, never relabelled fresh. Foreground deadlines and faults unchanged.
     let suspended = false
+    // Hidden wire: only the latest raw frame text (and its receipt time) of the
+    // current socket epoch is kept, unparsed; `parked` = socket closed by the
+    // hidden timer, reopened on resume.
+    let hiddenRaw = null
+    let parked = false
+    let parkTimer = null
     const book = (cmd, args) => coord.book(cmd, args)
 
     const active = () => plugins.size > 0
@@ -131,6 +141,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
 
     function disconnect() {
         epoch++
+        hiddenRaw = null
         clearTimers()
         if (ws) { const s = ws; ws = null; s.onopen = s.onmessage = s.onclose = s.onerror = null; try { s.close() } catch (_) {} }
     }
@@ -147,9 +158,23 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         viewTimer = timers.setTimeout(() => { viewTimer = null; render(); armView() }, VIEW_TICK_MS)
     }
 
+    function armPark() {
+        if (parkTimer) timers.clearTimeout(parkTimer)
+        parkTimer = timers.setTimeout(() => {
+            parkTimer = null
+            if (!suspended || (!ws && !reconnectTimer)) return
+            disconnect()
+            parked = true
+            setStatus("paused")
+        }, HIDDEN_WIRE_MS)
+    }
+    function clearPark() { if (parkTimer) { timers.clearTimeout(parkTimer); parkTimer = null } }
+
     function connect() {
         disconnect()
+        parked = false
         if (!active() || !source) { setStatus("off"); return }
+        if (suspended) armPark()
         if (!bookSupported({ ...source })) { setStatus("unsupported"); return }
         const e = epoch
         const want = { ...source }
@@ -159,17 +184,25 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         ws = s
         s.onmessage = ev => {
             if (e !== epoch) { counters.fenced++; return }
+            // Hidden: no parse/admission; the latest text is resolved on return.
+            if (suspended) { counters.hidden++; hiddenRaw = { data: ev.data, rx: now(), ws: s }; return }
+            handle(ev.data, want)
+        }
+        s.onclose = () => { if (e === epoch) { ws = null; hiddenRaw = null; setStatus("disconnected"); scheduleReconnect(e) } }
+        s.onerror = () => {}
+    }
+
+    function handle(data, want, rx = now()) {
+        {
             let f
-            try { f = JSON.parse(ev.data) } catch (_) { return }
+            try { f = JSON.parse(data) } catch (_) { return }
             if (f?.type !== "book" || srcKey(f.source) !== srcKey(want)) { counters.fenced++; return }
             counters.frames++
             attempt = 0
             const ts = ["loading", "available", "unavailable"].includes(f.tick_size_state) ? f.tick_size_state : null
             if (ts !== tickState) { tickState = ts; metaNotify() }
-            onFrame(f)
+            onFrame(f, rx)
         }
-        s.onclose = () => { if (e === epoch) { ws = null; setStatus("disconnected"); scheduleReconnect(e) } }
-        s.onerror = () => {}
     }
 
     function scheduleReconnect(e) {
@@ -178,14 +211,14 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         reconnectTimer = timers.setTimeout(() => { reconnectTimer = null; if (e === epoch) connect() }, delay)
     }
 
-    function onFrame(f) {
+    function onFrame(f, rx = now()) {
         if (f.status !== "live" || !Array.isArray(f.bids) || !f.bids.length || !f.asks?.length) {
             setStatus(f.status === "live" ? "syncing" : String(f.status), f.reason ?? null)
             return
         }
-        const r = book("frame", { source: srcKey(f.source), generation: f.generation, seq: f.seq, received_ms: now(), meta: frameMeta(f) })
+        const r = book("frame", { source: srcKey(f.source), generation: f.generation, seq: f.seq, received_ms: rx, meta: frameMeta(f) })
         if (!r.admit) { counters.fenced++; return }
-        f.received_ms = now()
+        f.received_ms = rx
         lastFrame = f
         if (status.state !== "live") status = { state: "live", reason: null }
         armStale()
@@ -195,10 +228,20 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
 
     // Opt-in projection: `tick_size` only for plugins whose descriptor
     // declares `context.book: ["tick_size"]`; others get the exact old body.
+    // Serialized once per frame and projection, shared by every plugin.
+    const bodies = new WeakMap()
     function bodyOf(f, p) {
+        const tick = !!(p?.spec?.bookMeta?.includes("tick_size") && frameMeta(f).length)
+        let c = bodies.get(f)
+        if (!c) bodies.set(f, c = {})
+        const k = tick ? "tick" : "plain"
+        if (c[k] == null) { counters.bodies++; c[k] = bodyText(f, tick) }
+        return c[k]
+    }
+    function bodyText(f, tick) {
         const b = { source: f.source, base: f.base, quote: f.quote, generation: f.generation, seq: f.seq,
             exchange_time_ms: f.exchange_time_ms, bids: f.bids, asks: f.asks, coverage: f.coverage }
-        if (p?.spec?.bookMeta?.includes("tick_size") && frameMeta(f).length) b.tick_size = f.tick_size
+        if (tick) b.tick_size = f.tick_size
         return JSON.stringify(b)
     }
 
@@ -311,13 +354,26 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             p.reload = true
             try { host.disable(p.instance) } catch (_) {}
         }
+        if (ws || reconnectTimer) armPark()
         render()
     }
 
     function resume() {
         if (!suspended) return
         suspended = false
+        clearPark()
         for (const p of plugins.values()) if (p.reload) start(p)
+        if (parked) {
+            // Resync: fresh socket; the server sends its current frame first.
+            parked = false
+            if (active() && source) connect()
+        } else if (hiddenRaw) {
+            const { data, rx, ws: from } = hiddenRaw
+            hiddenRaw = null
+            // Expired text is dropped (the stale rules already withdrew it);
+            // so is text from a socket that is no longer the current one.
+            if (from && from === ws && now() - rx < BOOK_STALE_MS && source) handle(data, { ...source }, rx)
+        }
         render()
     }
 
@@ -338,6 +394,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             case "syncing": return "syncing…"
             case "stale": return `stale${status.reason ? ` (${status.reason})` : ""} — levels withdrawn`
             case "disconnected": return "disconnected — reconnecting"
+            case "paused": return "paused while hidden"
             default: return status.state
         }
     }
@@ -485,7 +542,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         suspend,
         resume,
         metaAvailability,
-        destroy() { disconnect(); if (viewTimer) { timers.clearTimeout(viewTimer); viewTimer = null } for (const p of plugins.values()) host.disable(p.instance); plugins.clear(); book("plugins", { list: [] }); render() },
+        destroy() { clearPark(); disconnect(); if (viewTimer) { timers.clearTimeout(viewTimer); viewTimer = null } for (const p of plugins.values()) host.disable(p.instance); plugins.clear(); book("plugins", { list: [] }); render() },
         state: () => ({ status: { ...status }, source: source && { ...source }, epoch, connected: !!ws, generation: lastFrame?.generation ?? null, seq: lastFrame?.seq ?? null,
             tickSize: lastFrame && frameMeta(lastFrame).length ? lastFrame.tick_size : null, meta: metaAvailability(),
             plugins: [...plugins.values()].map(p => {

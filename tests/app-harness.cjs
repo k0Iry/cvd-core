@@ -123,7 +123,7 @@ function levelsHistorySegments(data) {
 // Run the real application module with deterministic DOM/chart/RAF boundaries.
 // This checks lifecycle work, not Safari's compositor or actual chart drawing.
 function harness(checked = {}, options = {}) {
-    const frames = new Map(), timers = new Map(), events = new Map()
+    const frames = new Map(), timers = new Map(), events = new Map(), delays = new Map(), kinds = new Map()
     let nextId = 0
     const writes = []
     const series = []
@@ -185,9 +185,9 @@ function harness(checked = {}, options = {}) {
         createDualRangeHistogramSeries: (target, options, pane) => chart.addSeries('DualRange', options, pane),
         requestAnimationFrame: callback => { frames.set(++nextId, callback); return nextId },
         cancelAnimationFrame: id => frames.delete(id),
-        setTimeout: callback => { timers.set(++nextId, callback); return nextId },
+        setTimeout: (callback, delay) => { timers.set(++nextId, callback); delays.set(nextId, delay); kinds.set(nextId, 'timeout'); return nextId },
         clearTimeout: id => timers.delete(id),
-        setInterval: callback => { timers.set(++nextId, callback); return nextId },
+        setInterval: (callback, delay) => { timers.set(++nextId, callback); delays.set(nextId, delay); kinds.set(nextId, 'interval'); return nextId },
         clearInterval: id => timers.delete(id),
     })
     const read = file => fs.readFileSync(path.join(__dirname, '../static/js', file), 'utf8')
@@ -208,7 +208,7 @@ function harness(checked = {}, options = {}) {
     }
     function emit(target, name, payload = {}) { return events.get(target + ':' + name)?.(payload) }
     flushFrames(); writes.length = 0
-    return { run, document, writes, series, frames, timers, flushFrames, emit }
+    return { run, document, writes, series, frames, timers, delays, kinds, flushFrames, emit }
 }
 
 function bar(time, price = 100) { return ind(rawBar(time, price)) }

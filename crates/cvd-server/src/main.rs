@@ -1,4 +1,8 @@
+#[cfg(test)]
+mod validity_regression;
 mod aggregator;
+#[cfg(unix)]
+mod backfill_cli;
 mod binance;
 mod coinbase;
 mod coinbase_perp;
@@ -18,6 +22,8 @@ mod types;
 mod usdc_tests;
 #[cfg(test)]
 mod live_access_tests;
+#[cfg(test)]
+mod overlay_validity_tests;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
@@ -94,6 +100,82 @@ fn series_for_market(market: Market) -> &'static str {
         CONTRACT_SERIES
     }
 }
+
+/// History aggregate CVD seed: latest bar before the page per active (exchange, market)
+/// pair. Paired `unnest` keys + `LATERAL ... LIMIT 1` walk the primary key backwards
+/// instead of scanning/sorting every older row (time is unique per source key).
+const AGGREGATE_SEED_SQL: &str = r#"
+SELECT k.exchange, k.market, s.cvd_usdt
+FROM unnest($5::text[], $6::text[]) AS k(exchange, market)
+CROSS JOIN LATERAL (
+    SELECT b.cvd_usdt
+    FROM bars AS b
+    WHERE b.exchange = k.exchange AND b.market = k.market
+      AND b.symbol = $1 AND b.tf = $2 AND b.time < $4
+    ORDER BY b.time DESC
+    LIMIT 1
+) AS s
+WHERE k.market = ANY($3)
+ORDER BY k.exchange, k.market
+"#;
+
+/// History aggregate CVD rows in the page window, joined to the exact active
+/// (exchange, market) pairs (not exchange x market Cartesian matches).
+const AGGREGATE_CVD_INTERVAL_SQL: &str = r#"
+SELECT b.exchange, b.market, b.time, b.cvd_usdt
+FROM unnest($6::text[], $7::text[]) AS k(exchange, market)
+JOIN bars AS b ON b.exchange = k.exchange AND b.market = k.market
+WHERE k.market = ANY($3)
+  AND b.symbol = $1 AND b.tf = $2
+  AND b.time >= $4 AND b.time <= $5
+ORDER BY b.time ASC, b.exchange ASC, b.market ASC
+"#;
+
+/// History aggregate flow per bar time over the exact active (exchange, market) pairs.
+const AGGREGATE_FLOW_SQL: &str = r#"
+SELECT
+    b.time,
+    COALESCE(
+        SUM(price_open * (buy_volume_base + sell_volume_base)) /
+            NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
+        AVG(price_open)
+    ) AS price_open,
+    MAX(price_high) AS price_high,
+    MIN(price_low) AS price_low,
+    COALESCE(
+        SUM(price_close * (buy_volume_base + sell_volume_base)) /
+            NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
+        AVG(price_close)
+    ) AS price_close,
+    SUM(delta_usdt) AS delta_usdt,
+    SUM(buy_volume_base) AS buy_volume_base,
+    SUM(sell_volume_base) AS sell_volume_base,
+    SUM(buy_volume_usdt) AS buy_volume_usdt,
+    SUM(sell_volume_usdt) AS sell_volume_usdt
+FROM unnest($6::text[], $7::text[]) AS k(exchange, market)
+JOIN bars AS b ON b.exchange = k.exchange AND b.market = k.market
+WHERE k.market = ANY($3)
+  AND b.symbol = $1 AND b.tf = $2
+  AND b.time >= $4 AND b.time <= $5
+GROUP BY b.time
+ORDER BY b.time ASC
+"#;
+
+/// Boot CVD seed: latest closed 1m bar per shard source via paired keys +
+/// `LATERAL ... LIMIT 1`. Keys come from `boot_seed_triples`.
+const BOOT_CVD_SEED_SQL: &str = r#"
+SELECT k.exchange, k.market, k.symbol, s.time, s.cvd_usdt
+FROM unnest($1::text[], $2::text[], $3::text[]) AS k(exchange, market, symbol)
+CROSS JOIN LATERAL (
+    SELECT b.time, b.cvd_usdt
+    FROM bars AS b
+    WHERE b.exchange = k.exchange AND b.market = k.market
+      AND b.symbol = k.symbol AND b.tf = '1m'
+    ORDER BY b.time DESC
+    LIMIT 1
+) AS s
+ORDER BY k.exchange, k.market, k.symbol
+"#;
 
 #[derive(sqlx::FromRow)]
 struct AggregateSeedRow {
@@ -176,8 +258,46 @@ pub struct Shard {
     /// before filtering so indicator windows covering them fail closed.
     pub invalid_times: Arc<std::sync::Mutex<HashMap<Tf, std::collections::BTreeSet<i64>>>>,
     /// Latest live-published (rev, valid) per bucket time and tf, bounded by
-    /// VALIDITY_MARKS_CAP. Overlaid on DB history pages (overlay_live_validity).
+    /// VALIDITY_MARKS_CAP. Overlaid on DB history pages (overlay_live_validity_with_evicted).
     pub validity_marks: Arc<std::sync::Mutex<HashMap<Tf, std::collections::BTreeMap<i64, (u64, bool)>>>>,
+    /// Per-source input basis of valid canonical bars evicted from the bounded
+    /// in-memory history, keyed by time with the `rev` they were published at
+    /// (bounded by VALIDITY_MARKS_CAP). Lets a valid mark that outlives its
+    /// cached bar still certify a DB row carrying exactly that basis.
+    pub evicted_basis: Arc<std::sync::Mutex<HashMap<Tf, std::collections::BTreeMap<i64, (u64, BarBasis)>>>>,
+}
+
+/// Per-source (non-aggregate) inputs of a bar. Two versions of a bucket with
+/// equal basis are the same input revision; aggregate fields are derived.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarBasis {
+    price: [f64; 4],
+    flow: [f64; 6],
+    trades: u64,
+}
+
+impl BarBasis {
+    pub fn of(b: &Bar) -> Self {
+        Self {
+            price: [b.price_open, b.price_high, b.price_low, b.price_close],
+            flow: [b.delta_usdt, b.cvd_usdt, b.buy_volume_base, b.sell_volume_base, b.buy_volume_usdt, b.sell_volume_usdt],
+            trades: b.trades,
+        }
+    }
+}
+
+/// Copy the cross-source aggregate fields of `from` (authoritative DB recompute) onto `to`.
+fn copy_aggregates(to: &mut Bar, from: &Bar) {
+    to.aggregate_price_open = from.aggregate_price_open;
+    to.aggregate_price_high = from.aggregate_price_high;
+    to.aggregate_price_low = from.aggregate_price_low;
+    to.aggregate_price_close = from.aggregate_price_close;
+    to.aggregate_delta_usdt = from.aggregate_delta_usdt;
+    to.aggregate_cvd_usdt = from.aggregate_cvd_usdt;
+    to.aggregate_buy_volume_base = from.aggregate_buy_volume_base;
+    to.aggregate_sell_volume_base = from.aggregate_sell_volume_base;
+    to.aggregate_buy_volume_usdt = from.aggregate_buy_volume_usdt;
+    to.aggregate_sell_volume_usdt = from.aggregate_sell_volume_usdt;
 }
 
 pub const VALIDITY_MARKS_CAP: usize = 4 * HISTORY_CAPACITY;
@@ -212,6 +332,7 @@ fn mk_shard() -> Shard {
         published: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(0))),
         invalid_times: Arc::new(std::sync::Mutex::new(HashMap::new())),
         validity_marks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        evicted_basis: Arc::new(std::sync::Mutex::new(HashMap::new())),
     }
 }
 
@@ -255,6 +376,26 @@ impl Shard {
         m.insert(time, (rev, valid));
         while m.len() > VALIDITY_MARKS_CAP {
             m.pop_first();
+        }
+    }
+
+    /// Record that a valid canonical bar left the bounded history (caller
+    /// holds the tf publication lock). Only a bar whose latest mark is valid is
+    /// remembered, bound to that mark's rev; anything else stays fail-closed.
+    fn note_evicted(&self, tf: Tf, bar: &Bar) {
+        let mark = self.validity_marks.lock().unwrap().get(&tf).and_then(|m| m.get(&bar.time).copied());
+        let mut all = self.evicted_basis.lock().unwrap();
+        let m = all.entry(tf).or_default();
+        match mark {
+            Some((rev, true)) => {
+                m.insert(bar.time, (rev, BarBasis::of(bar)));
+                while m.len() > VALIDITY_MARKS_CAP {
+                    m.pop_first();
+                }
+            }
+            _ => {
+                m.remove(&bar.time);
+            }
         }
     }
 
@@ -314,6 +455,43 @@ fn active_market_keys() -> Vec<String> {
         }
     }
     keys
+}
+
+/// Active (exchange, market) storage pairs as parallel arrays in
+/// `active_market_keys` order, for exact `unnest($e, $m)` pair joins.
+fn active_market_pairs() -> (Vec<String>, Vec<String>) {
+    let mut exchanges: Vec<String> = Vec::new();
+    let mut markets: Vec<String> = Vec::new();
+    for key in active_market_keys() {
+        let (exchange, market) = key.split_once(':').expect("active market key is exchange:market");
+        exchanges.push(exchange.to_string());
+        markets.push(market.to_string());
+    }
+    (exchanges, markets)
+}
+
+/// Boot seed keys: each distinct source whose storage pair is active, sorted
+/// like the legacy `DISTINCT ON (exchange, market, symbol)` output.
+fn boot_seed_triples<'a>(
+    sources: impl IntoIterator<Item = &'a (Exchange, Market, Symbol)>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let active = active_market_keys();
+    let mut triples: Vec<(&'static str, &'static str, &'static str)> = sources
+        .into_iter()
+        .filter(|(exchange, market, _)| active.contains(&format!("{}:{}", exchange.as_str(), market.as_str())))
+        .map(|(exchange, market, symbol)| (exchange.as_str(), market.as_str(), symbol.as_str()))
+        .collect();
+    triples.sort_unstable();
+    triples.dedup();
+    let mut exchanges = Vec::with_capacity(triples.len());
+    let mut markets = Vec::with_capacity(triples.len());
+    let mut symbols = Vec::with_capacity(triples.len());
+    for (exchange, market, symbol) in triples {
+        exchanges.push(exchange.to_string());
+        markets.push(market.to_string());
+        symbols.push(symbol.to_string());
+    }
+    (exchanges, markets, symbols)
 }
 
 #[derive(Deserialize)]
@@ -480,52 +658,49 @@ async fn apply_aggregate_cvd_to_bars(
     if bars.is_empty() {
         return Ok(());
     }
+    apply_aggregate_cvd_in(&mut *db.acquire().await?, bars, symbol, market_category, tf).await
+}
+
+/// Seeds and interval CVD read on one connection (the caller's transaction).
+async fn apply_aggregate_cvd_in(
+    conn: &mut sqlx::PgConnection,
+    bars: &mut [Bar],
+    symbol: &str,
+    market_category: MarketCategory,
+    tf: &str,
+) -> Result<()> {
+    if bars.is_empty() {
+        return Ok(());
+    }
 
     let start_time = bars.first().map(|b| b.time).unwrap_or_default();
     let end_time = bars.last().map(|b| b.time).unwrap_or_default();
     let market_names: Vec<&str> = market_category.market_names().to_vec();
+    let (active_exchanges, active_markets) = active_market_pairs();
 
-    let seed_rows: Vec<AggregateSeedRow> = sqlx::query_as(
-        r#"
-        SELECT DISTINCT ON (exchange, market)
-            exchange, market, cvd_usdt
-        FROM bars
-        WHERE symbol = $1 AND tf = $2
-          AND market = ANY($3)
-          AND time < $4 AND (exchange || ':' || market) = ANY($5)
-        ORDER BY exchange, market, time DESC
-        "#,
-    )
-    .bind(symbol)
-    .bind(tf)
-    .bind(&market_names)
-    .bind(start_time)
-    .bind(active_market_keys())
-    .fetch_all(db)
-    .await?;
+    let seed_rows: Vec<AggregateSeedRow> = sqlx::query_as(AGGREGATE_SEED_SQL)
+        .bind(symbol)
+        .bind(tf)
+        .bind(&market_names)
+        .bind(start_time)
+        .bind(&active_exchanges)
+        .bind(&active_markets)
+        .fetch_all(&mut *conn)
+        .await?;
 
     let mut states: HashMap<(String, String), f64> =
         seed_rows.into_iter().map(|row| ((row.exchange, row.market), row.cvd_usdt)).collect();
 
-    let rows: Vec<AggregateCvdRow> = sqlx::query_as(
-        r#"
-        SELECT exchange, market, time, cvd_usdt
-        FROM bars
-        WHERE symbol = $1 AND tf = $2
-          AND market = ANY($3)
-          AND time >= $4 AND time <= $5
-          AND (exchange || ':' || market) = ANY($6)
-        ORDER BY time ASC, exchange ASC, market ASC
-        "#,
-    )
-    .bind(symbol)
-    .bind(tf)
-    .bind(&market_names)
-    .bind(start_time)
-    .bind(end_time)
-    .bind(active_market_keys())
-    .fetch_all(db)
-    .await?;
+    let rows: Vec<AggregateCvdRow> = sqlx::query_as(AGGREGATE_CVD_INTERVAL_SQL)
+        .bind(symbol)
+        .bind(tf)
+        .bind(&market_names)
+        .bind(start_time)
+        .bind(end_time)
+        .bind(&active_exchanges)
+        .bind(&active_markets)
+        .fetch_all(&mut *conn)
+        .await?;
 
     let mut next_row = 0usize;
     for bar in bars.iter_mut() {
@@ -550,49 +725,36 @@ async fn apply_aggregate_flow_to_bars(
     if bars.is_empty() {
         return Ok(());
     }
+    apply_aggregate_flow_in(&mut *db.acquire().await?, bars, symbol, market_category, tf).await
+}
+
+/// Prices and flow read on one connection (the caller's transaction).
+async fn apply_aggregate_flow_in(
+    conn: &mut sqlx::PgConnection,
+    bars: &mut [Bar],
+    symbol: &str,
+    market_category: MarketCategory,
+    tf: &str,
+) -> Result<()> {
+    if bars.is_empty() {
+        return Ok(());
+    }
 
     let start_time = bars.first().map(|b| b.time).unwrap_or_default();
     let end_time = bars.last().map(|b| b.time).unwrap_or_default();
     let market_names: Vec<&str> = market_category.market_names().to_vec();
+    let (active_exchanges, active_markets) = active_market_pairs();
 
-    let rows: Vec<AggregateFlowRow> = sqlx::query_as(
-        r#"
-        SELECT
-            time,
-            COALESCE(
-                SUM(price_open * (buy_volume_base + sell_volume_base)) /
-                    NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
-                AVG(price_open)
-            ) AS price_open,
-            MAX(price_high) AS price_high,
-            MIN(price_low) AS price_low,
-            COALESCE(
-                SUM(price_close * (buy_volume_base + sell_volume_base)) /
-                    NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
-                AVG(price_close)
-            ) AS price_close,
-            SUM(delta_usdt) AS delta_usdt,
-            SUM(buy_volume_base) AS buy_volume_base,
-            SUM(sell_volume_base) AS sell_volume_base,
-            SUM(buy_volume_usdt) AS buy_volume_usdt,
-            SUM(sell_volume_usdt) AS sell_volume_usdt
-        FROM bars
-        WHERE symbol = $1 AND tf = $2
-          AND market = ANY($3)
-          AND time >= $4 AND time <= $5
-          AND (exchange || ':' || market) = ANY($6)
-        GROUP BY time
-        ORDER BY time ASC
-        "#,
-    )
-    .bind(symbol)
-    .bind(tf)
-    .bind(&market_names)
-    .bind(start_time)
-    .bind(end_time)
-    .bind(active_market_keys())
-    .fetch_all(db)
-    .await?;
+    let rows: Vec<AggregateFlowRow> = sqlx::query_as(AGGREGATE_FLOW_SQL)
+        .bind(symbol)
+        .bind(tf)
+        .bind(&market_names)
+        .bind(start_time)
+        .bind(end_time)
+        .bind(&active_exchanges)
+        .bind(&active_markets)
+        .fetch_all(&mut *conn)
+        .await?;
 
     let by_time: HashMap<i64, (f64, f64, f64, f64, f64, f64, f64, f64, f64)> = rows
         .into_iter()
@@ -860,6 +1022,24 @@ async fn aggregate_live_ohlc(
     Some((open, high, low, close))
 }
 
+#[cfg(test)]
+type HistoryHook = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only interleaving point: awaited after the page rows are read and
+    /// before seeds/prices/CVD/flow, inside the page transaction.
+    static HISTORY_AFTER_PAGE_READ: std::sync::Mutex<Option<HistoryHook>>;
+}
+
+#[cfg(test)]
+async fn run_history_after_page_read_hook() {
+    let hook = HISTORY_AFTER_PAGE_READ.try_with(|h| h.lock().unwrap().take()).ok().flatten();
+    if let Some(hook) = hook {
+        hook.await;
+    }
+}
+
 async fn load_history_page(
     db: &PgPool,
     exchange: &str,
@@ -880,6 +1060,12 @@ async fn load_history_page(
         anyhow::bail!("before and after cannot both be set");
     }
 
+    // One short read-only REPEATABLE READ transaction: page rows, seeds,
+    // prices, CVD and flow all read the snapshot taken by the first SELECT,
+    // so a concurrent commit by another source never mixes into the page.
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await?;
+
     let (rows, has_more_before, has_more_after): (Vec<models::BarRow>, bool, bool) = if let Some(before_ts) = before {
         let rows: Vec<models::BarRow> = sqlx::query_as(
             r#"
@@ -897,7 +1083,7 @@ async fn load_history_page(
         .bind(tf)
         .bind(before_ts)
         .bind((limit + render_context + 1) as i64)
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?;
         let has_more_before = rows.len() > limit;
         (rows, has_more_before, false)
@@ -918,7 +1104,7 @@ async fn load_history_page(
         .bind(tf)
         .bind(after_ts)
         .bind(render_context as i64)
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?;
         context_rows.reverse();
         let mut newer_rows: Vec<models::BarRow> = sqlx::query_as(
@@ -937,7 +1123,7 @@ async fn load_history_page(
         .bind(tf)
         .bind(after_ts)
         .bind((limit + 1) as i64)
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?;
         let has_more_after = newer_rows.len() > limit;
         if has_more_after {
@@ -959,7 +1145,7 @@ async fn load_history_page(
         .bind(market)
         .bind(tf)
         .bind((limit + render_context + 1) as i64)
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?;
         let has_more_before = rows.len() > limit;
         (rows, has_more_before, false)
@@ -972,8 +1158,11 @@ async fn load_history_page(
         v.reverse();
     }
 
-    apply_aggregate_cvd_to_bars(db, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
-    apply_aggregate_flow_to_bars(db, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
+    #[cfg(test)]
+    run_history_after_page_read_hook().await;
+    apply_aggregate_cvd_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
+    apply_aggregate_flow_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
+    tx.commit().await?;
     let invalid_times = invalid_bar_times(&v);
     v.retain(Bar::is_renderable);
 
@@ -1046,9 +1235,20 @@ pub fn producer_epoch() -> u64 {
 /// repaired live replaces a stale/invalid DB row with the in-memory canonical
 /// bar. Every mark inside the page coverage is reported with its `rev` so the
 /// browser orders HTTP observations against WS frames by data revision.
-pub fn overlay_live_validity(
+///
+/// - Closed canonical bar whose DB row has the same basis: the DB row's
+///   recomputed cross-source aggregates are authoritative (the live close
+///   snapshot can miss other sources' last flush, and a restart reloads the DB
+///   values). A revised basis keeps the canonical bar whole: no aggregates of
+///   one input revision are mixed into another.
+/// - Valid mark whose bar was evicted: the DB row is kept (with its mark) only
+///   when its basis equals the evicted bar published at that exact `rev`;
+///   otherwise (stale revision, unknown) it is withdrawn fail-closed.
+/// - Invalid marks always withdraw the bucket.
+pub fn overlay_live_validity_with_evicted(
     payload: &mut models::HistoryPayload,
     marks: &std::collections::BTreeMap<i64, (u64, bool)>,
+    evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
     hist: &VecDeque<Bar>,
     live: Option<&Bar>,
 ) {
@@ -1058,24 +1258,37 @@ pub fn overlay_live_validity(
         return;
     }
     for (&time, &(rev, valid)) in marks.range(lo..=hi) {
-        let known = payload.invalid_times.contains(&time) || payload.bars.iter().any(|b| b.time == time);
+        let db_row = payload.bars.iter().find(|b| b.time == time).cloned();
+        let known = db_row.is_some() || payload.invalid_times.contains(&time);
         if valid {
             // A valid mark is proof only together with the canonical bar it
-            // certifies (closed history OR the open live bar). Without that
-            // representation, fail closed: withdraw any DB row for the bucket
-            // as an unmarked (rev 0) invalid fact and publish no valid mark.
-            let canonical = live.filter(|b| b.time == time).or_else(|| hist.iter().rev().find(|b| b.time == time));
-            match canonical {
+            // certifies (closed history, the open live bar, or the exact basis
+            // of an evicted one). Without that, fail closed: withdraw any DB
+            // row for the bucket as an unmarked (rev 0) invalid fact.
+            let open = live.filter(|b| b.time == time);
+            let closed = if open.is_none() { hist.iter().rev().find(|b| b.time == time) } else { None };
+            match open.or(closed) {
                 Some(bar) if known => {
+                    let mut out = bar.clone();
+                    if closed.is_some() {
+                        if let Some(db) = db_row.as_ref().filter(|db| BarBasis::of(db) == BarBasis::of(bar)) {
+                            copy_aggregates(&mut out, db);
+                        }
+                    }
                     payload.invalid_times.retain(|&t| t != time);
                     payload.bars.retain(|b| b.time != time);
                     let at = payload.bars.partition_point(|b| b.time < time);
-                    payload.bars.insert(at, bar.clone());
+                    payload.bars.insert(at, out);
                     payload.validity.push(models::ValidityMark { time, rev, valid });
                 }
                 Some(_) => {}
                 None => {
-                    if known {
+                    let certified = db_row.as_ref().is_some_and(|db| {
+                        evicted.get(&time).is_some_and(|&(erev, basis)| erev == rev && basis == BarBasis::of(db))
+                    });
+                    if certified {
+                        payload.validity.push(models::ValidityMark { time, rev, valid });
+                    } else if known {
                         payload.bars.retain(|b| b.time != time);
                         if !payload.invalid_times.contains(&time) {
                             payload.invalid_times.push(time);
@@ -1094,6 +1307,23 @@ pub fn overlay_live_validity(
     payload.invalid_times.sort_unstable();
     payload.oldest_time = payload.bars.first().map(|b| b.time);
     payload.newest_time = payload.bars.last().map(|b| b.time);
+}
+
+/// Production /history overlay: snapshot marks, evicted basis, closed history
+/// and the open bar coherently under the tf publication lock, then overlay.
+async fn overlay_shard_validity(sh: &Shard, tf: Tf, payload: &mut models::HistoryPayload) {
+    let (marks, evicted, hist, live) = {
+        let _published = sh.published_for(tf).lock().await;
+        let marks = sh.validity_marks.lock().unwrap().get(&tf).cloned().unwrap_or_default();
+        let (lo, hi) = (payload.coverage_from.unwrap_or(i64::MIN), payload.coverage_to.unwrap_or(i64::MAX));
+        let evicted: BTreeMap<i64, (u64, BarBasis)> = match sh.evicted_basis.lock().unwrap().get(&tf) {
+            Some(all) if lo <= hi => all.range(lo..=hi).map(|(&t, &v)| (t, v)).collect(),
+            _ => BTreeMap::new(),
+        };
+        let live = sh.live_bar_for_tf(tf).read().await.clone();
+        (marks, evicted, sh.for_tf(tf).0.read().await.clone(), live)
+    };
+    overlay_live_validity_with_evicted(payload, &marks, &evicted, &hist, live.as_ref());
 }
 
 /// Scanned invalid bucket times inside the page coverage (inclusive; None = unbounded).
@@ -1202,18 +1432,9 @@ fn merge_history(target: &mut VecDeque<Bar>, loaded: VecDeque<Bar>) {
 }
 
 async fn seed_cvd_closed_from_db(state: &AppState) -> Result<()> {
-    let rows: Vec<CvdSeedRow> = sqlx::query_as(
-        r#"
-        SELECT DISTINCT ON (exchange, market, symbol)
-            exchange, market, symbol, time, cvd_usdt
-        FROM bars
-        WHERE tf = '1m' AND (exchange || ':' || market) = ANY($1)
-        ORDER BY exchange, market, symbol, time DESC
-        "#,
-    )
-    .bind(active_market_keys())
-    .fetch_all(&state.db)
-    .await?;
+    let (exchanges, markets, symbols) = boot_seed_triples(state.shards.keys());
+    let rows: Vec<CvdSeedRow> =
+        sqlx::query_as(BOOT_CVD_SEED_SQL).bind(&exchanges).bind(&markets).bind(&symbols).fetch_all(&state.db).await?;
 
     for row in rows {
         let Some(exchange) = Exchange::from_str(&row.exchange) else {
@@ -1300,6 +1521,7 @@ async fn startup_data_pipeline(state: Arc<AppState>) {
     }
     tokio::spawn(state.outbox.clone().run(state.db.clone()));
     spawn_market_engines(state.clone());
+    tokio::spawn(ingestion::run_cold_source_sweeper(state.clone()));
     state.ready.store(true, Ordering::Release);
     hydrate_all_shards(state).await;
 }
@@ -1310,6 +1532,10 @@ async fn startup_data_pipeline(state: Arc<AppState>) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("backfill") {
+        return backfill_cli::run_cli(&std::env::args().skip(1).collect::<Vec<_>>()).await;
+    }
     let settings = config::Settings::from_env()?;
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
@@ -1339,6 +1565,8 @@ async fn main() -> Result<()> {
         books: orderbook::BookHub::new(Arc::new(orderbook::BinanceFeed { http: market_http_client()? })),
     };
     let state = Arc::new(state);
+    #[cfg(unix)]
+    backfill_cli::spawn(state.clone(), backfill_cli::socket_path(std::path::Path::new(&outbox_path)));
 
     let startup_state = state.clone();
     tokio::spawn(async move {
@@ -1454,13 +1682,7 @@ async fn history(State(state): State<Arc<AppState>>, Query(p): Query<Params>) ->
     {
         Ok(mut payload) => {
             let sh = pick_shard(&state, exchange_enum, market_enum, symbol_enum);
-            let (marks, hist, live) = {
-                let _published = sh.published_for(tf_enum).lock().await;
-                let marks = sh.validity_marks.lock().unwrap().get(&tf_enum).cloned().unwrap_or_default();
-                let live = sh.live_bar_for_tf(tf_enum).read().await.clone();
-                (marks, sh.for_tf(tf_enum).0.read().await.clone(), live)
-            };
-            overlay_live_validity(&mut payload, &marks, &hist, live.as_ref());
+            overlay_shard_validity(sh, tf_enum, &mut payload).await;
             Json(payload).into_response()
         }
         Err(e) => {
@@ -1512,7 +1734,9 @@ async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Query(p): Query<Params>,
+    Query(opts): Query<ChartWsOpts>,
 ) -> impl IntoResponse {
+    let heartbeat = opts.heartbeat_every();
     let (exchange, market, symbol, tf) = match selection_response(&p) {
         Ok(selection) => selection,
         Err(error) => return error.into_response(),
@@ -1520,26 +1744,68 @@ async fn ws_upgrade(
     if !state.shards.contains_key(&(exchange, market, symbol)) {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
-    ws.on_upgrade(move |socket| ws_handler(socket, state, exchange, market, symbol, tf)).into_response()
+    ws.on_upgrade(move |socket| ws_handler(socket, state, exchange, market, symbol, tf, heartbeat)).into_response()
 }
 
 async fn ws_handler(
-    mut socket: WebSocket,
+    socket: WebSocket,
     state: Arc<AppState>,
     exchange: Exchange,
     market: Market,
     symbol: Symbol,
     tf: Tf,
+    heartbeat: Option<Duration>,
 ) {
     let sh = pick_shard(&state, exchange, market, symbol).clone();
 
-    let mut rx = match tf {
+    let rx = match tf {
         Tf::M1 => sh.tx_1m.subscribe(),
         Tf::M5 => sh.tx_5m.subscribe(),
         Tf::M15 => sh.tx_15m.subscribe(),
         Tf::M30 => sh.tx_30m.subscribe(),
         Tf::H1 => sh.tx_1h.subscribe(),
     };
+    deliver_chart_frames(socket, &state, symbol, rx, heartbeat).await;
+}
+
+/// Chart WS options parsed alongside (not inside) `Params`, so every existing
+/// selection parameter keeps its meaning and validation.
+#[derive(Debug, Default, Deserialize)]
+struct ChartWsOpts {
+    /// Opt-in liveness frames. Older clients treat unknown frame types as an
+    /// error, so heartbeats are sent only when the client asks with `heartbeat=1`.
+    heartbeat: Option<String>,
+}
+
+impl ChartWsOpts {
+    fn heartbeat_every(&self) -> Option<Duration> {
+        (self.heartbeat.as_deref() == Some("1")).then_some(CHART_HEARTBEAT_EVERY)
+    }
+}
+
+/// Idle-liveness cadence for chart WebSockets.
+const CHART_HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
+/// Protocol-level liveness frame: carries no series, bar or invalidation.
+const CHART_HEARTBEAT_FRAME: &str = r#"{"type":"heartbeat"}"#;
+
+/// Chart WS delivery loop. Bar/invalidate frames are unchanged. Only when the
+/// client opted in (`heartbeat_every` is `Some`) is a heartbeat text frame
+/// added every period so idle clients can detect a dead connection; legacy
+/// clients see no new frame type. `biased` keeps queued bar frames ahead of a heartbeat.
+async fn deliver_chart_frames<S, E>(
+    mut socket: S,
+    state: &AppState,
+    symbol: Symbol,
+    mut rx: broadcast::Receiver<WsPayload>,
+    heartbeat_every: Option<Duration>,
+) where
+    S: futures::Sink<Message> + futures::Stream<Item = std::result::Result<Message, E>> + Unpin,
+{
+    use futures::SinkExt;
+    let heartbeat_enabled = heartbeat_every.is_some();
+    let period = heartbeat_every.unwrap_or(CHART_HEARTBEAT_EVERY);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
@@ -1547,7 +1813,7 @@ async fn ws_handler(
                 match msg {
                     Ok(mut payload) => {
                         if let Some(bar) = payload.bar.as_mut() {
-                            quality::enrich_delivery(&state, symbol, bar).await;
+                            quality::enrich_delivery(state, symbol, bar).await;
                         }
                         let Ok(txt) = serde_json::to_string(&payload) else { continue; };
                         if socket.send(Message::Text(txt.into())).await.is_err() {
@@ -1561,12 +1827,17 @@ async fn ws_handler(
                     Err(_) => break,
                 }
             }
-            incoming = socket.recv() => {
+            incoming = socket.next() => {
                 match incoming {
                     None => break,
                     Some(Ok(Message::Close(_))) => break,
                     Some(Ok(_)) => {}
                     Some(Err(_)) => break,
+                }
+            }
+            _ = heartbeat.tick(), if heartbeat_enabled => {
+                if socket.send(Message::Text(CHART_HEARTBEAT_FRAME.into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -1630,21 +1901,16 @@ async fn binance_market_engine_loop(state: Arc<AppState>, market: Market) {
     let mut attempt: u32 = 0;
 
     loop {
+        let started = tokio::time::Instant::now();
         let res = run_binance_market_once(&state, market).await;
 
-        match res {
-            Ok(_) => attempt = 0,
-            Err(e) => {
-                mark_market_error(&state, exchange, market, &e.to_string()).await;
-                let s = e.to_string();
-                if s.contains("ws ended") {
-                    attempt = 0;
-                } else {
-                    eprintln!("[{}:{}] engine error: {e}", exchange.as_str(), market.as_str());
-                    attempt = attempt.saturating_add(1);
-                }
+        if let Err(e) = &res {
+            mark_market_error(&state, exchange, market, &e.to_string()).await;
+            if !is_clean_ws_end(&e.to_string()) {
+                eprintln!("[{}:{}] engine error: {e}", exchange.as_str(), market.as_str());
             }
         }
+        attempt = next_reconnect_attempt(attempt, &res, started.elapsed());
 
         let wait = backoff_with_jitter(attempt);
         eprintln!(
@@ -1663,21 +1929,16 @@ async fn coinbase_market_engine_loop(state: Arc<AppState>, market: Market) {
     let mut attempt: u32 = 0;
 
     loop {
+        let started = tokio::time::Instant::now();
         let res = run_coinbase_market_once(&state, market).await;
 
-        match res {
-            Ok(_) => attempt = 0,
-            Err(e) => {
-                mark_market_error(&state, exchange, market, &e.to_string()).await;
-                let s = e.to_string();
-                if s.contains("ws ended") {
-                    attempt = 0;
-                } else {
-                    eprintln!("[{}:{}] engine error: {e}", exchange.as_str(), market.as_str());
-                    attempt = attempt.saturating_add(1);
-                }
+        if let Err(e) = &res {
+            mark_market_error(&state, exchange, market, &e.to_string()).await;
+            if !is_clean_ws_end(&e.to_string()) {
+                eprintln!("[{}:{}] engine error: {e}", exchange.as_str(), market.as_str());
             }
         }
+        attempt = next_reconnect_attempt(attempt, &res, started.elapsed());
 
         let wait = backoff_with_jitter(attempt);
         eprintln!(
@@ -1688,6 +1949,23 @@ async fn coinbase_market_engine_loop(state: Arc<AppState>, market: Market) {
             attempt
         );
         sleep(wait).await;
+    }
+}
+
+/// A session that stayed up this long proved the endpoint healthy, so its
+/// eventual failure starts a fresh backoff sequence.
+const HEALTHY_SESSION: Duration = Duration::from_secs(60);
+
+/// Orderly socket end of any adapter (Binance/Coinbase spot `ws ended`, DRB perp).
+fn is_clean_ws_end(message: &str) -> bool {
+    message.contains("ws ended") || message == coinbase_perp::DRB_WS_ENDED
+}
+
+fn next_reconnect_attempt(attempt: u32, result: &Result<()>, ran_for: Duration) -> u32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) if is_clean_ws_end(&e.to_string()) || ran_for >= HEALTHY_SESSION => 0,
+        Err(_) => attempt.saturating_add(1),
     }
 }
 
@@ -1869,7 +2147,9 @@ async fn push_publish(state: &AppState, exchange: Exchange, market: Market, symb
     }
     sh.clear_invalid(tf, bar.time);
     if h.len() >= HISTORY_CAPACITY {
-        h.pop_front();
+        if let Some(evicted) = h.pop_front() {
+            sh.note_evicted(tf, &evicted);
+        }
         if let Some(front) = h.front() {
             sh.prune_invalid_before(tf, front.time);
         }
@@ -1966,6 +2246,177 @@ mod producer_fixture_export;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct FakeSocket {
+        out: futures::channel::mpsc::UnboundedSender<Message>,
+        inc: futures::channel::mpsc::UnboundedReceiver<std::result::Result<Message, ()>>,
+    }
+    impl futures::Stream for FakeSocket {
+        type Item = std::result::Result<Message, ()>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            futures::Stream::poll_next(std::pin::Pin::new(&mut self.inc), cx)
+        }
+    }
+    impl futures::Sink<Message> for FakeSocket {
+        type Error = futures::channel::mpsc::SendError;
+        fn poll_ready(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            futures::Sink::<Message>::poll_ready(std::pin::Pin::new(&mut self.out), cx)
+        }
+        fn start_send(mut self: std::pin::Pin<&mut Self>, item: Message) -> std::result::Result<(), Self::Error> {
+            futures::Sink::<Message>::start_send(std::pin::Pin::new(&mut self.out), item)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            futures::Sink::<Message>::poll_flush(std::pin::Pin::new(&mut self.out), cx)
+        }
+        fn poll_close(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            futures::Sink::<Message>::poll_close(std::pin::Pin::new(&mut self.out), cx)
+        }
+    }
+    fn text_frame(frame: Option<Message>) -> String {
+        match frame {
+            Some(Message::Text(text)) => text.to_string(),
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+
+    /// Let the paused-clock delivery task run everything that is ready.
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn no_frame(frames: &mut futures::channel::mpsc::UnboundedReceiver<Message>) -> bool {
+        matches!(frames.try_recv(), Err(futures::channel::mpsc::TryRecvError::Empty))
+    }
+
+    #[test]
+    fn chart_ws_heartbeat_is_opt_in_and_keeps_selection_params() {
+        let uri = |q: &str| format!("http://x/ws?{q}").parse::<axum::http::Uri>().unwrap();
+        let base = "exchange=binance&market=spot&symbol=btc&tf=1m";
+        for (query, want) in [
+            (base.to_string(), None),
+            (format!("{base}&heartbeat=0"), None),
+            (format!("{base}&heartbeat="), None),
+            (format!("{base}&heartbeat=1"), Some(CHART_HEARTBEAT_EVERY)),
+        ] {
+            let Query(opts) = Query::<ChartWsOpts>::try_from_uri(&uri(&query)).unwrap();
+            assert_eq!(opts.heartbeat_every(), want, "{query}");
+            let Query(p) = Query::<Params>::try_from_uri(&uri(&query)).unwrap();
+            assert_eq!(
+                (p.exchange.as_deref(), p.market.as_deref(), p.symbol.as_deref(), p.tf.as_deref()),
+                (Some("binance"), Some("spot"), Some("btc"), Some("1m")),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_chart_ws_without_opt_in_never_sends_heartbeat() {
+        let state = state().await;
+        tokio::time::pause();
+        let (tx, rx) = broadcast::channel::<WsPayload>(16);
+        let (out, mut frames) = futures::channel::mpsc::unbounded();
+        let (client, inc) = futures::channel::mpsc::unbounded();
+        let task = tokio::spawn(async move {
+            deliver_chart_frames(FakeSocket { out, inc }, &state, Symbol::Btc, rx, None).await
+        });
+        settle().await;
+        for _ in 0..8 {
+            tokio::time::advance(CHART_HEARTBEAT_EVERY).await;
+            settle().await;
+            assert!(no_frame(&mut frames), "legacy client must stay silent while idle");
+        }
+        let payload = WsPayload::invalidate(7, "spot", 1_700_000_040);
+        tx.send(payload.clone()).unwrap();
+        assert_eq!(text_frame(frames.next().await), serde_json::to_string(&payload).unwrap());
+        tokio::time::advance(CHART_HEARTBEAT_EVERY * 2).await;
+        settle().await;
+        assert!(no_frame(&mut frames));
+        drop(client);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opted_in_chart_ws_heartbeats_when_idle_and_never_displaces_bar_frames() {
+        let state = state().await;
+        tokio::time::pause();
+        let (tx, rx) = broadcast::channel::<WsPayload>(16);
+        let (out, mut frames) = futures::channel::mpsc::unbounded();
+        let (client, inc) = futures::channel::mpsc::unbounded();
+        let task = tokio::spawn(async move {
+            deliver_chart_frames(FakeSocket { out, inc }, &state, Symbol::Btc, rx, Some(CHART_HEARTBEAT_EVERY)).await
+        });
+        let start = tokio::time::Instant::now();
+        settle().await;
+        assert_eq!(CHART_HEARTBEAT_EVERY, Duration::from_secs(15));
+        // Tokio's timer wheel has 1 ms resolution and may round a deadline up by
+        // one tick, so assert against absolute boundaries: nothing at k*period - 1 ms,
+        // exactly one heartbeat by k*period + 1 ms.
+        let tick = Duration::from_millis(1);
+        let advance_to = |at: tokio::time::Instant| tokio::time::advance(at - tokio::time::Instant::now());
+        for k in 1..=2u32 {
+            let due = start + CHART_HEARTBEAT_EVERY * k;
+            advance_to(due - tick).await;
+            settle().await;
+            assert!(no_frame(&mut frames), "heartbeat {k} must not be sent before the configured period");
+            advance_to(due + tick).await;
+            settle().await;
+            assert_eq!(text_frame(frames.try_recv().ok()), CHART_HEARTBEAT_FRAME);
+            assert!(no_frame(&mut frames), "one heartbeat per period");
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(CHART_HEARTBEAT_FRAME).unwrap(),
+            serde_json::json!({"type":"heartbeat"})
+        );
+
+        // Normal frames keep their exact wire form.
+        let first = WsPayload::invalidate(7, "spot", 1_700_000_040);
+        tx.send(first.clone()).unwrap();
+        assert_eq!(text_frame(frames.next().await), serde_json::to_string(&first).unwrap());
+
+        // Frames queued when a heartbeat is also due are all delivered first.
+        let queued =
+            (8..11).map(|rev| WsPayload::invalidate(rev, "spot", 1_700_000_100 + rev as i64)).collect::<Vec<_>>();
+        for payload in &queued {
+            tx.send(payload.clone()).unwrap();
+        }
+        tokio::time::advance(CHART_HEARTBEAT_EVERY + tick).await;
+        for payload in &queued {
+            assert_eq!(text_frame(frames.next().await), serde_json::to_string(payload).unwrap());
+        }
+        assert_eq!(text_frame(frames.next().await), CHART_HEARTBEAT_FRAME);
+
+        drop(client);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn reconnect_backoff_resets_for_every_clean_adapter_end() {
+        let quick = Duration::from_secs(1);
+        for clean in ["ws ended", coinbase_perp::DRB_WS_ENDED] {
+            assert_eq!(next_reconnect_attempt(6, &Err(anyhow::anyhow!(clean)), quick), 0, "{clean}");
+        }
+        assert_eq!(next_reconnect_attempt(6, &Ok(()), quick), 0);
+        assert_eq!(next_reconnect_attempt(2, &Err(anyhow::anyhow!("connection refused")), quick), 3);
+        assert_eq!(next_reconnect_attempt(u32::MAX, &Err(anyhow::anyhow!("connection refused")), quick), u32::MAX);
+        // An inactivity timeout is an error, but after a healthy session it starts over.
+        let silent = || Err(anyhow::anyhow!("Coinbase spot ws inactivity timeout after 60s"));
+        assert_eq!(next_reconnect_attempt(4, &silent(), quick), 5);
+        assert_eq!(next_reconnect_attempt(4, &silent(), HEALTHY_SESSION), 0);
+    }
 
     #[tokio::test]
     async fn single_scan_aggregates_match_reference_for_live_closed_and_future_sources() {
@@ -2189,5 +2640,73 @@ mod tests {
         assert_eq!(rep.rev, inv2.rev + 1);
         assert_eq!(sh.invalid_times_for(Tf::M1), vec![179]);
         assert!(sh.hist_1m.read().await.iter().any(|b| b.time == 119));
+    }
+}
+
+#[cfg(test)]
+mod aggregate_sql_tests {
+    use super::*;
+
+    const REGRESSION_SCRIPT: &str = include_str!("../scripts/aggregate_sql_regression.sql");
+    const QUERIES: [(&str, &str); 4] = [
+        ("seed", AGGREGATE_SEED_SQL),
+        ("interval", AGGREGATE_CVD_INTERVAL_SQL),
+        ("flow", AGGREGATE_FLOW_SQL),
+        ("boot", BOOT_CVD_SEED_SQL),
+    ];
+
+    #[test]
+    fn active_pairs_are_exactly_the_active_storage_keys() {
+        let (exchanges, markets) = active_market_pairs();
+        assert_eq!(exchanges.len(), markets.len());
+        let joined: Vec<String> = exchanges.iter().zip(&markets).map(|(e, m)| format!("{e}:{m}")).collect();
+        assert_eq!(joined, active_market_keys());
+        assert!(!joined.contains(&"coinbase:usdm".to_string()), "retired INTX pair stays excluded");
+        // binance x usdc would only appear through an exchange/market Cartesian match.
+        assert!(!joined.contains(&"binance:usdc".to_string()));
+    }
+
+    #[test]
+    fn boot_seed_triples_cover_each_active_source_once_in_legacy_order() {
+        let mut sources: Vec<(Exchange, Market, Symbol)> =
+            types::INSTRUMENTS.iter().map(|i| (i.exchange, i.market, i.symbol)).collect();
+        sources.push(sources[0]);
+        sources.push((Exchange::Coinbase, Market::Usdm, Symbol::Btc));
+        sources.push((Exchange::Binance, Market::Usdc, Symbol::Btc));
+        let (exchanges, markets, symbols) = boot_seed_triples(sources.iter());
+        let triples: Vec<(String, String, String)> =
+            exchanges.into_iter().zip(markets).zip(symbols).map(|((e, m), s)| (e, m, s)).collect();
+        assert_eq!(triples.len(), types::INSTRUMENTS.len());
+        let mut sorted = triples.clone();
+        sorted.sort();
+        assert_eq!(triples, sorted);
+        for i in types::INSTRUMENTS {
+            let key = (i.exchange.as_str().to_string(), i.market.as_str().to_string(), i.symbol.as_str().to_string());
+            assert!(triples.contains(&key), "{key:?}");
+        }
+        assert!(!triples.iter().any(|(e, m, _)| (e.as_str(), m.as_str()) == ("coinbase", "usdm")));
+        assert!(!triples.iter().any(|(e, m, _)| (e.as_str(), m.as_str()) == ("binance", "usdc")));
+    }
+
+    #[test]
+    fn aggregate_sql_joins_exact_pairs_on_the_primary_key_prefix() {
+        for (name, sql) in QUERIES {
+            assert!(!sql.contains("||"), "{name}: concatenated keys defeat the primary key");
+            assert!(!sql.contains("DISTINCT ON"), "{name}: seeds must use LATERAL LIMIT 1");
+            assert!(sql.contains("unnest("), "{name}: keys must be paired arrays");
+            assert!(sql.contains("b.exchange = k.exchange AND b.market = k.market"), "{name}");
+        }
+        for sql in [AGGREGATE_SEED_SQL, BOOT_CVD_SEED_SQL] {
+            assert!(sql.contains("CROSS JOIN LATERAL"));
+            assert!(sql.contains("ORDER BY b.time DESC\n    LIMIT 1"));
+        }
+        assert!(BOOT_CVD_SEED_SQL.contains("b.symbol = k.symbol AND b.tf = '1m'"));
+    }
+
+    #[test]
+    fn regression_script_runs_the_shipped_sql_verbatim() {
+        for (name, sql) in QUERIES {
+            assert!(REGRESSION_SCRIPT.contains(sql.trim()), "{name} drifted from scripts/aggregate_sql_regression.sql");
+        }
     }
 }
