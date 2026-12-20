@@ -10,7 +10,7 @@
 // admits. Rows are the plugin's derived view of the supplied depth. Non-live
 // frames, disconnects, a silent feed and expired results withdraw rows.
 
-import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-24"
+import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-25"
 
 export const BOOK_OP = 4
 export const BOOK_STALE_MS = 5000

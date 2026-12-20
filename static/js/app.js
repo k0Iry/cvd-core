@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-24"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-24"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-24"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-25"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-25"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-25"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -789,7 +789,9 @@ function outputActive(output) {
     if (!plugin || !pluginEnabled(plugin) || pluginFault(plugin)) return false
     if (!output.groupKey) return true
     const group = registry.panes[paneIndexFor(output)].groups.get(output.groupKey)
-    return activeGroupOutput(group, pluginPrefs.modes[group.key]) === output
+    // Compare by key: a same-signature registry swap keeps the old renderers
+    // (and their output objects), so identity would never match again.
+    return activeGroupOutput(group, pluginPrefs.modes[group.key])?.key === output.key
 }
 
 function paneIndexFor(output) {
@@ -931,6 +933,7 @@ function noteDataChanged(kind = "history", changedFrom = null) {
     const basis = { bars: page.bars, len: page.bars.length, exhausted: !!page.reachedStart, scopeKey: JSON.stringify(scopeNow()) }
     if (kind === "meta" && lastDemandBasis && lastDemandBasis.bars === basis.bars && lastDemandBasis.len === basis.len &&
         lastDemandBasis.exhausted === basis.exhausted && lastDemandBasis.scopeKey === basis.scopeKey) return
+    const prior = lastDemandBasis
     lastDemandBasis = basis
     dataRevision += 1
     // "patch" = same-time in-place correction of existing bars from index
@@ -938,11 +941,22 @@ function noteDataChanged(kind = "history", changedFrom = null) {
     if (kind !== "tail" && kind !== "patch") historyRevision += 1   // "meta" reaching here = real scope/mode/cache change
     const scope = scopeNow()
     const scopeKey = JSON.stringify(scope)
+    // Pure warm-up prepend while declared context is still missing: the
+    // History it would start is superseded by the next warm-up page, so only
+    // continue the warm-up (see deferWarmupDemand).
+    if (kind === "history" && deferWarmupDemand(prior, basis)) return
     // A scope change clears the accepted values in Rust (view.clear via onView).
     publishLocalDemand(scope, scopeKey, kind === "patch" ? changedFrom : null)
 }
+// Oldest cached bar time of each published history basis (historyRevision),
+// so a reported `needBefore` can be reduced by the context prepended since.
+const demandOldest = new Map()
+let warmupFlushTimer = null
 function publishLocalDemand(scope = scopeNow(), scopeKey = JSON.stringify(scope), changedFrom = null) {
+    clearTimeout(warmupFlushTimer); warmupFlushTimer = null
     if (!localCompute) return
+    demandOldest.set(historyRevision, page.bars[0]?.time ?? null)
+    if (demandOldest.size > 16) demandOldest.delete(demandOldest.keys().next().value)
     // stablePrefix: within one historyRevision page.bars changes only via
     // applyTailBars (replace newest / append) or patchInteriorBars (same-time
     // replacement of existing rows, announced with `changedFrom`); every other
@@ -971,6 +985,38 @@ let warmupPrepending = false
 // basis (exactly what a user-driven fetch of it would have been), so valid
 // cached candles never stay blank merely because they arrived as warm-up.
 let localWarmupPages = []
+// Context still missing for one reported coverage: its `needBefore` minus the
+// bars prepended before that basis's oldest bar since (unknown basis: as
+// reported). Never below what was reported when nothing was prepended.
+function warmupRemaining(c) {
+    const need = c.needBefore || 1
+    return c.oldest == null ? need : need - lowerBoundByTime(page.bars, c.oldest)
+}
+// Warm-up coalescing: a merge that ONLY prepended a warm-up (context-only)
+// page in front of the unchanged previous cache, same scope, not exhausted,
+// while some enabled plugin's reported context is still not covered, is not
+// published; the warm-up continues and the demand is published once the
+// context is complete, exhaustion is reached, or any other change happens
+// (every other notification publishes the full current cache). A bounded
+// fallback publishes it if the warm-up chain stops (request failure).
+function deferWarmupDemand(prior, basis) {
+    if (!localCompute || !prior || page.reachedStart || prior.scopeKey !== basis.scopeKey || prior.exhausted !== basis.exhausted) return false
+    const k = basis.len - prior.len
+    if (k <= 0 || prior.bars === basis.bars) return false
+    for (let i = 0; i < prior.len; i++) if (basis.bars[k + i] !== prior.bars[i]) return false
+    const first = basis.bars[0].time, last = basis.bars[k - 1].time
+    if (!localWarmupPages.some(p => p.from <= first && p.to >= last)) return false
+    let missing = false
+    for (const [id, c] of localCoverage) {
+        const r = localRecords.get(id)
+        if (r?.enabled && !isBookRecord(r) && c.coverage !== "ready" && c.oldest != null && warmupRemaining(c) > 0) missing = true
+    }
+    if (!missing) return false
+    clearTimeout(warmupFlushTimer)
+    warmupFlushTimer = setTimeout(() => { warmupFlushTimer = null; publishLocalDemand() }, CONFIG.HISTORY_TIMEOUT_MS + CONFIG.FETCH_COOLDOWN + 100)
+    maybeWarmup()
+    return true
+}
 function promoteExposedWarmup(fromIndex) {
     if (!localWarmupPages.length || !page.bars.length) return
     const t = page.bars[Math.max(0, Math.min(page.bars.length - 1, Math.floor(fromIndex)))].time
@@ -1039,7 +1085,7 @@ function dropLocalValues(id) {
 // then paint (rendering scope only: shape change = rebuild, else the changed
 // times inside the rendered window).
 function onLocalResult(id, mode, view, want, meta = {}) {
-    if (meta.coverage) localCoverage.set(id, { coverage: meta.coverage, needBefore: meta.needBefore ?? 0 })
+    if (meta.coverage) localCoverage.set(id, { coverage: meta.coverage, needBefore: meta.needBefore ?? 0, oldest: demandOldest.get(want?.historyRevision) })
     applyLocalView(view)
     if (view.shape || view.drop?.length) {
         forEachRenderer(renderer => { if (renderer.output.pluginId === id) renderer.dirty = true })
@@ -1071,7 +1117,7 @@ let warmupTimer = null
 function maybeWarmup() {
     if (page.reachedStart || !page.bars.length) return
     let need = 0
-    for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && c.coverage !== "ready") need = Math.max(need, c.needBefore || 1)
+    for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && c.coverage !== "ready") need = Math.max(need, warmupRemaining(c))
     if (need <= 0) return
     if (page.loadingOlder || Date.now() - lastBeforeFetchAt < CONFIG.FETCH_COOLDOWN) {
         // Bounded continuation: a quiet feed must not strand warm-up.
@@ -1109,7 +1155,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-24", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-25", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
@@ -1681,6 +1727,43 @@ function resetViewport() {
 }
 
 let programmaticRangeChange = false
+// Last observed visible logical range (programmatic or native) plus the
+// timeScale width/barSpacing at that moment, when LWC exposes them. The
+// left-edge trigger pages older history only on real leftward motion: a pan
+// (both edges move left) or a zoom out (span grows at an unchanged width).
+// A passive reflow (resize, price-scale width settle, hidden->visible layout)
+// changes the width at a constant barSpacing and never pages. An unfilled
+// viewport (from < 0) pages once per oldest bar, so identical replays of a
+// short page never repeat the request while each landed page re-checks.
+let observedRange = null
+let unfilledPagedFor = null
+function viewportMetrics() {
+    const ts = chart.timeScale()
+    const width = typeof ts.width === 'function' ? ts.width() : null
+    const barSpacing = typeof ts.options === 'function' ? ts.options()?.barSpacing : null
+    return {
+        width: Number.isFinite(width) ? width : null,
+        barSpacing: Number.isFinite(barSpacing) ? barSpacing : null,
+    }
+}
+function observeRange(r) {
+    return r ? { from: r.from, to: r.to, ...viewportMetrics() } : null
+}
+function wantsOlderPage(r, previous) {
+    if (r.from > CONFIG.EDGE_TRIGGER) return false
+    if (r.width === 0) return false                          // hidden: no layout yet
+    const eps = 1e-6
+    const reflow = previous !== null && r.width !== null && previous.width !== null &&
+        Math.abs(r.width - previous.width) > 0.5 &&
+        !(r.barSpacing !== null && previous.barSpacing !== null && r.barSpacing < previous.barSpacing - eps)
+    const movedLeft = previous !== null && !reflow && r.from < previous.from - eps &&
+        (r.to < previous.to - eps || r.to - r.from > previous.to - previous.from + eps)
+    if (movedLeft) return true
+    // Fallback only for a genuinely unfilled viewport (short page): a full
+    // page reflowing a hair past its first bar is not a request for history.
+    const unfilled = r.from < 0 && page.bars.length < r.to - r.from
+    return unfilled && unfilledPagedFor !== page.oldestTime
+}
 let lastBeforeFetchAt = 0
 let lastAfterFetchAt = 0
 let ws = null
@@ -1976,6 +2059,7 @@ function setBars(bars, keepRange = null, dataKind = null) {
         initialViewportPending = false
         resetViewport()
     }
+    if (keepRange || datasetReset) observedRange = observeRange(chart.timeScale().getVisibleLogicalRange())
     releaseProgrammaticRangeChange()
     syncPaneLayout()
 }
@@ -2291,6 +2375,12 @@ const AGGREGATE_ONLY_FIELDS = new Set(["apo", "aph", "apl", "apc", "ac", "ad", "
 const LIVE_REPLACE_DEPTH = 65
 const changedInputKeys = (old, next) => [...new Set([...Object.keys(old), ...Object.keys(next)])]
     .filter(key => key !== "quality" && !equalBarData(old[key], next[key]))
+// Shared classification for same-time corrections (interior and newest): a
+// change is a compute/chart input only if it touches a non-quality field read
+// in the current mode. Anything else (quality set/changed/null/removed,
+// aggregate-only fields with Agg off) is display-only canonical state.
+const inputChanged = (old, next, aggregate = useAggregateMode()) =>
+    changedInputKeys(old, next).some(key => aggregate || !AGGREGATE_ONLY_FIELDS.has(key))
 
 // Sparse same-time correction of existing non-newest canonical bars
 // (`patches`: [{index, bar}], bar.time === page.bars[index].time). The
@@ -2327,8 +2417,7 @@ function flushPendingCandles() {
 function patchInteriorBars(patches) {
     if (!patches.length) return
     const aggregate = useAggregateMode()
-    const relevant = patches.filter(({ index, bar }) =>
-        changedInputKeys(page.bars[index], bar).some(key => aggregate || !AGGREGATE_ONLY_FIELDS.has(key)))
+    const relevant = patches.filter(({ index, bar }) => inputChanged(page.bars[index], bar, aggregate))
     const relevantIndices = new Set(relevant.map(p => p.index))
     invalidateLocalAt(relevant.map(p => p.bar.time))
     const suspended = visualWorkSuspended() || chartNeedsRender
@@ -2467,7 +2556,7 @@ function applyRealtimeBase(payload) {
             return
         }
         noteBaseRev(payload)
-        applyTailBars([b])
+        applyTailBars([b], null, true)
         noteDataChanged("history")
         boundCache()
         return
@@ -2505,10 +2594,28 @@ function insertLateRealtimeBar(b) {
     setBars(mergeHistoryBars([b]), keep, "history")
 }
 
-function applyTailBars(bars, keepRange = null) {
+// Same-time replacement of the newest bar with no input change for the
+// current mode: canonical, rendered window, hover and quality readouts only.
+// No data change, no invalidation, no demand, no price or history reset.
+function replaceNewestDisplayOnly(b) {
+    const old = page.bars.at(-1)
+    page.bars[page.bars.length - 1] = b
+    const last = renderedWindow.bars.length - 1
+    if (last >= 0 && renderedWindow.bars[last] === old) renderedWindow.bars[last] = b
+    if (renderedPreviousBar === old) renderedPreviousBar = b
+    updateFlowReadout()
+}
+
+// `force`: an invalidation repair is always a data change (never display-only).
+function applyTailBars(bars, keepRange = null, force = false) {
+    const newest = page.bars.at(-1)
+    if (!force && bars.length === 1 && newest && newest.time === bars[0].time && !inputChanged(newest, bars[0])) {
+        replaceNewestDisplayOnly(bars[0])
+        return
+    }
     const suspended = visualWorkSuspended() || chartNeedsRender
     const paintsTail = renderedWindow.start + renderedWindow.bars.length === page.bars.length
-    invalidateLocalAt(bars.filter(b => page.bars.at(-1)?.time === b.time).map(b => b.time))
+    invalidateLocalAt(bars.filter(b => newest?.time === b.time && (force || inputChanged(newest, b))).map(b => b.time))
     for (const b of bars) {
         if (page.bars.at(-1)?.time === b.time) page.bars[page.bars.length - 1] = b
         else page.bars.push(b)
@@ -2590,6 +2697,18 @@ function retryOlderSoon(forWarmup) {
     olderRetryTimer = setTimeout(() => { olderRetryTimer = null; if (forWarmup) warmupPrepending = true; loadMoreBefore() }, CONFIG.FETCH_COOLDOWN + 50)
 }
 
+// Delayed user paging (pan rejected by cooldown): one pending page at most,
+// cancelled when the view leaves the edge or the dataset reloads.
+let userOlderTimer = null
+function cancelUserOlder() { clearTimeout(userOlderTimer); userOlderTimer = null }
+function deferUserOlder(wait) {
+    if (userOlderTimer) return
+    userOlderTimer = setTimeout(() => {
+        userOlderTimer = null
+        if (observedRange && observedRange.from <= CONFIG.EDGE_TRIGGER) loadMoreBefore()
+    }, wait + 50)
+}
+
 async function loadMoreBefore() {
     const forWarmup = warmupPrepending
     warmupPrepending = false
@@ -2650,12 +2769,23 @@ async function loadMoreAfter() {
 }
 
 chart.timeScale().subscribeVisibleLogicalRangeChange(r => {
+    const previousRange = observedRange
+    if (r) observedRange = observeRange(r)
     if (programmaticRangeChange) return
     if (!r || !page.bars.length) return
     refreshRenderWindow(r)
     promoteExposedWarmup(r.from)
 
-    if (r.from <= CONFIG.EDGE_TRIGGER) loadMoreBefore()
+    if (r.from > CONFIG.EDGE_TRIGGER) cancelUserOlder()   // left the edge
+    if (wantsOlderPage(observedRange, previousRange)) {
+        const oldest = page.oldestTime
+        // A pan rejected only by the fetch cooldown stays pending: a stationary
+        // replay after cooldown no longer counts as movement.
+        const wait = CONFIG.FETCH_COOLDOWN - (Date.now() - lastBeforeFetchAt)
+        if (wait > 0 && !page.loadingOlder && !page.reachedStart && page.oldestTime) deferUserOlder(wait)
+        loadMoreBefore()
+        if (r.from < 0 && page.loadingOlder) unfilledPagedFor = oldest
+    }
 
     const maxIndex = page.bars.length - 1
     const rightIndex = Math.min(r.to, maxIndex)
@@ -2923,6 +3053,14 @@ async function reload() {
     const generation = ++historyGeneration
     clearTimeout(initialRetryTimer)
     initialRetryTimer = null
+    // Paging/warm-up continuations and plugin coverage belong to the old
+    // market; the new one warms up from its own reported coverage.
+    cancelUserOlder()
+    clearTimeout(olderRetryTimer); olderRetryTimer = null
+    clearTimeout(warmupTimer); warmupTimer = null
+    clearTimeout(warmupFlushTimer); warmupFlushTimer = null
+    warmupPrepending = false
+    localCoverage.clear()
     stopRealtimeSocket()
     restartSourceStatus()
     syncBookPanel()
@@ -2938,6 +3076,10 @@ async function reload() {
     page.loadingOlder = false
     page.loadingNewer = false
     setBars([])
+    // Paging-trigger state belongs to the old dataset; a new symbol can share
+    // the same oldestTime, so clear it after setBars([]) re-observes.
+    observedRange = null
+    unfilledPagedFor = null
     lastAfterFetchAt = 0
     lastBeforeFetchAt = 0
     await loadInitialFor(generation, 0)

@@ -114,7 +114,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../static/j
 test('changed frontend modules share one coherent import version', () => {
     const html = fs.readFileSync(require('node:path').join(__dirname, '../static/index.html'), 'utf8')
     const versions = new Set([...html.matchAll(/\.js\?v=([\w-]+)/g), ...source.matchAll(/\?v=([\w-]+)/g)].map(m => m[1]))
-    assert.deepEqual([...versions], ['local-wasm-24'])
+    assert.deepEqual([...versions], ['local-wasm-25'])
 })
 
 test('charts keep LWC 5.1 series stacking on hover (5.2+ default is true)', () => {
@@ -163,6 +163,7 @@ function harness() {
         priceSeries: series, backboneSeries: series,
         pricePointForBar: bar => bar, updateFlowReadout: () => context.readoutWrites++, sourceRestarts: 0, restartSourceStatus: () => context.sourceRestarts++, useAggregateMode: () => false,
         CONFIG: { FETCH_COOLDOWN: 0, LIVE_RECONCILE_MS: 1000 }, warmupPrepending: false, localOlderPages: [],
+        warmupTimer: null, warmupFlushTimer: null, olderRetryTimer: null, localCoverage: new Map(), cancelUserOlder: noop,
         renderedPreviousBar: null, forEachRenderer: noop, queueChartRender: noop,
     })
     vm.runInContext(chartSource, context)
@@ -202,10 +203,16 @@ test('long default-chart history skips identical data and only submits changed t
     const fixed = updates.length
     run('applyRealtimePayload({bar:{time:16001,price_close:3}})')
     assert.equal(updates.length, fixed, 'identical realtime payload skips chart updates')
+    const readouts = run('readoutWrites')
     run('setMergedBars(mergeHistoryBars([{time:16001,price_close:3,quality:null}]))')
-    assert.equal(updates.length, fixed + 3, 'explicit quality withdrawal is a tail change (same-time: zero backbone untouched)')
+    assert.equal(updates.length, fixed, 'explicit quality withdrawal is metadata-only: zero chart redraws')
+    for (const where of ['page.bars', 'renderedWindow.bars']) {
+        assert.equal(run(`Object.prototype.hasOwnProperty.call(${where}.at(-1), "quality")`), true, `${where} tail carries explicit quality own property`)
+        assert.equal(run(`${where}.at(-1).quality`), null, `${where} tail quality is explicit null`)
+    }
+    assert.equal(run('readoutWrites'), readouts + 1, 'quality withdrawal refreshes the readout')
     run('marketSel.value="coinm";setMergedBars(mergeHistoryBars([{time:16002,price_close:4}]))')
-    assert.equal(updates.length, fixed + 7, 'validated contract history uses the same tail renderer')
+    assert.equal(updates.length, fixed + 4, 'validated contract history uses the same tail renderer')
     run('chartNeedsRender=true;setMergedBars(mergeHistoryBars([{time:16002,price_close:4}]))')
     assert.equal(run('fullWrites'), 0, 'identical history does not force another pending render')
 })
