@@ -184,6 +184,9 @@ pub struct Coordinator {
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<String, Session>,
     next_revision: u64,
+    /// Oldest bar time inserted strictly inside the committed session span by
+    /// the last `plan_live_checked` ("rewrite" reinit); taken by the scheduler.
+    inserted: Option<i64>,
     /// Rust-owned plugin scheduling/result authority (see `sched`).
     sched: sched::Scheduler,
     /// Rust-owned order-book planning/admission (see `book`).
@@ -223,6 +226,7 @@ impl Coordinator {
             return Ok(LivePlan { op: 0, body: String::new(), seq: 0, session_revision: 0, reason: "empty", touched: vec![] });
         }
         self.pending.remove(plugin);
+        self.inserted = None;
         let newest_invalid = invalid_in_span(invalid_times, window[0].time, window[window.len() - 1].time).into_iter().max();
         if let Some(li) = newest_invalid {
             window.retain(|b| b.time > li);
@@ -258,6 +262,13 @@ impl Coordinator {
                 }
                 Some(_) => {}
             }
+        }
+        // A bar that appeared strictly INSIDE the session span (late backfill of
+        // a missing bucket) cannot be expressed as append/replace: reinit.
+        let s_first = s.window.first().map(|b| b.time).unwrap_or(i64::MAX);
+        if let Some(t) = window.iter().map(|b| b.time).find(|&t| t > s_first && t < last && s.window.binary_search_by_key(&t, |x| x.time).is_err()) {
+            self.inserted = Some(t);
+            return self.init(plugin, scope_key, scope, window, "rewrite");
         }
         let appended: Vec<&InputBar> = window.iter().filter(|b| b.time > last).collect();
         if appended.len() == window.len() && !s.window.is_empty() {
@@ -334,15 +345,33 @@ pub fn approve(descriptor: &Value, params: &Value, strict: bool) -> Result<Value
     let resolve = |d: &Descriptor, m: &Map<String, Value>| {
         resolve_params(d, &serde_json::to_vec(m).unwrap()).map(|v| v.0).map_err(|e| params_err(e.message))
     };
+    // Per-parameter resolution on ONE reusable one-parameter descriptor
+    // (linear in the parameter count; never a full descriptor clone or an
+    // all-keys scan per parameter). Same SDK resolver, same order/messages.
+    let mut one = Descriptor { params: Vec::new(), ..desc.clone() };
     let out = if strict {
+        let known: std::collections::BTreeSet<&str> = desc.params.iter().map(|p| p.key.as_str()).collect();
+        if let Some((k, v)) = raw.iter().find(|(k, _)| !known.contains(k.as_str())) {
+            // The SDK's own unknown-key error (first unknown key in key order).
+            let m: Map<String, Value> = std::iter::once((k.clone(), v.clone())).collect();
+            return Err(resolve(&one, &m).err().unwrap_or_else(|| params_err(format!("unknown parameter `{k}`"))));
+        }
         if let Some(p) = desc.params.iter().find(|p| raw.get(&p.key).is_some_and(|v| unsafe_int(p, v))) {
             return Err(params_err(format!("`{}` must be an integer", p.key)));
         }
-        resolve(&desc, &raw)?
+        let mut out = Map::new();
+        for p in &desc.params {
+            one.params = vec![p.clone()];
+            let given: Map<String, Value> = raw.get(&p.key).map(|v| (p.key.clone(), v.clone())).into_iter().collect();
+            let mut m = resolve(&one, &given)?;
+            let v = m.remove(&p.key).ok_or_else(|| params_err(format!("`{}` unresolved", p.key)))?;
+            out.insert(p.key.clone(), v);
+        }
+        out
     } else {
         let mut out = Map::new();
         for p in &desc.params {
-            let one = Descriptor { params: vec![p.clone()], ..desc.clone() };
+            one.params = vec![p.clone()];
             let given: Map<String, Value> =
                 raw.get(&p.key).filter(|v| !unsafe_int(p, v)).map(|v| (p.key.clone(), v.clone())).into_iter().collect();
             // Invalid supplied value: fall back to the default, resolved by the

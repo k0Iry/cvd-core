@@ -114,7 +114,7 @@ const source = fs.readFileSync(require('node:path').join(__dirname, '../static/j
 test('changed frontend modules share one coherent import version', () => {
     const html = fs.readFileSync(require('node:path').join(__dirname, '../static/index.html'), 'utf8')
     const versions = new Set([...html.matchAll(/\.js\?v=([\w-]+)/g), ...source.matchAll(/\?v=([\w-]+)/g)].map(m => m[1]))
-    assert.deepEqual([...versions], ['local-wasm-23'])
+    assert.deepEqual([...versions], ['local-wasm-24'])
 })
 
 test('charts keep LWC 5.1 series stacking on hover (5.2+ default is true)', () => {
@@ -163,6 +163,7 @@ function harness() {
         priceSeries: series, backboneSeries: series,
         pricePointForBar: bar => bar, updateFlowReadout: () => context.readoutWrites++, sourceRestarts: 0, restartSourceStatus: () => context.sourceRestarts++, useAggregateMode: () => false,
         CONFIG: { FETCH_COOLDOWN: 0, LIVE_RECONCILE_MS: 1000 }, warmupPrepending: false, localOlderPages: [],
+        renderedPreviousBar: null, forEachRenderer: noop, queueChartRender: noop,
     })
     vm.runInContext(chartSource, context)
     const config = section('const CONFIG = {', 'const elements =');
@@ -195,15 +196,18 @@ test('long default-chart history skips identical data and only submits changed t
     assert.equal(run('page.bars.at(-2).price_close'), 2)
     assert.equal(run('readoutWrites'), 1, 'one readout per history tail batch')
     run('setMergedBars(mergeHistoryBars([{time:120,price_close:1,quality:null,cvd_usdt:42}]))')
-    assert.equal(run('fullWrites'), 1, 'historical CVD correction requires full render')
+    assert.equal(run('fullWrites'), 0, 'same-time historical CVD correction is a sparse patch, not a full render')
+    assert.equal(run('page.bars[119].cvd_usdt'), 42)
+    assert.deepEqual(updates.slice(8).map(p => p.time), [120, 121], 'only the corrected candle and its successor are redrawn')
+    const fixed = updates.length
     run('applyRealtimePayload({bar:{time:16001,price_close:3}})')
-    assert.equal(updates.length, 8, 'identical realtime payload skips chart updates')
+    assert.equal(updates.length, fixed, 'identical realtime payload skips chart updates')
     run('setMergedBars(mergeHistoryBars([{time:16001,price_close:3,quality:null}]))')
-    assert.equal(updates.length, 11, 'explicit quality withdrawal is a tail change (same-time: zero backbone untouched)')
+    assert.equal(updates.length, fixed + 3, 'explicit quality withdrawal is a tail change (same-time: zero backbone untouched)')
     run('marketSel.value="coinm";setMergedBars(mergeHistoryBars([{time:16002,price_close:4}]))')
-    assert.equal(updates.length, 15, 'validated contract history uses the same tail renderer')
+    assert.equal(updates.length, fixed + 7, 'validated contract history uses the same tail renderer')
     run('chartNeedsRender=true;setMergedBars(mergeHistoryBars([{time:16002,price_close:4}]))')
-    assert.equal(run('fullWrites'), 1, 'identical history does not force another pending render')
+    assert.equal(run('fullWrites'), 0, 'identical history does not force another pending render')
 })
 
 test('old selection response cannot overwrite a newer reload even when abort is ignored', async () => {

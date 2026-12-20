@@ -325,3 +325,161 @@ fn known_invalid_overrides_cache_stale_row_discarded_fresh_lookup_recovers() {
     let (a, _) = drive(&mut c, &|t| pg(vec![bar(t)], &[t]));
     assert_eq!(body(&a)["periods"][0]["value"], Value::Null);
 }
+
+#[test]
+fn large_legal_live_window_sends_only_output_periods() {
+    // 1h, context 7000 (legal <= 8192): the live window spans ~294 UTC days,
+    // more than MAX_PERIODS. Only output bars need baselines.
+    let n = 7100i64;
+    let b: Vec<Value> = (0..n).map(|i| bar(MON + i * 3600 + 3599)).collect();
+    let mut c = Coordinator::new();
+    call(&mut c, json!({ "cmd": "plugins", "list": [{ "id": "a", "load_key": "k" }] }));
+    let dm = |c: &mut Coordinator, rev: u64, b: &[Value]| call(c, json!({ "cmd": "demand", "scope": scope("1h", "source"), "scope_key": "s",
+        "revision": rev, "history_revision": 1, "bars": b, "want_from_index": n as usize - 10, "want_to_index": b.len() }));
+    dm(&mut c, 1, &b);
+    let l = next(&mut c);
+    call(&mut c, json!({ "cmd": "done", "plugin": "a", "token": l["token"], "descriptor": { "live": true, "context": { "bars": 7000, "periods": ["utc_day"] } } }));
+    let (h, _) = drive(&mut c, &|t| pg(vec![bar(t)], &[]));
+    assert_eq!(h["op"], 1);
+    finish(&mut c, &h);
+    let (i, _) = drive(&mut c, &|t| pg(vec![bar(t)], &[]));
+    assert_eq!(i["op"], 2, "{i}");
+    let p = body(&i)["periods"].as_array().unwrap().len();
+    assert!(p <= cvd_indicator_sdk::MAX_PERIODS && p == 1, "LiveInit outputs one bar: {p} periods");
+    finish(&mut c, &i);
+    let mut b2 = b.clone();
+    b2.push(bar(MON + n * 3600 + 3599));
+    dm(&mut c, 2, &b2);
+    let (u, _) = drive(&mut c, &|t| pg(vec![bar(t)], &[]));
+    assert_eq!(u["op"], 3, "{u}");
+    assert!(body(&u)["periods"].as_array().unwrap().len() <= 2);
+}
+
+/// Drive computes until idle; returns every compute's output times (in order).
+fn run_all(c: &mut Coordinator) -> Vec<(Value, Vec<i64>)> {
+    let mut outs = vec![];
+    for _ in 0..64 {
+        let (a, _) = drive(c, &|t| pg(vec![bar(t)], &[]));
+        if a["act"] != "compute" { return outs }
+        let b = body(&a);
+        let p = b["periods"].as_array().map_or(0, |p| p.len());
+        assert!(p <= cvd_indicator_sdk::MAX_PERIODS, "op {} carries {p} periods", a["op"]);
+        let times: Vec<i64> = match b.get("bars") { Some(bs) => bs.as_array().unwrap()[b["output_from"].as_u64().unwrap_or(0) as usize..].iter().map(|x| x["time"].as_i64().unwrap()).collect(), None => vec![] };
+        // Every output bar's day period is present (SDK admission).
+        for t in if a["op"] == 2 { vec![*times.last().unwrap()] } else { times.clone() } {
+            let s = t - (t.rem_euclid(86_400));
+            assert!(b["periods"].as_array().unwrap().iter().any(|x| x["start"] == s), "missing period for {t}");
+        }
+        finish(c, &a);
+        outs.push((a, times));
+    }
+    panic!("no quiescence (loop)");
+}
+fn days_1h(n: i64) -> Vec<Value> { (0..n).map(|i| bar(MON + i * 3600 + 3599)).collect() }
+
+#[test]
+fn history_over_max_periods_chunks_latest_first_with_exact_coverage() {
+    // 1h, 300 UTC days requested: one History would carry 300 > MAX_PERIODS.
+    let b = days_1h(300 * 24);
+    let mut c = setup(json!(["utc_day"]), false, scope("1h", "source"), &b, &[]);
+    let outs = run_all(&mut c);
+    assert!(outs.len() >= 2, "bounded chunks");
+    assert!(outs.iter().all(|(a, _)| a["op"] == 1));
+    assert_eq!(*outs[0].1.last().unwrap(), b.last().unwrap()["time"].as_i64().unwrap(), "latest first");
+    let mut all: Vec<i64> = outs.iter().flat_map(|(_, t)| t.clone()).collect();
+    let k = all.len();
+    all.sort(); all.dedup();
+    assert_eq!(k, all.len(), "no overlapping chunks");
+    let want: Vec<i64> = b.iter().map(|x| x["time"].as_i64().unwrap()).collect();
+    assert_eq!(all, want, "exact coverage");
+    assert_eq!(next(&mut c)["act"], "idle");
+}
+
+#[test]
+fn older_page_over_max_periods_chunks_with_exact_coverage() {
+    let b = days_1h(300 * 24 + 48);
+    let mut c = setup(json!(["utc_day"]), false, scope("1h", "source"), &b, &[]);
+    let t = |i: usize| b[i]["time"].as_i64().unwrap();
+    call(&mut c, json!({ "cmd": "demand", "scope": scope("1h", "source"), "scope_key": "s", "revision": 1, "history_revision": 1, "bars": b,
+        "want_from_index": b.len() - 48, "want_to_index": b.len(), "invalid_times": [],
+        "older_ranges": [{ "from_index": 0, "to_index": b.len() - 48, "from": t(0), "to": t(b.len() - 49) }] }));
+    let outs = run_all(&mut c);
+    let mut all: Vec<i64> = outs.iter().flat_map(|(_, t)| t.clone()).collect();
+    let k = all.len();
+    all.sort(); all.dedup();
+    assert_eq!(k, all.len(), "no overlap");
+    assert_eq!(all, b.iter().map(|x| x["time"].as_i64().unwrap()).collect::<Vec<_>>(), "tail + chunked older page cover exactly");
+    let i = call(&mut c, json!({ "cmd": "inspect", "plugin": "a" }));
+    assert_eq!(i["olderDone"].as_array().unwrap().len(), 1, "{i}");
+    assert_eq!(next(&mut c)["act"], "idle");
+}
+
+#[test]
+fn live_catch_up_over_max_periods_chunks_then_inits() {
+    let b = days_1h(300 * 24);
+    let mut c = setup(json!(["utc_day"]), true, scope("1h", "source"), &b, &[]);
+    let outs = run_all(&mut c);
+    let ops: Vec<u64> = outs.iter().map(|(a, _)| a["op"].as_u64().unwrap()).collect();
+    assert!(ops.len() >= 3 && ops[..ops.len() - 1].iter().all(|&o| o == 1) && *ops.last().unwrap() == 2, "{ops:?}");
+    let mut all: Vec<i64> = outs[..outs.len() - 1].iter().flat_map(|(_, t)| t.clone()).collect();
+    all.sort(); all.dedup();
+    assert_eq!(all.len(), b.len(), "history chunks cover every bar before LiveInit");
+    // A long hidden gap: > MAX_PERIODS days appended -> catch-up History is chunked too.
+    let mut b2 = b.clone();
+    b2.extend((300 * 24..600 * 24).map(|i| bar(MON + i * 3600 + 3599)));
+    call(&mut c, json!({ "cmd": "demand", "scope": scope("1h", "source"), "scope_key": "s", "revision": 2, "history_revision": 1, "bars": b2,
+        "want_from_index": 0, "want_to_index": b2.len(), "invalid_times": [] }));
+    let outs = run_all(&mut c);
+    let ops: Vec<u64> = outs.iter().map(|(a, _)| a["op"].as_u64().unwrap()).collect();
+    assert_eq!(*ops.last().unwrap(), 2, "{ops:?}");
+    let mut all: Vec<i64> = outs[..outs.len() - 1].iter().flat_map(|(_, t)| t.clone()).collect();
+    all.sort(); all.dedup();
+    let first_new = b2[300 * 24]["time"].as_i64().unwrap();
+    assert!(all.iter().filter(|&&t| t >= first_new).count() >= 300 * 24 - 1, "catch-up covers the gap");
+    assert_eq!(next(&mut c)["act"], "idle");
+}
+
+
+/// Content-valued chunk driver: value = the bar's `cvd_usdt`. `edit` runs
+/// once, after the first completed chunk, with the next compute in flight.
+fn run_cvd(c: &mut Coordinator, mut edit: Option<&mut dyn FnMut(&mut Coordinator)>) -> usize {
+    let mut n = 0;
+    for _ in 0..128 {
+        let (a, _) = drive(c, &|t| pg(vec![bar(t)], &[]));
+        if a["act"] != "compute" { return n }
+        n += 1;
+        if n == 2 { if let Some(f) = edit.take() { f(c) } }
+        let b = body(&a);
+        let p = b["periods"].as_array().map_or(0, |p| p.len());
+        assert!(p <= cvd_indicator_sdk::MAX_PERIODS, "{p} periods");
+        let bs = b["bars"].as_array().unwrap();
+        let bs = if a["op"] == 2 { &bs[bs.len() - 1..] } else { &bs[b["output_from"].as_u64().unwrap_or(0) as usize..] };
+        let times: Vec<i64> = bs.iter().map(|x| x["time"].as_i64().unwrap()).collect();
+        let vals: Vec<Value> = bs.iter().map(|x| x["cvd_usdt"].clone()).collect();
+        call(c, json!({ "cmd": "done", "plugin": "a", "token": a["token"], "output": { "times": times, "series": { "x": { "type": "line", "values": vals } } } }));
+    }
+    panic!("no quiescence");
+}
+
+#[test]
+fn chunked_history_demand_change_between_chunks_is_exact() {
+    let b = days_1h(300 * 24);
+    let mut c = setup(json!(["utc_day"]), false, scope("1h", "source"), &b, &[]);
+    // Second chunk in flight: an OLD bar (in a not-yet-computed chunk) and the
+    // newest bar (in the completed first chunk) are both corrected.
+    let mut b2 = b.clone();
+    b2[10]["cvd_usdt"] = json!(-7.0);
+    b2[300 * 24 - 1]["cvd_usdt"] = json!(-9.0);
+    let bb = b2.clone();
+    let mut f = move |c: &mut Coordinator| {
+        call(c, json!({ "cmd": "invalidate", "times": [bb[10]["time"], bb[300 * 24 - 1]["time"]] }));
+        demand(c, scope("1h", "source"), "s", 2, 1, &bb, &[]);
+    };
+    let n = run_cvd(&mut c, Some(&mut f));
+    assert!(n >= 3, "restarted and chunked: {n}");
+    let v = c.sched_values_json("a");
+    let col = v["a/x|source"].as_object().unwrap();
+    assert_eq!(col.len(), b2.len(), "exact coverage");
+    for x in &b2 { assert_eq!(col.get(&x["time"].to_string()), Some(&x["cvd_usdt"]), "value at {}", x["time"]) }
+    assert_eq!(next(&mut c)["act"], "idle");
+}

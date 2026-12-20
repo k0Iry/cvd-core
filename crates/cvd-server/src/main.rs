@@ -119,6 +119,23 @@ WHERE k.market = ANY($3)
 ORDER BY k.exchange, k.market
 "#;
 
+/// Per-source time of the latest committed row before the page (the seed's
+/// row), read in the page snapshot as the seed's source/time coverage.
+const AGGREGATE_SEED_TIME_SQL: &str = r#"
+SELECT k.exchange, k.market, s.time
+FROM unnest($5::text[], $6::text[]) AS k(exchange, market)
+CROSS JOIN LATERAL (
+    SELECT b.time
+    FROM bars AS b
+    WHERE b.exchange = k.exchange AND b.market = k.market
+      AND b.symbol = $1 AND b.tf = $2 AND b.time < $4
+    ORDER BY b.time DESC
+    LIMIT 1
+) AS s
+WHERE k.market = ANY($3)
+ORDER BY k.exchange, k.market
+"#;
+
 /// History aggregate CVD rows in the page window, joined to the exact active
 /// (exchange, market) pairs (not exchange x market Cartesian matches).
 const AGGREGATE_CVD_INTERVAL_SQL: &str = r#"
@@ -183,6 +200,18 @@ struct AggregateSeedRow {
     market: String,
     cvd_usdt: f64,
 }
+
+#[derive(sqlx::FromRow)]
+struct AggregateSeedTimeRow {
+    exchange: String,
+    market: String,
+    time: i64,
+}
+
+/// Source/time coverage of a DB-recomputed aggregate: per (exchange, market),
+/// the time of the latest committed row at or before the bar time that the
+/// page snapshot's recompute included.
+pub type SourceCoverage = BTreeMap<(String, String), i64>;
 
 #[derive(sqlx::FromRow)]
 struct CvdSeedRow {
@@ -530,7 +559,26 @@ struct MetaPayload {
 // DB init
 // ==============================
 
+/// Version marker table for one-time startup data migrations. Unqualified so
+/// it lives next to `bars` in the connection's `search_path` schema.
+const SCHEMA_MIGRATIONS_DDL: &str = r#"
+    CREATE TABLE IF NOT EXISTS cvd_schema_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+"#;
+/// Marker for the legacy OHLC/base-volume backfill + NOT NULL tightening.
+const BARS_LEGACY_BACKFILL_V1: &str = "bars_legacy_backfill_v1";
+/// Serializes concurrent startups (all replicas / processes) during DDL.
+const INIT_DB_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtext('cvd.init_db.v1')::bigint)";
+
 async fn init_db(db: &PgPool) -> Result<()> {
+    // One transaction guarded by a transaction-scoped advisory lock: concurrent
+    // starts serialize, DDL + backfill + marker commit atomically (a crash rolls
+    // everything back and the next boot retries).
+    let mut tx = db.begin().await?;
+    sqlx::query(INIT_DB_LOCK_SQL).execute(&mut *tx).await?;
+
     // Postgres schema (same logical schema as sqlite version)
     sqlx::query(
         r#"
@@ -555,20 +603,50 @@ async fn init_db(db: &PgPool) -> Result<()> {
         );
         "#,
     )
-    .execute(db)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(SCHEMA_MIGRATIONS_DDL).execute(&mut *tx).await?;
+
+    let backfilled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cvd_schema_migrations WHERE name = $1)")
+        .bind(BARS_LEGACY_BACKFILL_V1)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !backfilled {
+        migrate_bars_legacy_v1(&mut *tx).await?;
+        sqlx::query("INSERT INTO cvd_schema_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+            .bind(BARS_LEGACY_BACKFILL_V1)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    sqlx::query(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_bars_query
+        ON bars(exchange, market, symbol, tf, time DESC);
+        "#,
+    )
+    .execute(&mut *tx)
     .await?;
 
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_open DOUBLE PRECISION"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_high DOUBLE PRECISION"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_low DOUBLE PRECISION"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS buy_volume_base DOUBLE PRECISION"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS sell_volume_base DOUBLE PRECISION"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS buy_volume_usdt DOUBLE PRECISION NOT NULL DEFAULT 0"#)
-        .execute(db)
-        .await?;
-    sqlx::query(r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS sell_volume_usdt DOUBLE PRECISION NOT NULL DEFAULT 0"#)
-        .execute(db)
-        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Legacy schema upgrade: add OHLC/base-volume columns, backfill NULLs from
+/// `price_close` / USDT volumes, then tighten to NOT NULL. Full-table work; runs
+/// once per schema, guarded by `BARS_LEGACY_BACKFILL_V1`.
+async fn migrate_bars_legacy_v1(tx: &mut sqlx::PgConnection) -> Result<()> {
+    for ddl in [
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_open DOUBLE PRECISION"#,
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_high DOUBLE PRECISION"#,
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_low DOUBLE PRECISION"#,
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS buy_volume_base DOUBLE PRECISION"#,
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS sell_volume_base DOUBLE PRECISION"#,
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS buy_volume_usdt DOUBLE PRECISION NOT NULL DEFAULT 0"#,
+        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS sell_volume_usdt DOUBLE PRECISION NOT NULL DEFAULT 0"#,
+    ] {
+        sqlx::query(ddl).execute(&mut *tx).await?;
+    }
     sqlx::query(
         r#"
         UPDATE bars SET
@@ -590,25 +668,19 @@ async fn init_db(db: &PgPool) -> Result<()> {
            OR sell_volume_base IS NULL
         "#,
     )
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN price_open SET NOT NULL"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN price_high SET NOT NULL"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN price_low SET NOT NULL"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN buy_volume_base SET NOT NULL"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN sell_volume_base SET NOT NULL"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN buy_volume_base SET DEFAULT 0"#).execute(db).await?;
-    sqlx::query(r#"ALTER TABLE bars ALTER COLUMN sell_volume_base SET DEFAULT 0"#).execute(db).await?;
-
-    sqlx::query(
-        r#"
-        CREATE INDEX IF NOT EXISTS idx_bars_query
-        ON bars(exchange, market, symbol, tf, time DESC);
-        "#,
-    )
-    .execute(db)
-    .await?;
-
+    for ddl in [
+        r#"ALTER TABLE bars ALTER COLUMN price_open SET NOT NULL"#,
+        r#"ALTER TABLE bars ALTER COLUMN price_high SET NOT NULL"#,
+        r#"ALTER TABLE bars ALTER COLUMN price_low SET NOT NULL"#,
+        r#"ALTER TABLE bars ALTER COLUMN buy_volume_base SET NOT NULL"#,
+        r#"ALTER TABLE bars ALTER COLUMN sell_volume_base SET NOT NULL"#,
+        r#"ALTER TABLE bars ALTER COLUMN buy_volume_base SET DEFAULT 0"#,
+        r#"ALTER TABLE bars ALTER COLUMN sell_volume_base SET DEFAULT 0"#,
+    ] {
+        sqlx::query(ddl).execute(&mut *tx).await?;
+    }
     Ok(())
 }
 
@@ -669,6 +741,19 @@ async fn apply_aggregate_cvd_in(
     market_category: MarketCategory,
     tf: &str,
 ) -> Result<()> {
+    apply_aggregate_cvd_cov_in(conn, bars, symbol, market_category, tf, None).await
+}
+
+/// `apply_aggregate_cvd_in`, optionally also recording each bar's
+/// `SourceCoverage` (read in the same snapshot as the recompute).
+async fn apply_aggregate_cvd_cov_in(
+    conn: &mut sqlx::PgConnection,
+    bars: &mut [Bar],
+    symbol: &str,
+    market_category: MarketCategory,
+    tf: &str,
+    mut coverage: Option<&mut HashMap<i64, SourceCoverage>>,
+) -> Result<()> {
     if bars.is_empty() {
         return Ok(());
     }
@@ -691,6 +776,20 @@ async fn apply_aggregate_cvd_in(
     let mut states: HashMap<(String, String), f64> =
         seed_rows.into_iter().map(|row| ((row.exchange, row.market), row.cvd_usdt)).collect();
 
+    let mut covered: SourceCoverage = BTreeMap::new();
+    if coverage.is_some() {
+        let seed_times: Vec<AggregateSeedTimeRow> = sqlx::query_as(AGGREGATE_SEED_TIME_SQL)
+            .bind(symbol)
+            .bind(tf)
+            .bind(&market_names)
+            .bind(start_time)
+            .bind(&active_exchanges)
+            .bind(&active_markets)
+            .fetch_all(&mut *conn)
+            .await?;
+        covered = seed_times.into_iter().map(|row| ((row.exchange, row.market), row.time)).collect();
+    }
+
     let rows: Vec<AggregateCvdRow> = sqlx::query_as(AGGREGATE_CVD_INTERVAL_SQL)
         .bind(symbol)
         .bind(tf)
@@ -707,9 +806,15 @@ async fn apply_aggregate_cvd_in(
         while next_row < rows.len() && rows[next_row].time <= bar.time {
             let row = &rows[next_row];
             states.insert((row.exchange.clone(), row.market.clone()), row.cvd_usdt);
+            if coverage.is_some() {
+                covered.insert((row.exchange.clone(), row.market.clone()), row.time);
+            }
             next_row += 1;
         }
         bar.aggregate_cvd_usdt = states.values().copied().sum::<f64>();
+        if let Some(out) = coverage.as_deref_mut() {
+            out.insert(bar.time, covered.clone());
+        }
     }
 
     Ok(())
@@ -1040,6 +1145,7 @@ async fn run_history_after_page_read_hook() {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // production uses the coverage-aware variant
 async fn load_history_page(
     db: &PgPool,
     exchange: &str,
@@ -1050,6 +1156,22 @@ async fn load_history_page(
     before: Option<i64>,
     after: Option<i64>,
 ) -> Result<models::HistoryPayload> {
+    Ok(load_history_page_with_coverage(db, exchange, symbol, market, tf, limit, before, after).await?.0)
+}
+
+/// `load_history_page` plus each returned DB row's aggregate `SourceCoverage`
+/// from the same snapshot, so the overlay can compare source/time coverage
+/// (never numeric magnitude) against the live closed snapshot.
+async fn load_history_page_with_coverage(
+    db: &PgPool,
+    exchange: &str,
+    symbol: &str,
+    market: &str,
+    tf: &str,
+    limit: usize,
+    before: Option<i64>,
+    after: Option<i64>,
+) -> Result<(models::HistoryPayload, HashMap<i64, SourceCoverage>)> {
     let limit = limit.clamp(1, HISTORY_CAPACITY);
     // Server no longer computes indicators: no hidden warm-up rows. Browser
     // plugins page canonical history themselves (exact warm-up, fenced).
@@ -1160,7 +1282,8 @@ async fn load_history_page(
 
     #[cfg(test)]
     run_history_after_page_read_hook().await;
-    apply_aggregate_cvd_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
+    let mut coverage: HashMap<i64, SourceCoverage> = HashMap::new();
+    apply_aggregate_cvd_cov_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf, Some(&mut coverage)).await?;
     apply_aggregate_flow_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
     tx.commit().await?;
     let invalid_times = invalid_bar_times(&v);
@@ -1177,7 +1300,9 @@ async fn load_history_page(
     let (coverage_from, coverage_to) = page_coverage(before, after, has_more_before, has_more_after, oldest_time, newest_time, &invalid_times);
     let invalid_times = invalid_times_in_page(&invalid_times, coverage_from, coverage_to);
 
-    Ok(models::HistoryPayload {
+    let served: std::collections::HashSet<i64> = v.iter().map(|b| b.time).collect();
+    coverage.retain(|t, _| served.contains(t));
+    Ok((models::HistoryPayload {
         series: if MarketCategory::from_market(market) == MarketCategory::Spot { SPOT_SERIES } else { CONTRACT_SERIES },
         bars: v,
         has_more_before,
@@ -1192,7 +1317,7 @@ async fn load_history_page(
         coverage_to,
         epoch: producer_epoch(),
         validity: Vec::new(),
-    })
+    }, coverage))
 }
 
 /// Inclusive time coverage this page is authoritative for (None = unbounded).
@@ -1245,12 +1370,48 @@ pub fn producer_epoch() -> u64 {
 ///   when its basis equals the evicted bar published at that exact `rev`;
 ///   otherwise (stale revision, unknown) it is withdrawn fail-closed.
 /// - Invalid marks always withdraw the bucket.
+#[cfg_attr(not(test), allow(dead_code))] // production uses the coverage-aware variant
 pub fn overlay_live_validity_with_evicted(
     payload: &mut models::HistoryPayload,
     marks: &std::collections::BTreeMap<i64, (u64, bool)>,
     evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
     hist: &VecDeque<Bar>,
     live: Option<&Bar>,
+) {
+    overlay_live_validity_with_coverage(payload, marks, evicted, hist, live, None)
+}
+
+/// Whether a DB recompute with `db` source/time coverage includes at least
+/// every source input the live closed snapshot `bar` observed: each source
+/// the snapshot saw at time `t` must have a committed row at or after `t`
+/// (and at or before the bar). Coverage only, never numeric magnitude. A
+/// bar without recorded observations (e.g. rehydrated from the DB) is
+/// covered by any recompute.
+fn db_aggregate_covers_snapshot(bar: &Bar, db: Option<&SourceCoverage>) -> bool {
+    let Some(quality) = bar.quality.as_ref() else {
+        return true;
+    };
+    quality.sources.iter().all(|s| match s.bar_time {
+        None => true,
+        Some(seen) => db
+            .and_then(|c| c.get(&(s.exchange.clone(), s.market.clone())))
+            .is_some_and(|&committed| committed >= seen),
+    })
+}
+
+/// `overlay_live_validity_with_evicted` with the page's per-row aggregate
+/// `SourceCoverage` (None = legacy: DB aggregates always authoritative). A
+/// closed canonical bar takes the DB recompute only when it covers every
+/// source the live snapshot observed; otherwise (another source seen live
+/// but not yet committed) the more complete snapshot aggregate is kept, and
+/// the late final is picked up as soon as it commits.
+pub fn overlay_live_validity_with_coverage(
+    payload: &mut models::HistoryPayload,
+    marks: &std::collections::BTreeMap<i64, (u64, bool)>,
+    evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
+    hist: &VecDeque<Bar>,
+    live: Option<&Bar>,
+    coverage: Option<&HashMap<i64, SourceCoverage>>,
 ) {
     let lo = payload.coverage_from.unwrap_or(i64::MIN);
     let hi = payload.coverage_to.unwrap_or(i64::MAX);
@@ -1272,7 +1433,13 @@ pub fn overlay_live_validity_with_evicted(
                     let mut out = bar.clone();
                     if closed.is_some() {
                         if let Some(db) = db_row.as_ref().filter(|db| BarBasis::of(db) == BarBasis::of(bar)) {
-                            copy_aggregates(&mut out, db);
+                            let covers = match coverage {
+                                None => true,
+                                Some(all) => db_aggregate_covers_snapshot(bar, all.get(&time)),
+                            };
+                            if covers {
+                                copy_aggregates(&mut out, db);
+                            }
                         }
                     }
                     payload.invalid_times.retain(|&t| t != time);
@@ -1311,7 +1478,12 @@ pub fn overlay_live_validity_with_evicted(
 
 /// Production /history overlay: snapshot marks, evicted basis, closed history
 /// and the open bar coherently under the tf publication lock, then overlay.
-async fn overlay_shard_validity(sh: &Shard, tf: Tf, payload: &mut models::HistoryPayload) {
+async fn overlay_shard_validity(
+    sh: &Shard,
+    tf: Tf,
+    payload: &mut models::HistoryPayload,
+    coverage: &HashMap<i64, SourceCoverage>,
+) {
     let (marks, evicted, hist, live) = {
         let _published = sh.published_for(tf).lock().await;
         let marks = sh.validity_marks.lock().unwrap().get(&tf).cloned().unwrap_or_default();
@@ -1323,7 +1495,7 @@ async fn overlay_shard_validity(sh: &Shard, tf: Tf, payload: &mut models::Histor
         let live = sh.live_bar_for_tf(tf).read().await.clone();
         (marks, evicted, sh.for_tf(tf).0.read().await.clone(), live)
     };
-    overlay_live_validity_with_evicted(payload, &marks, &evicted, &hist, live.as_ref());
+    overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), Some(coverage));
 }
 
 /// Scanned invalid bucket times inside the page coverage (inclusive; None = unbounded).
@@ -1678,11 +1850,11 @@ async fn history(State(state): State<Arc<AppState>>, Query(p): Query<Params>) ->
     let limit = p.limit.unwrap_or(800).min(limit_cap);
     let before = p.before;
     let after = p.after;
-    match load_history_page(&state.db, exchange, symbol, market, tf, limit, before, after).await
+    match load_history_page_with_coverage(&state.db, exchange, symbol, market, tf, limit, before, after).await
     {
-        Ok(mut payload) => {
+        Ok((mut payload, coverage)) => {
             let sh = pick_shard(&state, exchange_enum, market_enum, symbol_enum);
-            overlay_shard_validity(sh, tf_enum, &mut payload).await;
+            overlay_shard_validity(sh, tf_enum, &mut payload, &coverage).await;
             Json(payload).into_response()
         }
         Err(e) => {
@@ -1849,6 +2021,8 @@ struct BookParams {
     exchange: Option<String>,
     market: Option<String>,
     symbol: Option<String>,
+    /// `1` opts into snapshot+delta frames (see `orderbook` module docs).
+    delta: Option<String>,
 }
 
 /// Live order-book WebSocket. Identity is exchange/market/symbol only (no
@@ -1866,27 +2040,39 @@ async fn book_upgrade(
     let Some(symbol) = symbol else {
         return (axum::http::StatusCode::BAD_REQUEST, "unsupported order-book source").into_response();
     };
-    ws.on_upgrade(move |socket| book_ws(socket, state, symbol)).into_response()
+    let delta = p.delta.as_deref() == Some("1");
+    ws.on_upgrade(move |socket| book_ws(socket, state, symbol, delta)).into_response()
 }
 
-async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook::BookKey) {
+async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook::BookKey, delta: bool) {
     let mut sub = state.books.subscribe(symbol);
     sub.rx.mark_changed();
+    // Rev last sent to THIS viewer (delta chain); per-viewer state is one u64.
+    let mut sent: Option<u64> = None;
+    let mut last_resync: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
+        let text = tokio::select! {
             changed = sub.rx.changed() => {
                 if changed.is_err() { break }
-                let text = sub.rx.borrow_and_update().json.clone();
-                // Bounded send: a stuck client is dropped, never queued.
-                match tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Text(text.into()))).await {
-                    Ok(Ok(())) => {}
-                    _ => break,
-                }
+                let f = sub.rx.borrow_and_update().clone();
+                orderbook::wire_text(&f, delta, &mut sent)
             }
             incoming = socket.recv() => match incoming {
                 None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                Some(Ok(_)) => {}
+                Some(Ok(Message::Text(t))) if delta && orderbook::is_resync(t.as_str()) => {
+                    sent = None;
+                    if last_resync.is_some_and(|t| t.elapsed() < orderbook::RESYNC_MIN_GAP) { continue }
+                    last_resync = Some(tokio::time::Instant::now());
+                    let f = sub.rx.borrow().clone();
+                    orderbook::wire_text(&f, delta, &mut sent)
+                }
+                Some(Ok(_)) => continue,
             }
+        };
+        // Bounded send: a stuck client is dropped, never queued.
+        match tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Text(text.into()))).await {
+            Ok(Ok(())) => {}
+            _ => break,
         }
     }
     drop(sub);
@@ -2236,6 +2422,9 @@ fn backoff_with_jitter(attempt: u32) -> Duration {
 
 #[cfg(test)]
 mod drb_migration_tests;
+
+#[cfg(test)]
+mod init_db_migration_tests;
 
 #[cfg(test)]
 mod quality_tests;
@@ -2701,6 +2890,69 @@ mod aggregate_sql_tests {
             assert!(sql.contains("ORDER BY b.time DESC\n    LIMIT 1"));
         }
         assert!(BOOT_CVD_SEED_SQL.contains("b.symbol = k.symbol AND b.tf = '1m'"));
+    }
+
+    #[test]
+    fn seed_time_sql_mirrors_the_seed_lateral_shape() {
+        let sql = AGGREGATE_SEED_TIME_SQL;
+        assert!(sql.contains("CROSS JOIN LATERAL"));
+        assert!(sql.contains("ORDER BY b.time DESC\n    LIMIT 1"));
+        assert!(sql.contains("b.exchange = k.exchange AND b.market = k.market"));
+        assert!(sql.contains("b.time < $4"), "strictly before the page, like the CVD seed");
+    }
+
+    fn observed(sources: &[(&str, &str, Option<i64>)]) -> Bar {
+        let mut b = tests::bar(119, 1.0);
+        b.quality = Some(quality::BarQuality::observe(
+            Symbol::Btc,
+            MarketCategory::Spot,
+            119,
+            sources
+                .iter()
+                .map(|&(e, m, t)| (Exchange::from_str(e).unwrap(), Market::from_str(m), t))
+                .collect(),
+            200_000,
+        ));
+        b
+    }
+
+    fn cov(rows: &[(&str, &str, i64)]) -> SourceCoverage {
+        rows.iter().map(|&(e, m, t)| ((e.to_string(), m.to_string()), t)).collect()
+    }
+
+    #[test]
+    fn db_aggregate_replaces_snapshot_only_with_source_time_coverage() {
+        let snap = observed(&[("binance", "spot", Some(119)), ("coinbase", "spot", Some(119)), ("binance", "spot_usdc", Some(59))]);
+        // B seen live in the bucket but not committed: less complete, keep snapshot.
+        assert!(!db_aggregate_covers_snapshot(&snap, Some(&cov(&[("binance", "spot", 119), ("binance", "spot_usdc", 59)]))));
+        // B committed only up to an older bucket: still less complete.
+        assert!(!db_aggregate_covers_snapshot(
+            &snap,
+            Some(&cov(&[("binance", "spot", 119), ("coinbase", "spot", 59), ("binance", "spot_usdc", 59)]))
+        ));
+        // Carried source C committed older than the snapshot saw it: less complete.
+        assert!(!db_aggregate_covers_snapshot(
+            &snap,
+            Some(&cov(&[("binance", "spot", 119), ("coinbase", "spot", 119), ("binance", "spot_usdc", -1)]))
+        ));
+        // No coverage at all for the row: fail toward the snapshot.
+        assert!(!db_aggregate_covers_snapshot(&snap, None));
+        // Every observed source committed at/after its observed time: DB wins (late final).
+        assert!(db_aggregate_covers_snapshot(
+            &snap,
+            Some(&cov(&[("binance", "spot", 119), ("coinbase", "spot", 119), ("binance", "spot_usdc", 59)]))
+        ));
+        assert!(db_aggregate_covers_snapshot(
+            &snap,
+            Some(&cov(&[("binance", "spot", 119), ("coinbase", "spot", 119), ("binance", "spot_usdc", 119)]))
+        ));
+        // A source the snapshot never saw does not block the DB recompute.
+        let partial = observed(&[("binance", "spot", Some(119))]);
+        assert!(db_aggregate_covers_snapshot(&partial, Some(&cov(&[("binance", "spot", 119)]))));
+        // Rehydrated bar (no observations): DB recompute is authoritative.
+        let mut rehydrated = tests::bar(119, 1.0);
+        rehydrated.quality = None;
+        assert!(db_aggregate_covers_snapshot(&rehydrated, None));
     }
 
     #[test]

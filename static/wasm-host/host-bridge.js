@@ -531,7 +531,10 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     // row are unchanged and the array never shrinks (only the last row may be
     // replaced and rows appended). Then only the suffix from that last row is
     // sent (conservative: it may repeat one unchanged row); Rust patches its
-    // mirror by time, or asks for the full cache. Anything else (no opt-in,
+    // mirror by time, or asks for the full cache. An optional `changedFrom`
+    // index widens that suffix to earlier rows the caller replaced in place
+    // at the same times (sparse interior correction, same history basis).
+    // Anything else (no opt-in,
     // new basis, shrink, uncertain prior demand) sends the full cache. Only
     // scalars of the last accepted demand are kept (no bar snapshot).
     function setDemand(next) {
@@ -546,8 +549,10 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
         sent = null   // uncertain until a demand is accepted: a throw below forces full next time
         let r = null
         if (next.stablePrefix === true && prior && prior.scopeKey === next.scopeKey &&
-            prior.historyRevision === next.historyRevision && bars.length >= prior.len)
-            r = coord.demand({ ...base, tail: bars.slice(Math.max(0, prior.len - 1)), len: bars.length })
+            prior.historyRevision === next.historyRevision && bars.length >= prior.len) {
+            const from = Number.isSafeInteger(next.changedFrom) && next.changedFrom >= 0 ? next.changedFrom : Infinity
+            r = coord.demand({ ...base, tail: bars.slice(Math.max(0, Math.min(prior.len - 1, from))), len: bars.length })
+        }
         if (!r || r.need_full) r = coord.demand({ ...base, bars })
         // Only an accepted reply is a checkpoint (a full demand can still answer need_full).
         if (!r.need_full) sent = { scopeKey: next.scopeKey, historyRevision: next.historyRevision, len: bars.length }

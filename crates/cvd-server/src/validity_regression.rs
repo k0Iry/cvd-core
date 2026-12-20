@@ -58,6 +58,25 @@ impl Producer {
         let [a1, a5, a15, a30, a1h] = &mut self.aggs;
         flush_second(state, self.exchange, self.market, self.symbol, a1, a5, a15, a30, a1h, &mut self.cvd_closed, &snap).await;
     }
+
+    /// One completed second carrying `sell_usdt` of sells at PRICE (negative delta).
+    async fn sell(&mut self, state: &AppState, sec: i64, sell_usdt: f64) {
+        let snap = aggregator::SecSnapshot {
+            sec,
+            open_price: PRICE,
+            high_price: PRICE,
+            low_price: PRICE,
+            last_price: PRICE,
+            delta_usdt: -sell_usdt,
+            buy_volume_base: 0.0,
+            sell_volume_base: sell_usdt / PRICE,
+            buy_volume_usdt: 0.0,
+            sell_volume_usdt: sell_usdt,
+            trades: 1,
+        };
+        let [a1, a5, a15, a30, a1h] = &mut self.aggs;
+        flush_second(state, self.exchange, self.market, self.symbol, a1, a5, a15, a30, a1h, &mut self.cvd_closed, &snap).await;
+    }
 }
 
 /// 1m bucket label (end second) of the minute starting at `start`.
@@ -308,6 +327,95 @@ async fn history_page_reads_one_snapshot_despite_late_other_source_commit() {
         let b0 = &next["bars"][0];
         assert_eq!((b0["ac"].as_f64(), b0["ad"].as_f64()), (Some(101.0), Some(101.0)), "next snapshot sees the late source");
         other.close().await;
+    })
+    .await;
+}
+
+/// Regression (cv21-agg): A (binance spot) closes M after the WS snapshot saw
+/// B (coinbase spot, negative flow) live in M, while B's row is not yet
+/// committed; C (binance spot_usdc) is committed. /history must not swap the
+/// snapshot for the DB recompute that lacks B (A+C is numerically LARGER than
+/// the snapshot, so a magnitude rule would pick it), must keep doing so after
+/// B finalizes in memory but before its commit, must pick up B's late final
+/// once committed (no stale snapshot), and must serve the same after restart.
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn history_keeps_more_complete_snapshot_until_late_source_commits() {
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let mut a = Producer::new(Exchange::Binance, Market::Spot, Symbol::Btc);
+        let mut b = Producer::new(Exchange::Coinbase, Market::Spot, Symbol::Btc);
+        let mut c = Producer::new(Exchange::Binance, Market::SpotUsdc, Symbol::Btc);
+        let m = BASE;
+        let t = m1_time(m);
+        // C finalizes M and commits first.
+        c.second(&state, m + 5, 10.0).await;
+        c.second(&state, m + 65, 1.0).await;
+        state.outbox.drain(&state.db).await.unwrap();
+        // B is live in M (sell 30), not closed.
+        b.sell(&state, m + 10, 30.0).await;
+        a.second(&state, m + 20, 50.0).await;
+        // A closes M; capture the WS snapshot it publishes.
+        let mut rx = pick_shard(&state, Exchange::Binance, Market::Spot, Symbol::Btc).for_tf(Tf::M1).1.subscribe();
+        a.second(&state, m + 70, 1.0).await;
+        let mut snapshot = None;
+        while let Ok(frame) = rx.try_recv() {
+            if let Some(bar) = frame.bar.filter(|bar| bar.time == t) {
+                snapshot = Some(serde_json::to_value(&bar).unwrap());
+            }
+        }
+        let snapshot = snapshot.expect("WS published A's closed M");
+        assert_eq!(snapshot["cvd_usdt"].as_f64(), Some(50.0), "A own cvd");
+        assert_eq!(snapshot["ac"].as_f64(), Some(30.0), "snapshot = A 50 + B live -30 + C 10");
+        assert_eq!(snapshot["ad"].as_f64(), Some(30.0));
+        let sources = snapshot["quality"]["sources"].as_array().unwrap();
+        let seen = |e: &str, mk: &str| {
+            sources.iter().find(|s| s["exchange"] == e && s["market"] == mk).map(|s| s["bar_time"].as_i64()).unwrap()
+        };
+        assert_eq!(seen("coinbase", "spot"), Some(t), "snapshot saw B in M");
+        assert_eq!(seen("binance", "spot_usdc"), Some(t), "snapshot saw C in M");
+        state.outbox.drain(&state.db).await.unwrap(); // commits A only
+        let db_sum = |state: Arc<AppState>| async move {
+            let row: (i64, f64, f64) = sqlx::query_as(
+                "SELECT count(*), SUM(cvd_usdt), SUM(delta_usdt) FROM bars WHERE symbol='BTC' AND tf='1m' \
+                 AND market IN ('spot','spot_usdc') AND time=$1",
+            )
+            .bind(t)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            row
+        };
+        assert_eq!(db_sum(state.clone()).await, (2, 60.0, 60.0), "DB holds A and C only (larger than snapshot)");
+        let bar_at = |page: &serde_json::Value| page["bars"].as_array().unwrap().iter().find(|b| b["time"] == t).expect("bar M served").clone();
+        let agg = |bar: &serde_json::Value| (bar["ac"].as_f64(), bar["ad"].as_f64(), bar["agb"].as_f64(), bar["ags"].as_f64());
+        let snap_agg = (Some(30.0), Some(30.0), Some(60.0), Some(30.0));
+        let before = bar_at(&get_history(&state, &format!("{Q}&limit=10")).await);
+        assert_eq!(agg(&before), snap_agg, "B uncommitted: keep the more complete snapshot, not A+C");
+        // B finalizes M in memory (late sells), still not committed.
+        b.sell(&state, m + 55, 200.0).await;
+        b.second(&state, m + 75, 1.0).await;
+        let pending = bar_at(&get_history(&state, &format!("{Q}&limit=10")).await);
+        assert_eq!(agg(&pending), snap_agg, "B final not committed: still never regress to A+C");
+        // B's final commits: the DB recompute now covers every observed source.
+        state.outbox.drain(&state.db).await.unwrap();
+        assert_eq!(db_sum(state.clone()).await, (3, -170.0, -170.0), "DB holds A, B final, C");
+        let final_agg = (Some(-170.0), Some(-170.0), Some(60.0), Some(230.0));
+        let after = bar_at(&get_history(&state, &format!("{Q}&limit=10")).await);
+        assert_eq!(agg(&after), final_agg, "late B final picked up after commit, not the stale snapshot");
+        assert_eq!(after["cvd_usdt"].as_f64(), Some(50.0));
+        // Restart over the same DB.
+        let fresh = app(state.db.clone()).await;
+        for (e, mk) in [(Exchange::Binance, Market::Spot), (Exchange::Coinbase, Market::Spot), (Exchange::Binance, Market::SpotUsdc)] {
+            hydrate_shard(&fresh, e, mk, Symbol::Btc).await.unwrap();
+        }
+        let restarted = get_history(&fresh, &format!("{Q}&limit=10")).await;
+        assert!(times(&restarted, "invalid_times").is_empty());
+        let rehydrated = bar_at(&restarted);
+        assert_eq!(agg(&rehydrated), final_agg, "restart serves the same committed aggregate");
+        for k in ["cvd_usdt", "delta_usdt", "ac", "ad", "abvb", "asvb", "agb", "ags", "apo", "apc"] {
+            assert_eq!(after[k], rehydrated[k], "{k}: identical before and after restart");
+        }
     })
     .await;
 }

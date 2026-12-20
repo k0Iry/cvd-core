@@ -57,6 +57,7 @@ function __project(bars) {
 }
 { const real = setBars; setBars = (bars, ...rest) => { __project(bars); return real(bars, ...rest) } }
 { const real = applyTailBars; applyTailBars = (bars, ...rest) => { __project(bars); return real(bars, ...rest) } }
+{ const real = patchInteriorBars; patchInteriorBars = (patches, ...rest) => { __project(patches.map(p => p.bar)); return real(patches, ...rest) } }
 `
 // Names the original assertions used, mapped onto the generic plugin UI.
 const TEST_BRIDGE = `
@@ -144,7 +145,11 @@ function harness(checked = {}, options = {}) {
         removeSeries: item => { writes.push('removeSeries'); item.removed = true },
         addSeries: (type, options = {}, pane = 0) => { const item = {
             type, pane, options: { ...options }, priceLines: [], createPriceLine(line) { this.priceLines.push(line); return line },
-            data: [], setData(data) { this.data = [...data]; writes.push('setData') }, update(point) { if (this.data.at(-1)?.time === point.time) this.data[this.data.length - 1] = point; else this.data.push(point); writes.push('update') },
+            data: [], setData(data) { this.data = [...data]; writes.push('setData') }, update(point, historical = false) {
+                // LWC: plain update only appends/replaces the last point; an older time needs historicalUpdate.
+                const i = this.data.findIndex(p => p.time === point.time)
+                if (point.time < (this.data.at(-1)?.time ?? -Infinity) && !historical) throw new Error('Cannot update oldest data')
+                if (i >= 0) this.data[i] = point; else this.data.push(point); writes.push('update') },
             applyOptions(next) { Object.assign(this.options, next); writes.push('applyOptions') }, priceScale: () => ({ applyOptions: noop }),
         }; series.push(item); return item },
         // Custom series keep the real pane view so tests can drive its renderer.

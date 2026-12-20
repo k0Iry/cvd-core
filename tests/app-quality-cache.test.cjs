@@ -49,13 +49,116 @@ test('history without quality retains identical live observation; no reset', () 
     assert.equal(h.run('page.bars.at(-2).quality.observed_at_ms'), 2000)
 })
 
-test('true numeric change on penultimate bar still propagates through setBars', () => {
+// ---- Sparse interior numeric reconciliation (penultimate/interior, same times) ----
+const FIELDS = ['po','ph','pl','price_close','cvd_usdt','delta_usdt','apo','aph','apl','apc','ac','ad','bvb','abvb','svb','asvb','buy_volume_usdt','agb','sell_volume_usdt','ags','trades']
+const wireBar = (t, p = 100) => { const b = { ...bar(t, p) }; for (const k of FIELDS) if (!(k in b)) b[k] = k === 'trades' ? 3 : 10; return { ...b, ad: 200, agb: 500, ags: 300, ac: t } }
+const counters = h => h.run('JSON.stringify({ hist: historyRevision, data: dataRevision })')
+
+test('true numeric change on penultimate bar patches sparsely: no setBars, no setData, candle and successor updated', () => {
     const h = setup([withQ(bar(60), Q(1000)), withQ(bar(120), Q(2000)), withQ(bar(180), Q(3000))])
+    const before = h.run('page.bars'), hist = h.run('historyRevision'), data = h.run('dataRevision')
     h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([withQ(bar(120, 150), Q(2000))])}), currentChartRange())`)
     h.flushFrames()
-    assert.equal(h.run('__full'), 1)
+    assert.equal(h.run('__full'), 0, 'no full reset')
+    assert.ok(!h.writes.includes('setData'), 'no chart setData')
+    assert.equal(h.run('page.bars'), before, 'canonical array identity kept')
+    assert.equal(h.run('historyRevision'), hist, 'same history basis')
+    assert.equal(h.run('dataRevision'), data + 1, 'one data revision for the compute demand')
     assert.equal(h.run('page.bars.at(-2).price_close'), 150)
+    assert.equal(h.run('renderedWindow.bars.at(-2).price_close'), 150)
+    assert.equal(h.series[0].data.length, 3, 'no duplicate chart point')
     assert.equal(h.series[0].data.find(p => p.time === 120).close, 150)
+    assert.equal(h.series[0].data.find(p => p.time === 180).color, h.run('PRICE_DOWN_COLOR'), 'successor colour follows corrected close')
+})
+
+test('Agg on: penultimate aggregate delta 200->300 reaches compute and pane without full reset', () => {
+    const h = setup([wireBar(60), wireBar(120), wireBar(180)])
+    h.run('aggToggle.checked = true; aggToggle.onchange?.()'); h.flushFrames()
+    assert.equal(h.run('useAggregateMode()'), true)
+    h.run('__full = 0'); h.writes.length = 0
+    const hist = h.run('historyRevision'), data = h.run('dataRevision')
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([{ ...wireBar(120), ad: 300, agb: 600 }])}), currentChartRange())`)
+    h.flushFrames()
+    assert.equal(h.run('__full'), 0)
+    assert.ok(!h.writes.includes('setData'), 'no chart setData')
+    assert.equal(h.run('historyRevision'), hist, 'no historyRevision++')
+    assert.equal(h.run('dataRevision'), data + 1)
+    assert.equal(h.run('page.bars.at(-2).ad'), 300)
+    assert.equal(h.run('localValues.get("flow/delta|aggregate").get(120)'), 300)
+    assert.equal(h.run('deltaPaneSeries.data.find(p => p.time === 120).value'), 300, 'pane shows corrected aggregate delta')
+})
+
+test('Agg off: aggregate-only interior change is canonical-only (no recompute) and survives the toggle', () => {
+    const h = setup([wireBar(60), wireBar(120), wireBar(180)])
+    assert.equal(h.run('useAggregateMode()'), false)
+    const counts = counters(h)
+    h.run('globalThis.__inv = []; { const real = invalidateLocalAt; invalidateLocalAt = t => { __inv.push(...t); return real(t) } }')
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([{ ...wireBar(120), ad: 300, agb: 600 }])}), currentChartRange())`)
+    h.flushFrames()
+    assert.equal(h.run('__full'), 0)
+    assert.ok(!h.writes.includes('setData') && !h.writes.includes('update'), 'no chart work for an off-mode field')
+    assert.equal(counters(h), counts, 'no data/history revision: no recompute')
+    assert.equal(h.run('__inv.length'), 0, 'no derived-value withdrawal')
+    assert.equal(h.run('page.bars.at(-2).ad'), 300, 'canonical corrected')
+    h.run('aggToggle.checked = true; aggToggle.onchange?.()'); h.flushFrames()
+    assert.equal(h.run('localValues.get("flow/delta|aggregate").get(120)'), 300, 'Agg on computes from the corrected canonical')
+})
+
+test('live WS correction of an interior bar uses the sparse patch', () => {
+    const h = setup([bar(60), bar(120), bar(180), bar(240)])
+    const hist = h.run('historyRevision')
+    h.run(`applyRealtimeBase({ bar: ${JSON.stringify(bar(120, 90))}, rev: 1 })`)
+    h.flushFrames()
+    assert.equal(h.run('__full'), 0)
+    assert.ok(!h.writes.includes('setData'))
+    assert.equal(h.run('historyRevision'), hist)
+    assert.equal(h.series[0].data.find(p => p.time === 120).close, 90)
+    assert.equal(h.series[0].data.length, 4)
+})
+
+test('structural fallback: an inserted interior bucket still takes the full path', () => {
+    const h = setup([bar(60), bar(180), bar(240)])
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(120, 130)])}), currentChartRange())`)
+    h.flushFrames()
+    assert.equal(h.run('__full'), 1)
+    assert.deepEqual([...h.run('page.bars.map(b => b.time)')], [60, 120, 180, 240])
+})
+
+test('late WS bar strictly inside the cached span (no poison) is inserted structurally', () => {
+    const h = setup([bar(60), bar(180), bar(240), bar(300)])
+    const hist = h.run('historyRevision')
+    h.run('chart.timeScale().setVisibleLogicalRange({ from: 2, to: 3 })')
+    h.run(`applyRealtimeBase({ bar: ${JSON.stringify(bar(120, 130))}, rev: 1 })`)
+    h.flushFrames()
+    assert.deepEqual([...h.run('page.bars.map(b => b.time)')], [60, 120, 180, 240, 300])
+    assert.equal(h.run('page.bars[1].price_close'), 130)
+    assert.equal(h.run('__full'), 1, 'structural full path')
+    assert.ok(h.run('historyRevision') > hist, 'history recomputed for the inserted bucket')
+    const r = h.run('chart.timeScale().getVisibleLogicalRange()')
+    assert.deepEqual([r.from, r.to], [3, 4], 'viewport anchored to the same timestamps')
+})
+
+test('late WS bar older than the cached start (evicted) is not resurrected', () => {
+    const h = setup([bar(120), bar(180), bar(240)])
+    const hist = h.run('historyRevision')
+    h.run(`applyRealtimeBase({ bar: ${JSON.stringify(bar(60, 130))}, rev: 1 })`)
+    h.flushFrames()
+    assert.deepEqual([...h.run('page.bars.map(b => b.time)')], [120, 180, 240])
+    assert.equal(h.run('__full'), 0)
+    assert.equal(h.run('historyRevision'), hist)
+})
+
+test('deep interior correction beyond the live replace window keeps the sparse chart patch but moves the history basis', () => {
+    const bars = Array.from({ length: 100 }, (_, i) => bar((i + 1) * 60))
+    const h = setup(bars)
+    const hist = h.run('historyRevision')
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(10 * 60, 140)])}), currentChartRange())`)
+    h.flushFrames()
+    assert.equal(h.run('__full'), 0)
+    assert.equal(h.series[0].data.length, 100, 'price candles patched, not reset')
+    assert.equal(h.series[0].data[9].close, 140)
+    assert.equal(h.run('historyRevision'), hist + 1, 'live sessions cannot Replace that far back')
+    assert.equal(h.run('page.bars[9].price_close'), 140)
 })
 
 test('mixed batch: quality-only interior plus numeric tail append uses tail path', () => {
@@ -93,6 +196,90 @@ test('quality-only change while hidden defers nothing and stays consistent', () 
     assert.equal(h.run('page.bars.at(-2).quality.observed_at_ms'), 2600)
     h.document.hidden = false; h.emit('document', 'visibilitychange'); h.flushFrames()
     assert.equal(h.run('renderedWindow.bars.at(-2).quality.observed_at_ms'), 2600)
+})
+
+// ---- Hidden/deferred sparse corrections must reach the candles on resume ----
+// Price-series writes only (plugin panes may legitimately repaint their own outputs).
+const priceUpdates = h => {
+    const s = h.series[0], update = s.update.bind(s), setData = s.setData.bind(s), seen = []
+    s.update = (p, x) => { seen.push(p.time); return update(p, x) }
+    s.setData = d => { seen.push('setData'); return setData(d) }
+    return seen
+}
+const hide = h => { h.document.hidden = true; h.emit('document', 'visibilitychange'); h.writes.length = 0 }
+const show = h => { h.document.hidden = false; h.emit('document', 'visibilitychange'); h.flushFrames() }
+
+test('hidden interior price correction repaints its candle and successor on resume without setData', () => {
+    const h = setup([bar(60), bar(120), bar(180), bar(240)])
+    const hist = h.run('historyRevision')
+    const seen = priceUpdates(h)
+    hide(h)
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(120, 150)])}), currentChartRange())`)
+    assert.deepEqual(seen, [], 'no price chart work while hidden')
+    assert.equal(h.series[0].data.find(p => p.time === 120).close, 100, 'still old while hidden')
+    show(h)
+    assert.equal(h.run('__full'), 1, 'only the resume render')
+    assert.deepEqual(seen, [120, 180], 'candle + successor, once each')
+    assert.equal(h.series[0].data.length, 4)
+    assert.equal(h.series[0].data.find(p => p.time === 120).close, 150, 'corrected candle painted')
+    assert.equal(h.series[0].data.find(p => p.time === 180).color, h.run('PRICE_DOWN_COLOR'), 'successor colour follows corrected close')
+    assert.equal(h.run('historyRevision'), hist)
+    assert.equal(h.run('pendingCandleTimes.size'), 0)
+})
+
+test('repeated hidden corrections of one bar repaint once with the latest value', () => {
+    const h = setup([bar(60), bar(120), bar(180), bar(240)])
+    const seen = priceUpdates(h)
+    hide(h)
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(120, 150)])}), currentChartRange())`)
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(120, 160)])}), currentChartRange())`)
+    show(h)
+    assert.deepEqual(seen, [120, 180])
+    assert.equal(h.series[0].data.find(p => p.time === 120).close, 160)
+})
+
+test('deferred (pending frame) interior correction is painted by the queued render', () => {
+    const h = setup([bar(60), bar(120), bar(180), bar(240)])
+    h.run('queueChartRender()'); h.writes.length = 0
+    const seen = priceUpdates(h)
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(120, 150)])}), currentChartRange())`)
+    h.flushFrames()
+    assert.deepEqual(seen, [120, 180], 'painted once by the queued render, no rebuild')
+    assert.equal(h.series[0].data.find(p => p.time === 120).close, 150)
+    assert.equal(h.run('pendingCandleTimes.size'), 0)
+})
+
+test('Agg off: hidden aggregate-only correction does no chart work on resume', () => {
+    const h = setup([wireBar(60), wireBar(120), wireBar(180)])
+    const counts = counters(h), seen = priceUpdates(h)
+    hide(h)
+    h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([{ ...wireBar(120), ad: 300 }])}), currentChartRange())`)
+    show(h)
+    assert.equal(h.run('__full'), 1, 'only the ordinary resume render')
+    assert.deepEqual(seen, [], 'no candle rebuild or update')
+    assert.equal(h.run('pendingCandleTimes.size'), 0)
+    assert.equal(counters(h), counts, 'no history/data revision')
+    assert.equal(h.run('page.bars.at(-2).ad'), 300)
+})
+
+test('correction of the bar before the rendered start recolours the first rendered candle (visible and hidden)', () => {
+    for (const hidden of [false, true]) {
+        const bars = Array.from({ length: 4000 }, (_, i) => bar((i + 1) * 60))
+        const h = harness()
+        h.run('modeConnectionsReady = true')
+        h.run(`setBars(${JSON.stringify(bars)}, { from: 3980, to: 3999 })`)
+        h.flushFrames(); h.writes.length = 0
+        const seen = priceUpdates(h)
+        const start = h.run('renderedWindow.start')
+        assert.ok(start > 0, 'window starts inside the cache')
+        const prevTime = start * 60, firstTime = (start + 1) * 60
+        if (hidden) hide(h)
+        h.run(`setMergedBars(mergeHistoryBars(${JSON.stringify([bar(prevTime, 150)])}), currentChartRange())`)
+        if (hidden) show(h); else h.flushFrames()
+        assert.equal(h.run('renderedPreviousBar.price_close'), 150)
+        assert.deepEqual(seen, [firstTime], 'only the first rendered candle, no rebuild')
+        assert.equal(h.series[0].data.find(p => p.time === firstTime).color, h.run('PRICE_DOWN_COLOR'), `hidden=${hidden}`)
+    }
 })
 
 // ---- Bounded browser cache ----

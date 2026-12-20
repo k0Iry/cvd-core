@@ -37,6 +37,12 @@ CVD plugin projects the server's cumulative CVD; it does not re-accumulate it.
 - **Book data:** `/book` frames (exchange/market/symbol, no timeframe) are
   planned one at a time, newest first. Results are fenced on source switch,
   reconnect or resync; non-live, silent or expired books withdraw rows.
+- **Book wire:** the panel opts in with `delta=1`: a full frame with `rev`,
+  then `book_delta` frames (all fields except levels, `base_rev`, `levels`
+  counts, changed `[price, qty]`, qty 0 = removed). The panel rebuilds the
+  exact full depth before plugins see it; a gap or count mismatch sends
+  `{"type":"resync"}` (full frame reply, reconnect after 3 s). Servers
+  without delta support, and viewers without `delta=1`, use full frames only.
 - **Faults:** stop only the affected plugin and show its status. No server/native
   fallback or automatic restart hides failures.
 - **Bar lifecycle:** hidden pages cancel in-flight bar-plugin calls and pause

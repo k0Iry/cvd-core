@@ -5,9 +5,9 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-23"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-23"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-23"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-24"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-24"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-24"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -35,11 +35,13 @@ const CONFIG = {
     // First-load retry backoff (doubles per failure, capped).
     INITIAL_RETRY_MS: 1000,
     INITIAL_RETRY_MAX_MS: 30000,
-    // Half-open socket detection. Armed only after the first server
-    // {type:"heartbeat"} frame (sent every 15 s), so older servers without
-    // heartbeats keep quiet-but-healthy sockets.
-    // Before any first frame the same window applies, so an opened socket that
-    // never speaks (and a socket that never opens) cannot stay "syncing".
+    // Half-open socket detection. The silent-socket watchdog is armed from
+    // onopen whether or not a {type:"heartbeat"} frame (every 15 s from
+    // servers honouring ?heartbeat=1) has been seen, and any frame restarts
+    // the window, so an opened socket that never speaks (and one that never
+    // opens) cannot stay "syncing". A quiet older server without heartbeats
+    // is therefore recycled once per window (catch-up keeps it loss-free);
+    // that recycle is logged quietly until a heartbeat proves server support.
     WS_HEARTBEAT_STALE_MS: 45000,
     WS_LIVENESS_CHECK_MS: 5000,
     WS_CONNECT_TIMEOUT_MS: 20000,
@@ -922,7 +924,7 @@ function scopeNow() {
 // by LiveUpdate); anything else changes the history basis (load/prepend).
 let historyRevision = 0
 let lastDemandBasis = null
-function noteDataChanged(kind = "history") {
+function noteDataChanged(kind = "history", changedFrom = null) {
     // Metadata-only notifications (labels/health relabel, same scope, same
     // canonical array and exhaustion) are not a data change: no revision bump,
     // no History recompute, live overlay stays authoritative.
@@ -931,18 +933,23 @@ function noteDataChanged(kind = "history") {
         lastDemandBasis.exhausted === basis.exhausted && lastDemandBasis.scopeKey === basis.scopeKey) return
     lastDemandBasis = basis
     dataRevision += 1
-    if (kind !== "tail") historyRevision += 1   // "meta" reaching here = real scope/mode/cache change
+    // "patch" = same-time in-place correction of existing bars from index
+    // `changedFrom` on (patchInteriorBars): same history basis, sparse tail.
+    if (kind !== "tail" && kind !== "patch") historyRevision += 1   // "meta" reaching here = real scope/mode/cache change
     const scope = scopeNow()
     const scopeKey = JSON.stringify(scope)
     // A scope change clears the accepted values in Rust (view.clear via onView).
-    publishLocalDemand(scope, scopeKey)
+    publishLocalDemand(scope, scopeKey, kind === "patch" ? changedFrom : null)
 }
-function publishLocalDemand(scope = scopeNow(), scopeKey = JSON.stringify(scope)) {
+function publishLocalDemand(scope = scopeNow(), scopeKey = JSON.stringify(scope), changedFrom = null) {
     if (!localCompute) return
     // stablePrefix: within one historyRevision page.bars changes only via
-    // applyTailBars (replace newest / append); every other mutation (older
-    // correction, prepend, removal, reset, merge) bumps historyRevision.
+    // applyTailBars (replace newest / append) or patchInteriorBars (same-time
+    // replacement of existing rows, announced with `changedFrom`); every other
+    // mutation (insertion, prepend, removal, reset, deep correction) bumps
+    // historyRevision.
     localCompute.setDemand({ scope, scopeKey, revision: dataRevision, historyRevision, bars: page.bars, stablePrefix: true,
+        ...(changedFrom != null ? { changedFrom } : {}),
         invalidTimes: [...invalidPoison.keys()].sort((a, b) => a - b),
         exhausted: !!page.reachedStart, ...canonicalRequestedRange(page.bars) })
 }
@@ -1102,7 +1109,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-23", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-24", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
@@ -1475,9 +1482,12 @@ function refreshPluginOutputs(ids, statusChanged, touched = null) {
     const aggregate = useAggregateMode()
     const window = renderedWindow.bars
     const firstTouched = touched?.length ? Math.min(...touched) : null
-    // Incremental when only the newest rendered bar(s) changed; else re-render.
-    const tailStart = window.length > 1 ? window[window.length - 2].time : window[0]?.time
-    const incremental = !statusChanged && firstTouched !== null && tailStart !== undefined && firstTouched >= tailStart
+    // Incremental (per-point, historical updates) when the touched suffix of
+    // the rendered window is short (newest bars, or a sparse interior
+    // correction within the live replace depth); else re-render.
+    const touchedFrom = firstTouched === null ? -1 : lowerBoundByTime(window, firstTouched)
+    const incremental = !statusChanged && firstTouched !== null && window.length > 0 && firstTouched >= window[0].time &&
+        window.length - touchedFrom <= Math.max(2, LIVE_REPLACE_DEPTH)
     forEachRenderer(renderer => {
         if (!ids.has(renderer.output.pluginId)) return
         // A dirty renderer is filled from the current window by syncPluginSeries
@@ -1504,6 +1514,11 @@ let visualOptionsPending = false
 let renderedWindow = { start: 0, bars: [] }
 let renderedMode = null
 let renderedPreviousBar = null
+// Times of rendered candles whose sparse correction (patchInteriorBars) was
+// applied to the rendered snapshot while painting was suspended/deferred. The
+// snapshot identities then already match the canonical bars, so setBars must
+// repaint these explicitly unless it rebuilds the whole price series anyway.
+const pendingCandleTimes = new Set()
 
 function visualWorkSuspended() {
     return pageAway || document.hidden
@@ -1937,6 +1952,8 @@ function setBars(bars, keepRange = null, dataKind = null) {
     renderedMode = mode
     labelTf = tfSel.value
     renderedPreviousBar = previousBar
+    if (needsData) pendingCandleTimes.clear()
+    else if (pendingCandleTimes.size) flushPendingCandles()
     if (needsData) {
         priceSeries.setData(pricePointsForBars(visibleBars, previousBar))
         clearScheduledSegmentedRefresh()
@@ -2240,36 +2257,110 @@ function setMergedBars(bars, keepRange = null) {
     const previous = page.bars
     keepRange = reanchorRange(previous, bars, keepRange)
     if (bars === previous && !initialViewportPending) { boundCache(keepRange); return }
-    const qualityOnly = !initialViewportPending && applyQualityOnlyPrefix(previous, bars)
+    const patched = !initialViewportPending && applyInteriorPrefix(previous, bars)
     applyMergedBars(bars, keepRange, previous)
-    if (qualityOnly) updateFlowReadout()
+    if (patched) updateFlowReadout()
     boundCache(keepRange)
 }
 
-const withoutQuality = bar => { const { quality, ...rest } = bar; return rest }
-// Interior (non-newest) bars whose ONLY difference is `quality` (evidence
-// metadata, never a compute input) are patched in place into the canonical and
-// rendered arrays: no setBars, no chart setData, no history recompute. Any
-// other difference leaves everything untouched for the full path. The newest
-// bar keeps its tail contract.
-function applyQualityOnlyPrefix(previous, bars) {
-    if (!previous.length || bars.length < previous.length) return false
+// Interior (non-newest) bars of the merged array at the SAME index and time
+// as the current cache (no inserted/removed bucket, same newest time) are
+// patched in place by patchInteriorBars: no setBars, no chart setData. Any
+// structural difference leaves everything untouched for the full path. The
+// newest bar keeps its tail contract (applyMergedBars).
+function applyInteriorPrefix(previous, bars) {
+    if (!previous.length || bars.length < previous.length || bars[previous.length - 1]?.time !== previous.at(-1).time) return false
     const patches = []
     for (let index = 0; index < previous.length - 1; index++) {
         const old = previous[index], next = bars[index]
         if (old === next) continue
-        if (!old || !next || old.time !== next.time || !equalBarData(withoutQuality(old), withoutQuality(next))) return false
-        patches.push(index)
+        if (!old || !next || old.time !== next.time) return false
+        patches.push({ index, bar: next })
     }
     if (!patches.length) return false
-    for (const index of patches) {
-        const old = previous[index]
-        previous[index] = bars[index]
-        const rendered = index - renderedWindow.start
-        if (renderedWindow.bars[rendered] === old) renderedWindow.bars[rendered] = bars[index]
-        if (renderedPreviousBar === old) renderedPreviousBar = bars[index]
-    }
+    patchInteriorBars(patches)
     return true
+}
+
+// Canonical fields that are compute/chart inputs only in Agg mode (source
+// mode reads the source columns; a mode toggle re-sends the full cache).
+const AGGREGATE_ONLY_FIELDS = new Set(["apo", "aph", "apl", "apc", "ac", "ad", "abvb", "asvb", "agb", "ags"])
+// Newest bars a live plugin session can still Replace in place: its window is
+// context + 1 + SDK LIVE_REPLACE_SLACK (64); context 0 is the lower bound.
+// Older corrections take the history-basis fallback (full History recompute).
+const LIVE_REPLACE_DEPTH = 65
+const changedInputKeys = (old, next) => [...new Set([...Object.keys(old), ...Object.keys(next)])]
+    .filter(key => key !== "quality" && !equalBarData(old[key], next[key]))
+
+// Sparse same-time correction of existing non-newest canonical bars
+// (`patches`: [{index, bar}], bar.time === page.bars[index].time). The
+// canonical and rendered arrays are patched in place; only changed candles
+// (and their successor, whose colour follows the previous close) are updated
+// on the chart. Changes relevant to the current mode (`quality` never is;
+// aggregate-only fields only with Agg on) first withdraw derived values from
+// the earliest changed bucket on (Rust invalidate policy), then reach WASM
+// as a sparse tail demand from that index under the same history basis
+// (non-live: History recompute; live: in-window Replace, output from the
+// earliest touched bar on, i.e. cumulative downstream). Irrelevant changes
+// are canonical-only: no demand, no recompute.
+function repaintRenderedCandles(indices) {
+    const bars = renderedWindow.bars
+    const lastTime = bars.at(-1)?.time
+    for (const i of [...indices].sort((x, y) => x - y)) {
+        const bar = bars[i]
+        if (!bar) continue
+        const point = pricePointForBar(bar, i > 0 ? bars[i - 1] : renderedPreviousBar)
+        priceSeries.update(point, point.time < lastTime)
+    }
+}
+
+function flushPendingCandles() {
+    const indices = new Set()
+    for (const time of pendingCandleTimes) {
+        const i = barIndexByTime(renderedWindow.bars, time)
+        if (i >= 0) indices.add(i)
+    }
+    pendingCandleTimes.clear()
+    repaintRenderedCandles(indices)
+}
+
+function patchInteriorBars(patches) {
+    if (!patches.length) return
+    const aggregate = useAggregateMode()
+    const relevant = patches.filter(({ index, bar }) =>
+        changedInputKeys(page.bars[index], bar).some(key => aggregate || !AGGREGATE_ONLY_FIELDS.has(key)))
+    const relevantIndices = new Set(relevant.map(p => p.index))
+    invalidateLocalAt(relevant.map(p => p.bar.time))
+    const suspended = visualWorkSuspended() || chartNeedsRender
+    const repaint = new Set()
+    for (const { index, bar } of patches) {
+        const old = page.bars[index]
+        page.bars[index] = bar
+        const rendered = index - renderedWindow.start
+        if (renderedWindow.bars[rendered] === old) {
+            renderedWindow.bars[rendered] = bar
+            if (relevantIndices.has(index)) { repaint.add(rendered); repaint.add(rendered + 1) }
+        }
+        if (renderedPreviousBar === old) {
+            renderedPreviousBar = bar
+            // The first rendered candle's colour follows this close.
+            if (relevantIndices.has(index)) repaint.add(0)
+        }
+    }
+    if (!relevant.length) return
+    if (suspended) {
+        for (const i of repaint) {
+            const time = renderedWindow.bars[i]?.time
+            if (time !== undefined) pendingCandleTimes.add(time)
+        }
+        queueChartRender()
+    } else repaintRenderedCandles(repaint)
+    const from = Math.min(...relevant.map(p => p.index))
+    noteDataChanged(page.bars.length - from <= LIVE_REPLACE_DEPTH ? "patch" : "history", from)
+    const ids = new Set()
+    forEachRenderer(renderer => ids.add(renderer.output.pluginId))
+    if (ids.size) refreshPluginOutputs(ids, false, [page.bars[from].time])
+    updateFlowReadout()
 }
 
 function maxWarmupContext() {
@@ -2389,16 +2480,29 @@ function applyRealtimeBase(payload) {
     if (sameShown) return
     if (last && b.time < last.time) {
         const index = barIndexByTime(page.bars, b.time)
-        if (index >= 0 && !equalBarData(page.bars[index], b)) {
-            page.bars[index] = b
-            // In-place correction of an older canonical bar: a real data change.
-            setBars(page.bars, currentChartRange(), "history")
-        }
+        // Same-time correction of an older canonical bar: sparse patch.
+        if (index >= 0 && !equalBarData(page.bars[index], b)) patchInteriorBars([{ index, bar: b }])
+        else if (index < 0) insertLateRealtimeBar(b)
         return
     }
     applyTailBars([b])
     if (statusEl.textContent === "no stored history yet") statusEl.textContent = "live · history starting"
     boundCache()
+}
+
+// Late realtime bucket strictly inside the cached span (absent, not poisoned):
+// structural insert with History recompute. Bars at/before the cache start
+// were evicted (or never paged) and are never resurrected here. The viewport
+// stays on the same timestamps: logical indices at/after the insertion shift.
+function insertLateRealtimeBar(b) {
+    const first = page.bars[0]?.time
+    if (first == null || !(b.time > first)) return
+    const at = lowerBoundByTime(page.bars, b.time)
+    const range = currentChartRange()
+    const keep = range && Number.isFinite(range.from) && Number.isFinite(range.to)
+        ? { from: range.from >= at ? range.from + 1 : range.from, to: range.to >= at ? range.to + 1 : range.to }
+        : range
+    setBars(mergeHistoryBars([b]), keep, "history")
 }
 
 function applyTailBars(bars, keepRange = null) {
@@ -2657,6 +2761,7 @@ function connectWs() {
     let livenessTimer = null
     let connectTimer = null
     let lastFrameAt = null
+    let heartbeatSeen = false
     const releaseTimers = () => {
         clearInterval(historySyncTimer)
         clearTimeout(resyncTimer)
@@ -2720,7 +2825,8 @@ function connectWs() {
     const checkLiveness = () => {
         if (generation !== wsGeneration) return
         if (Date.now() - lastFrameAt <= CONFIG.WS_HEARTBEAT_STALE_MS) return
-        console.warn("realtime socket silent; reconnecting")
+        // Quiet for servers that never proved heartbeat support (legacy idle).
+        console[heartbeatSeen ? "warn" : "debug"]("realtime socket silent; reconnecting")
         try { socket.close() } catch { /* already closing */ }
         handleClose()
     }
@@ -2758,7 +2864,7 @@ function connectWs() {
         try {
             const payload = JSON.parse(ev.data)
             // Server liveness heartbeat: not a source frame.
-            if (payload?.type === "heartbeat") return
+            if (payload?.type === "heartbeat") { heartbeatSeen = true; return }
             // Legacy server indicator frames are ignored (browser computes).
             if (typeof payload?.type === "string" && payload.type.startsWith("indicator")) return
             assertSourceSeries(payload, requestedMarket, requestedExchange, requestedSymbol)

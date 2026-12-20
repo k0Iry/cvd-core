@@ -10,7 +10,7 @@
 // admits. Rows are the plugin's derived view of the supplied depth. Non-live
 // frames, disconnects, a silent feed and expired results withdraw rows.
 
-import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-23"
+import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-24"
 
 export const BOOK_OP = 4
 export const BOOK_STALE_MS = 5000
@@ -19,6 +19,27 @@ export const BOOK_STALE_MS = 5000
 // keep the socket (no snapshot churn) but frames are not parsed or admitted.
 export const HIDDEN_WIRE_MS = 15000
 const VIEW_TICK_MS = 500
+// Opt-in snapshot+delta wire (server `delta=1`; older servers ignore it and
+// keep sending full frames). A delta applies only on top of exactly the rev
+// it names; a gap or level-count mismatch asks the server for a full frame
+// (`{"type":"resync"}`) and reconnects if none arrives in time.
+export const BOOK_RESYNC_MS = 3000
+export function deltaUrl(u) {
+    const t = String(u)
+    return t.includes("delta=") ? t : `${t}${t.includes("?") ? "&" : "?"}delta=1`
+}
+// Rebuilds full sides from the previous full sides and a delta's changes
+// ([price, qty], qty 0 = removed); bids price-descending, asks ascending.
+export function applyLevels(prev, changes, desc) {
+    if (!Array.isArray(changes)) return null
+    const m = new Map()
+    for (const l of prev) m.set(l[0], l)
+    for (const c of changes) {
+        if (!Array.isArray(c) || !Number.isFinite(c[0]) || !Number.isFinite(c[1])) return null
+        if (c[1] === 0) m.delete(c[0]); else m.set(c[0], [c[0], c[1]])
+    }
+    return [...m.values()].sort(desc ? (a, b) => b[0] - a[0] : (a, b) => a[0] - b[0])
+}
 const INSTANCE_BASE = 2 ** 29
 
 export function isBookDescriptor(d) {
@@ -97,7 +118,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     }
     let nextInstance = INSTANCE_BASE
     let views = new Map()
-    const counters = { frames: 0, computes: 0, fenced: 0, renders: 0, rowBuilds: 0, hidden: 0, bodies: 0 }
+    const counters = { frames: 0, computes: 0, fenced: 0, renders: 0, rowBuilds: 0, hidden: 0, bodies: 0, deltas: 0, resyncs: 0 }
     let lastInput = null
     // Page lifecycle (tab hidden/pagehide). Safari suspends the page and its
     // Workers while the host deadline timer keeps wall time, so a call in
@@ -115,6 +136,10 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     // current socket epoch is kept, unparsed; `parked` = socket closed by the
     // hidden timer, reopened on resume.
     let hiddenRaw = null
+    // Delta chain of the CURRENT socket: { rev, generation, bids, asks } of
+    // the last full-depth frame; `resyncTimer` = a requested full frame is due.
+    let chain = null
+    let resyncTimer = null
     let parked = false
     let parkTimer = null
     const book = (cmd, args) => coord.book(cmd, args)
@@ -137,11 +162,13 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     function clearTimers() {
         if (reconnectTimer) { timers.clearTimeout(reconnectTimer); reconnectTimer = null }
         if (staleTimer) { timers.clearTimeout(staleTimer); staleTimer = null }
+        if (resyncTimer) { timers.clearTimeout(resyncTimer); resyncTimer = null }
     }
 
     function disconnect() {
         epoch++
         hiddenRaw = null
+        chain = null
         clearTimers()
         if (ws) { const s = ws; ws = null; s.onopen = s.onmessage = s.onclose = s.onerror = null; try { s.close() } catch (_) {} }
     }
@@ -180,7 +207,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         const want = { ...source }
         setStatus("connecting")
         let s
-        try { s = new WebSocketImpl(wsUrl(want)) } catch (_) { scheduleReconnect(e); return }
+        try { s = new WebSocketImpl(deltaUrl(wsUrl(want))) } catch (_) { scheduleReconnect(e); return }
         ws = s
         s.onmessage = ev => {
             if (e !== epoch) { counters.fenced++; return }
@@ -196,13 +223,44 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         {
             let f
             try { f = JSON.parse(data) } catch (_) { return }
-            if (f?.type !== "book" || srcKey(f.source) !== srcKey(want)) { counters.fenced++; return }
+            if (f?.type === "book_delta" && srcKey(f.source) === srcKey(want)) { f = fromDelta(f); if (!f) return }
+            else if (f?.type !== "book" || srcKey(f.source) !== srcKey(want)) { counters.fenced++; return }
+            else track(f)
             counters.frames++
             attempt = 0
             const ts = ["loading", "available", "unavailable"].includes(f.tick_size_state) ? f.tick_size_state : null
             if (ts !== tickState) { tickState = ts; metaNotify() }
             onFrame(f, rx)
         }
+    }
+
+    // Full frame: becomes the delta base iff it carries a rev (delta server).
+    function track(f) {
+        if (resyncTimer) { timers.clearTimeout(resyncTimer); resyncTimer = null }
+        chain = Number.isSafeInteger(f.rev) ? { rev: f.rev, generation: f.generation, bids: Array.isArray(f.bids) ? f.bids : [], asks: Array.isArray(f.asks) ? f.asks : [] } : null
+    }
+    // Delta -> the exact full frame the legacy wire would carry, or null (gap).
+    function fromDelta(d) {
+        if (resyncTimer) { counters.fenced++; return null }   // awaiting a full frame
+        const c = chain
+        const bids = c && c.rev === d.base_rev && c.generation === d.generation ? applyLevels(c.bids, d.bids, true) : null
+        const asks = bids && applyLevels(c.asks, d.asks, false)
+        if (!asks || !Array.isArray(d.levels) || bids.length !== d.levels[0] || asks.length !== d.levels[1]) { resync(); return null }
+        const f = { ...d, type: "book", bids, asks }
+        delete f.base_rev; delete f.levels
+        chain = { rev: d.rev, generation: d.generation, bids, asks }
+        counters.deltas++
+        return f
+    }
+    function resync() {
+        counters.resyncs++
+        chain = null
+        const e = epoch, s = ws
+        // The chain is broken: the current frame (possibly an invalidated
+        // generation) is withdrawn now, not when the resync timer fires.
+        setStatus("syncing")
+        resyncTimer = timers.setTimeout(() => { resyncTimer = null; if (e === epoch) connect() }, BOOK_RESYNC_MS)
+        try { s.send(JSON.stringify({ type: "resync" })) } catch (_) { if (e === epoch) connect() }
     }
 
     function scheduleReconnect(e) {
@@ -362,7 +420,6 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         if (!suspended) return
         suspended = false
         clearPark()
-        for (const p of plugins.values()) if (p.reload) start(p)
         if (parked) {
             // Resync: fresh socket; the server sends its current frame first.
             parked = false
@@ -374,6 +431,9 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             // so is text from a socket that is no longer the current one.
             if (from && from === ws && now() - rx < BOOK_STALE_MS && source) handle(data, { ...source }, rx)
         }
+        // Plugins restart only after the hidden frame is resolved, so a
+        // broken chain has already withdrawn the frame they would replan from.
+        for (const p of plugins.values()) if (p.reload) start(p)
         render()
     }
 

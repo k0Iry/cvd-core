@@ -90,3 +90,22 @@ fn fallback_default_goes_through_the_sdk_and_final_ints_are_js_safe() {
     // Valid defaults / zero / false / overrides unchanged.
     assert_eq!(approve(desc(), json!({"n":0,"b":false,"m":"b"}), false).unwrap()["params"], json!({"n":0,"f":0.5,"b":false,"m":"b"}));
 }
+
+#[test]
+fn many_params_approve_is_not_quadratic() {
+    let n = 20_000;
+    let mut d = desc();
+    d["params"] = Value::Array((0..n).map(|i| json!({"key": format!("p{i}"), "type": "int", "default": 1, "min": 0, "max": 9})).collect());
+    let p: serde_json::Map<String, Value> = (0..n).map(|i| (format!("p{i}"), json!(i % 12))).collect();
+    for strict in [false, true] {
+        let t = std::time::Instant::now();
+        let r = approve(d.clone(), Value::Object(p.clone()), strict);
+        if strict { assert_eq!(r.unwrap_err().code, "invalid_params") } else {
+            let r = r.unwrap();
+            assert_eq!((r["params"]["p3"].clone(), r["params"]["p11"].clone()), (json!(3), json!(1)));
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "strict={strict}: {:?}", t.elapsed());
+    }
+    // Strict: first unknown key reported exactly like the SDK resolver.
+    assert_eq!(approve(desc(), json!({"zz":1,"aa":2}), true).unwrap_err().message, "unknown parameter `aa`");
+}

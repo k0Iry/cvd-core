@@ -44,6 +44,21 @@ fn db_row(time: i64, cvd: f64, agg_cvd: f64) -> Bar {
     b
 }
 
+/// Page coverage that includes every source each canonical bar observed
+/// (committed time == observed time), i.e. a fully covering DB recompute.
+fn overlay_cov_full(bars: &[Bar]) -> HashMap<i64, SourceCoverage> {
+    bars.iter()
+        .map(|b| {
+            let cov: SourceCoverage = b
+                .quality
+                .as_ref()
+                .map(|q| q.sources.iter().filter_map(|s| s.bar_time.map(|t| ((s.exchange.clone(), s.market.clone()), t))).collect())
+                .unwrap_or_default();
+            (b.time, cov)
+        })
+        .collect()
+}
+
 async fn publish_n(state: &AppState, n: usize) {
     for i in 0..n {
         push_publish(state, EX, MK, SY, Tf::M1, bar(t(i), i as f64)).await;
@@ -65,7 +80,7 @@ async fn evicted_valid_marks_keep_matching_db_rows() {
     assert_eq!(sh.validity_marks.lock().unwrap()[&Tf::M1].len(), 1700);
     let rows: Vec<Bar> = (0..100).map(|i| db_row(t(i), i as f64, 1000.0 + i as f64)).collect();
     let mut page = db_page(rows.clone(), None, Some(t(99)));
-    overlay_shard_validity(sh, Tf::M1, &mut page).await;
+    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
     assert!(page.invalid_times.is_empty(), "{:?}", &page.invalid_times[..page.invalid_times.len().min(5)]);
     assert_eq!(page.bars.len(), 100);
     assert_eq!(j(&page.bars), j(&rows), "DB rows (and their aggregates) kept verbatim");
@@ -87,7 +102,7 @@ async fn evicted_valid_mark_withdraws_stale_db_revision() {
     rows[3].cvd_usdt = -42.0; // DB lags: older input version
     rows[7].trades = 99;
     let mut page = db_page(rows, None, Some(t(99)));
-    overlay_shard_validity(sh, Tf::M1, &mut page).await;
+    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
     assert_eq!(page.invalid_times, vec![t(3), t(7)]);
     assert_eq!(page.bars.len(), 98);
     assert!(!page.validity.iter().any(|m| m.time == t(3) || m.time == t(7)), "no valid mark without proof");
@@ -103,7 +118,7 @@ async fn evicted_basis_is_bound_to_mark_revision() {
     // re-publish oldest bucket with a new basis (late correction); it re-enters hist
     push_publish(&state, EX, MK, SY, Tf::M1, bar(t(0), 555.0)).await;
     let mut page = db_page(vec![db_row(t(0), 0.0, 1.0), db_row(t(1), 1.0, 1.0)], None, Some(t(1)));
-    overlay_shard_validity(sh, Tf::M1, &mut page).await;
+    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
     // t0: canonical hist bar (new basis) replaces the stale DB row entirely
     assert_eq!(page.bars[0].cvd_usdt, 555.0);
     assert_ne!(page.bars[0].aggregate_cvd_usdt, 1.0, "no mixing of DB aggregate with revised inputs");
@@ -128,7 +143,7 @@ async fn tombstone_survives_eviction() {
     assert!(!sh.evicted_basis.lock().unwrap()[&Tf::M1].contains_key(&t(1)));
     // DB still holds the older valid row for the tombstoned bucket
     let mut page = db_page((0..100).map(|i| db_row(t(i), i as f64, 0.0)).collect(), None, Some(t(99)));
-    overlay_shard_validity(sh, Tf::M1, &mut page).await;
+    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
     assert_eq!(page.invalid_times, vec![t(1)]);
     assert_eq!(page.bars.len(), 99);
     let m = page.validity.iter().find(|m| m.time == t(1)).unwrap();
@@ -150,7 +165,7 @@ async fn closed_bar_uses_db_aggregates_only_when_basis_matches() {
     conflicting.buy_volume_base = 3.0; // different input revision
     let rows = vec![db_row(t(0), 0.0, 9999.0), conflicting, db_row(t(2), 2.0, 8888.0), db_row(t(3), 3.0, 6666.0)];
     let mut page = db_page(rows, None, None);
-    overlay_shard_validity(sh, Tf::M1, &mut page).await;
+    overlay_shard_validity(sh, Tf::M1, &mut page, &overlay_cov_full(&mem)).await;
     assert_eq!(page.bars.len(), 4);
     assert_eq!(page.bars[0].aggregate_cvd_usdt, 9999.0);
     assert_eq!(page.bars[0].aggregate_delta_usdt, 999.9);
@@ -170,7 +185,7 @@ async fn restart_without_marks_serves_db_page_verbatim() {
     let sh = pick_shard(&state, EX, MK, SY);
     let rows = vec![db_row(t(0), 0.0, 9999.0), db_row(t(1), 1.0, 1.0)];
     let mut page = db_page(rows.clone(), None, None);
-    overlay_shard_validity(sh, Tf::M1, &mut page).await;
+    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
     assert_eq!(j(&page.bars), j(&rows));
     assert!(page.validity.is_empty() && page.invalid_times.is_empty());
 }
@@ -184,4 +199,21 @@ async fn evicted_basis_is_bounded() {
     let ev = sh.evicted_basis.lock().unwrap()[&Tf::M1].clone();
     assert_eq!(ev.len(), VALIDITY_MARKS_CAP);
     assert_eq!(sh.validity_marks.lock().unwrap()[&Tf::M1].len(), VALIDITY_MARKS_CAP);
+}
+
+/// Regression: canonical closed bars without recorded source observations are
+/// covered by any recompute, so an empty coverage map still takes DB aggregates.
+#[tokio::test]
+async fn empty_coverage_still_applies_db_aggregates_without_observations() {
+    let state = state().await;
+    let sh = pick_shard(&state, EX, MK, SY);
+    publish_n(&state, 2).await;
+    let mem: Vec<Bar> = sh.hist_1m.read().await.iter().cloned().collect();
+    if mem.iter().any(|b| b.quality.as_ref().is_some_and(|q| q.sources.iter().any(|s| s.bar_time.is_some()))) {
+        return; // fixture records observations; covered by the full-coverage test
+    }
+    let mut page = db_page(vec![db_row(t(0), 0.0, 4321.0), db_row(t(1), 1.0, 1234.0)], None, None);
+    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
+    assert_eq!(page.bars.len(), 2);
+    assert_eq!((page.bars[0].aggregate_cvd_usdt, page.bars[1].aggregate_cvd_usdt), (4321.0, 1234.0));
 }

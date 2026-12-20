@@ -23,7 +23,7 @@
 use super::*;
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
-use cvd_indicator_sdk::{bar_period_start, tf_seconds, Mode, PeriodBaseline, PeriodKind};
+use cvd_indicator_sdk::{bar_period_start, tf_seconds, Mode, PeriodBaseline, PeriodKind, MAX_PERIODS};
 
 /// Bounded cache of broker-fetched period boundary references.
 const PERIOD_CACHE_CAP: usize = 512;
@@ -60,6 +60,10 @@ struct Hist {
     keep_time: Option<i64>,
     to_time: Option<i64>,
     blocked: bool,
+    /// Lowest output time admitted so far on this History. A History whose
+    /// outputs span more than `MAX_PERIODS` periods runs as bounded chunks,
+    /// newest first; it is complete once `low` reaches `keep_time`.
+    low: Option<i64>,
     /// Non-live reuse fence: the canonical inputs this History was computed
     /// on (history basis, mirror edit generation, invalid set, exhaustion).
     /// A data-revision bump that changed none of them needs no recompute.
@@ -72,8 +76,8 @@ struct Hist {
 #[derive(Debug, Clone)]
 enum Kind {
     Load,
-    History { keep_time: Option<i64>, plan: Value, coverage: String, need_before: usize, range: (Option<i64>, Option<i64>) },
-    Older { key: String, plan: Value, coverage: String, need_before: usize, range: (Option<i64>, Option<i64>) },
+    History { keep_time: Option<i64>, cont: bool, plan: Value, coverage: String, need_before: usize, range: (Option<i64>, Option<i64>) },
+    Older { key: String, gen: u64, last: bool, plan: Value, coverage: String, need_before: usize, range: (Option<i64>, Option<i64>) },
     Live { op: u32, touched: Vec<i64> },
     /// Broker lookup of the exact canonical bar at `start - 1`.
     Period { key: PKey, gen: u64 },
@@ -106,6 +110,8 @@ struct Rt {
     catch_up: bool,
     older_done: BTreeSet<String>,
     older_cov: BTreeMap<String, (String, usize)>,
+    /// Lowest output time of a partially (chunk-)computed older page.
+    older_low: BTreeMap<String, i64>,
     tail_cov: Option<(String, usize)>,
     coverage: Option<String>,
     state: String,
@@ -120,6 +126,17 @@ struct Rt {
     /// Demand sequence at which this plugin parked on an UNAVAILABLE period
     /// lookup: not pending again until a newer demand (no tight retry loop).
     pwait: Option<u64>,
+    /// Bumped whenever older-page progress is forgotten: an older chunk
+    /// computed before that never restores its done/low/coverage marks.
+    older_gen: u64,
+    /// Recent `(older_gen, from)` invalidations: an in-flight older chunk is
+    /// only discarded when one of them reaches its page (bounded log; an
+    /// overflowed log conservatively discards).
+    older_inv: VecDeque<(u64, i64)>,
+    /// Live: earliest canonical time whose outputs `sched_invalidate`
+    /// withdrew and no admitted output has restored yet. A live step that
+    /// cannot re-emit it (out of the window / unchanged) repairs via History.
+    hole: Option<i64>,
 }
 
 /// One accepted output column: History/merged values plus the persistent
@@ -222,6 +239,11 @@ pub fn changed_from_time(old: &[Value], bars: &[Value]) -> Option<i64> {
     from
 }
 
+impl Hist {
+    /// Chunked History whose admitted outputs do not yet reach `keep_time`.
+    fn partial(&self) -> bool { !self.blocked && matches!((self.low, self.keep_time), (Some(l), Some(k)) if l > k) }
+}
+
 impl Rt {
     fn ctx(&self, tf: &str) -> usize { self.ctx_per_tf.get(tf).copied().unwrap_or(self.ctx_bars) }
     fn status(&mut self, ev: &mut Vec<Value>, id: &str, state: &str, code: &str, extra: Value) {
@@ -247,6 +269,21 @@ impl Rt {
         let keep: BTreeSet<String> = d.older.iter().map(|r| older_key(d, r)).collect();
         self.older_done.retain(|k| keep.contains(k));
         self.older_cov.retain(|k, _| keep.contains(k));
+        self.older_low.retain(|k, _| keep.contains(k));
+    }
+    /// Forget older pages whose planned input (warm-up prefix included) may
+    /// reach a canonical time `>= from` whose validity/content changed: their
+    /// computed coverage and done marks describe replaced inputs.
+    fn forget_older_from(&mut self, from: i64) {
+        let hit = |k: &String| k.rsplit('|').nth(1).and_then(|x| x.parse::<i64>().ok()).map_or(true, |to| to >= from);
+        self.older_done.retain(|k| !hit(k));
+        self.older_cov.retain(|k, _| !hit(k));
+        self.older_low.retain(|k, _| !hit(k));
+        self.older_gen += 1;
+        if self.older_inv.len() >= 32 { self.older_inv.pop_front(); }
+        self.older_inv.push_back((self.older_gen, from));
+        if self.live && self.loaded { self.hole = Some(self.hole.map_or(from, |h| h.min(from))) }
+        self.aggregate();
     }
     fn ready_label(&self) -> String {
         match self.coverage.as_deref() { None | Some("ready") => "ready".into(), Some(c) => c.into() }
@@ -270,9 +307,11 @@ impl Coordinator {
             rt.hist = None;
             rt.live_basis = None;
             rt.out_to = None;
+            rt.hole = None;
             rt.catch_up = false;
             rt.older_done.clear();
             rt.older_cov.clear();
+            rt.older_low.clear();
             rt.tail_cov = None;
             rt.inflight = None;
         }
@@ -358,6 +397,13 @@ impl Coordinator {
             }
             (None, None) => return json!({ "need_full": true }),
         }
+        if !scope_changed {
+            let old: BTreeSet<i64> = self.sched.demand.as_ref().map(|o| o.invalid_times.iter().copied().collect()).unwrap_or_default();
+            let new: BTreeSet<i64> = d.invalid_times.iter().copied().collect();
+            if let Some(&from) = old.symmetric_difference(&new).min() {
+                for rt in self.sched.runtimes.values_mut() { rt.forget_older_from(from) }
+            }
+        }
         let mut supersede = Vec::new();
         if scope_changed {
             let ids: Vec<String> = self.sched.runtimes.keys().cloned().collect();
@@ -367,6 +413,7 @@ impl Coordinator {
                 rt.hist = None;
                 rt.live_basis = None;
                 rt.out_to = None;
+                rt.hole = None;
                 rt.catch_up = false;
                 if rt.loaded { supersede.push(json!({ "id": id, "inst": rt.instance })) }
             }
@@ -401,7 +448,7 @@ impl Coordinator {
         let Some(d) = &self.sched.demand else { return true };
         if self.sched.bars.is_empty() { return true }
         let hist_ok = rt.hist.as_ref().is_some_and(|h| self.hist_current(h, rt.live, d) && h.keep_time == self.keep_time(d)
-            && (rt.live || self.covers_to(h, d)));
+            && (rt.live || self.covers_to(h, d)) && !h.partial());
         if rt.pwait.is_some_and(|q| q == self.sched.dseq) { return true }
         let live_ok = !rt.live || rt.live_basis.as_ref().is_some_and(|(k, r)| *k == d.scope_key && *r == d.revision);
         hist_ok && live_ok && self.pending_older(rt, d).is_none()
@@ -422,7 +469,9 @@ impl Coordinator {
     /// canonical inputs under the same history basis.
     fn hist_current(&self, h: &Hist, live: bool, d: &Demand) -> bool {
         if h.scope_key != d.scope_key { return false }
-        if live { return h.history_revision == d.history_revision }
+        // A fail-closed (blocked) History is only current for the invalid set
+        // it was blocked on: once that set changes it is recomputed.
+        if live { return h.history_revision == d.history_revision && !(h.blocked && h.invalid != d.invalid_times) }
         // Every non-live acceptance requires unchanged canonical inputs (an
         // invalidation withdraws values and bumps `edit` even on the same
         // data revision); a different revision additionally needs the same
@@ -499,19 +548,28 @@ impl Coordinator {
         let to_idx = if live && rt.catch_up { n } else { d.want_to_index.unwrap_or(n).min(n) }.max(from_idx);
         let keep_time = self.keep_time(&d);
         let want_to_time = if to_idx > 0 { self.sched.bars.get(to_idx - 1).and_then(|b| b.get("time")).and_then(Value::as_i64) } else { None };
-        let covered = rt.hist.as_ref().is_some_and(|h| self.hist_current(h, live, &d) && h.keep_time == keep_time
+        let current = rt.hist.as_ref().filter(|h| self.hist_current(h, live, &d) && h.keep_time == keep_time
             && (live || self.covers_to(h, &d)));
+        // A current but partial (chunked) History continues strictly below
+        // its lowest admitted output; anything else restarts at the newest.
+        let cont = current.and_then(|h| h.partial().then_some(h.low).flatten());
+        let covered = current.is_some() && cont.is_none();
         let want = Self::want_json(&d);
         if !covered {
+            let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let to_idx = cont.map_or(to_idx, |l| self.sched.bars.partition_point(|b| bt(b) < l).max(from_idx));
+            let from_idx = self.period_chunk(id, &d, from_idx, to_idx);
             let times = self.times_of(from_idx, to_idx);
             let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
             match plan_history_checked(&d.scope, d.revision, &self.sched.bars, ctx, from_idx, to_idx, d.exhausted, &d.invalid_times) {
                 Err(e) if e.code == "invalid_window" => {
                     self.reset(id);
                     let rt = self.sched.runtimes.get_mut(id).unwrap();
-                    rt.hist = Some(Hist { scope_key: d.scope_key.clone(), history_revision: hrev, keep_time, to_time: want_to_time, blocked: true,
+                    rt.hist = Some(Hist { scope_key: d.scope_key.clone(), history_revision: hrev, keep_time, to_time: want_to_time, blocked: true, low: None,
                         basis: d.history_revision, edit: self.sched.edit, invalid: d.invalid_times.clone(), exhausted: d.exhausted });
                     rt.out_to = want_to_time;
+                    // Fail-closed: the withdrawn range is explicitly unavailable.
+                    rt.hole = None;
                     rt.tail_cov = Some(("unavailable".into(), 0));
                     rt.live_basis = None;
                     rt.prune_older(&d);
@@ -528,7 +586,7 @@ impl Coordinator {
                     let meta = json!({ "trimmed_from": plan.trimmed_from, "input_to": plan.input_to, "output_from": plan.output_from,
                         "range_from_time": plan.range_from_time, "range_to_time": plan.range_to_time, "coverage": cov });
                     self.sched.runtimes.get_mut(id).unwrap().status(&mut ev, id, "computing", "", json!({ "coverage": cov }));
-                    let tok = self.token(id, Kind::History { keep_time, plan: meta, coverage: cov, need_before: plan.need_before, range: (plan.range_from_time, plan.range_to_time) });
+                    let tok = self.token(id, Kind::History { keep_time, cont: cont.is_some(), plan: meta, coverage: cov, need_before: plan.need_before, range: (plan.range_from_time, plan.range_to_time) });
                     return Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": OP_HISTORY, "body": with_periods(plan.body, periods), "scope_key": d.scope_key, "revision": d.revision, "events": ev }));
                 }
             }
@@ -536,13 +594,19 @@ impl Coordinator {
         self.sched.runtimes.get_mut(id).unwrap().prune_older(&d);
         if let Some(older) = self.pending_older(&self.sched.runtimes[id], &d) {
             let key = older_key(&d, &older);
-            let times = self.times_of(older.from_index, older.to_index);
+            // Bounded chunks (newest first) for a page spanning > MAX_PERIODS.
+            let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let to = self.sched.runtimes[id].older_low.get(&key).map_or(older.to_index, |&l| self.sched.bars.partition_point(|b| bt(b) < l))
+                .min(older.to_index).max(older.from_index);
+            let lo = self.period_chunk(id, &d, older.from_index, to);
+            let times = self.times_of(lo, to);
             let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
-            match plan_history_checked(&d.scope, d.revision, &self.sched.bars, ctx, older.from_index, older.to_index, d.exhausted, &d.invalid_times) {
+            match plan_history_checked(&d.scope, d.revision, &self.sched.bars, ctx, lo, to, d.exhausted, &d.invalid_times) {
                 Err(e) if e.code == "invalid_window" => {
                     let view = self.withdraw(id, &d, Some(older.from), Some(older.to));
                     let rt = self.sched.runtimes.get_mut(id).unwrap();
                     rt.older_done.insert(key.clone());
+                    rt.older_low.remove(&key);
                     rt.older_cov.insert(key, ("unavailable".into(), 0));
                     rt.aggregate();
                     ev.push(json!({ "ev": "invalid", "id": id, "want": want, "from": older.from, "to": older.to, "reason": e.message, "view": view }));
@@ -553,20 +617,58 @@ impl Coordinator {
                     let cov = cov_str(plan.coverage);
                     let meta = json!({ "trimmed_from": plan.trimmed_from, "input_to": plan.input_to, "output_from": plan.output_from,
                         "range_from_time": plan.range_from_time, "range_to_time": plan.range_to_time, "coverage": cov });
-                    let tok = self.token(id, Kind::Older { key, plan: meta, coverage: cov, need_before: plan.need_before, range: (plan.range_from_time, plan.range_to_time) });
+                    let tok = self.token(id, Kind::Older { key, gen: self.sched.runtimes[id].older_gen, last: lo <= older.from_index, plan: meta, coverage: cov, need_before: plan.need_before, range: (plan.range_from_time, plan.range_to_time) });
                     return Ok(json!({ "act": "compute", "inst": inst, "token": tok.id, "op": OP_HISTORY, "body": with_periods(plan.body, periods), "scope_key": d.scope_key, "revision": d.revision, "events": ev }));
                 }
             }
         }
         // Live tick: LiveInit or bounded LiveUpdate from the mirrored tail.
         let cap = ctx + 1 + LIVE_REPLACE_SLACK;
-        let times = if self.sched.runtimes[id].periods.is_empty() { Vec::new() } else { self.times_of(n.saturating_sub(cap), n) };
-        let periods = match self.periods_for(id, &d, &times) { Ok(p) => p, Err(n) => return Ok(self.period_need(id, &d, n, ev)) };
         // Borrow the mirror tail in place (no per-tick clone of the window).
         let bars = std::mem::take(&mut self.sched.bars);
         let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &bars[n.saturating_sub(cap)..], &d.invalid_times);
         self.sched.bars = bars;
         let plan = plan?;
+        // A bar backfilled strictly inside the session span changes the
+        // inputs of itself and every later output, but the reinit only emits
+        // the newest bar: evict the overlay from it on and pull admitted
+        // coverage back before it, so History recomputes the affected range.
+        if plan.op == OP_LIVE_INIT && plan.reason == "rewrite" {
+            if let Some(ti) = self.inserted.take() {
+                let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+                let k = self.sched.bars.partition_point(|b| bt(b) < ti);
+                let prev = k.checked_sub(1).map(|i| bt(&self.sched.bars[i]));
+                let pre = format!("{id}/");
+                for (key, col) in self.sched.vals.iter_mut() {
+                    if !key.starts_with(&pre) { continue }
+                    if let Some((_, ov)) = &mut col.ov { let _ = ov.split_off(&ti); }
+                }
+                let rt = self.sched.runtimes.get_mut(id).unwrap();
+                rt.out_to = match (rt.out_to, prev) { (Some(o), Some(p)) => Some(o.min(p)), (_, p) => p };
+            }
+        }
+        // Withdrawn (invalidated) outputs are restored by this live step only
+        // if it re-emits them: a delta whose earliest touched bar is at/before
+        // the hole and still inside the post-update window, or an init of the
+        // hole bar itself. Otherwise (corrected bar left the window, or the
+        // invalidation changed nothing) repair through History.
+        if let Some(h) = self.sched.runtimes[id].hole.filter(|_| plan.reason != "invalid" && plan.reason != "invalid_window") {
+            let first = plan.touched.iter().min().copied();
+            let win0 = self.pending.get(id).and_then(|s| s.window.first()).map(|b| b.time);
+            let ok = match plan.op {
+                OP_LIVE_UPDATE => first.is_some_and(|f| f <= h) && win0.is_some_and(|w| w <= first.unwrap()),
+                OP_LIVE_INIT => first.is_some_and(|f| f <= h),
+                _ => false,
+            };
+            if !ok {
+                self.pending.remove(id);
+                let rt = self.sched.runtimes.get_mut(id).unwrap();
+                rt.hist = None;
+                rt.catch_up = true;
+                ev.push(json!({ "ev": "log", "msg": "local plugin live repair via history", "id": id, "from": h }));
+                return Ok(json!({ "act": "again", "events": ev }));
+            }
+        }
         // A (re)init outputs only its newest bar. If admitted outputs stop
         // before the bar preceding it (long hidden/asleep catch-up beyond the
         // window, failed session, ...), catch the missed bars up with the
@@ -603,6 +705,31 @@ impl Coordinator {
                 let c = rt.coverage.clone();
                 rt.status(&mut ev, id, &l, "", json!({ "coverage": c }));
             }
+            return Ok(json!({ "act": "again", "events": ev }));
+        }
+        // Period baselines cover the OUTPUT bars only (LiveInit: newest bar;
+        // LiveUpdate: first touched bar .. newest), never the whole warm-up
+        // window, which for a large legal context spans more than MAX_PERIODS.
+        let periods = if self.sched.runtimes[id].periods.is_empty() { None } else {
+            let first = if plan.op == OP_LIVE_INIT { plan.touched.last().copied() } else { plan.touched.iter().min().copied() }.unwrap_or(i64::MAX);
+            let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let k = self.sched.bars.partition_point(|b| bt(b) < first);
+            let times = self.times_of(k, n);
+            match self.periods_for(id, &d, &times) {
+                Ok(p) => p,
+                Err(need) => { self.pending.remove(id); return Ok(self.period_need(id, &d, need, ev)) }
+            }
+        };
+        if plan.op == OP_LIVE_UPDATE && periods.as_ref().is_some_and(|p| p.len() > MAX_PERIODS) {
+            // An update whose outputs alone exceed the host limit: drop the
+            // session; the reinit catches the touched bars up via History.
+            self.reset(id);
+            let first = plan.touched.iter().min().copied().unwrap_or(i64::MAX);
+            let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
+            let k = self.sched.bars.partition_point(|b| bt(b) < first);
+            let prev = k.checked_sub(1).map(|i| bt(&self.sched.bars[i]));
+            let rt = self.sched.runtimes.get_mut(id).unwrap();
+            rt.out_to = match (rt.out_to, prev) { (Some(o), Some(p)) => Some(o.min(p)), (_, p) => p };
             return Ok(json!({ "act": "again", "events": ev }));
         }
         let tok = self.token(id, Kind::Live { op: plan.op, touched: plan.touched.clone() });
@@ -662,6 +789,7 @@ impl Coordinator {
             }
             s.pcache.retain(|k, _| !times.contains(&(k.3 - 1)));
             s.pfail.retain(|k, _| !times.contains(&(k.3 - 1)));
+            for rt in s.runtimes.values_mut() { rt.forget_older_from(from) }
         }
         let enabled: Vec<String> = self.sched.runtimes.keys().map(|id| format!("{id}/")).collect();
         for (k, col) in self.sched.vals.iter_mut() {
@@ -845,17 +973,29 @@ impl Coordinator {
                 self.reset(id);
                 json!({ "more": true, "events": ev })
             }
-            Kind::History { keep_time, plan, coverage, need_before, range } => {
+            Kind::History { keep_time, cont, plan, coverage, need_before, range } => {
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
                 let hrev = if rt.live { tok.history_revision } else { tok.revision };
-                rt.hist = Some(Hist { scope_key: tok.scope_key.clone(), history_revision: hrev, keep_time, to_time: range.1, blocked: false,
+                // A continuation chunk extends the History downwards: its end
+                // and admitted-output boundary stay those of the newest chunk.
+                let prev = if cont { rt.hist.as_ref().filter(|h| h.keep_time == keep_time).map(|h| h.to_time) } else { None };
+                let to_time = prev.unwrap_or(range.1);
+                let base = if prev.is_some() { rt.out_to } else { range.1 };
+                rt.hist = Some(Hist { scope_key: tok.scope_key.clone(), history_revision: hrev, keep_time, to_time, blocked: false, low: range.0,
                     basis: tok.history_revision, edit: tok.edit, invalid: tok.invalid.clone(), exhausted: tok.exhausted });
                 rt.catch_up = false;
-                rt.out_to = match (range.1, stale_from) {
+                rt.out_to = match (base, stale_from) {
                     (Some(to), Some(sf)) if sf <= to => before_stale,
                     (to, _) => to,
                 };
                 rt.tail_cov = Some((coverage, need_before));
+                // The tail History restores withdrawn outputs from its start on;
+                // a hole before the tail's requested start belongs to Older pages
+                // (forgotten by the invalidation, so they recompute) or to no
+                // requested range. Newer bars past `to_time` are live catch-up.
+                if let Some(h) = rt.hole {
+                    if stale_from.is_none() && range.0.map_or(true, |f| f <= h.max(keep_time.unwrap_or(h))) && to_time.map_or(true, |t| t >= h) { rt.hole = None }
+                }
                 rt.prune_older(&d);
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("tail", &plan);
@@ -869,10 +1009,25 @@ impl Coordinator {
                 }
                 json!({ "more": true, "events": ev })
             }
-            Kind::Older { key, plan, coverage, need_before, range } => {
+            Kind::Older { key, gen, last, plan, coverage, need_before, range } => {
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
-                rt.older_done.insert(key.clone());
-                rt.older_cov.insert(key, (coverage, need_before));
+                // Page progress forgotten (invalidation / validity change)
+                // while this chunk was in flight: its inputs were replaced.
+                // Only invalidations reaching this page (warm-up included) count.
+                let page_to = key.rsplit('|').nth(1).and_then(|x| x.parse::<i64>().ok());
+                let lost = rt.older_inv.front().map_or(true, |&(g, _)| g > gen + 1);
+                if gen != rt.older_gen && (lost || rt.older_inv.iter().any(|&(g, f)| g > gen && page_to.map_or(true, |to| to >= f))) {
+                    return json!({ "more": true, "events": ev })
+                }
+                match range.0.filter(|_| !last) {
+                    // More (older) chunks of this page remain.
+                    Some(low) => { rt.older_low.insert(key, low); }
+                    None => {
+                        rt.older_low.remove(&key);
+                        rt.older_done.insert(key.clone());
+                        rt.older_cov.insert(key, (coverage, need_before));
+                    }
+                }
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("older", &plan);
                 let live = rt.live;
@@ -892,6 +1047,9 @@ impl Coordinator {
                 rt.ops[(op - 2) as usize] += 1;
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
                 rt.live_basis = Some((tok.scope_key.clone(), tok.revision));
+                if let (Some(h), Some(&t)) = (rt.hole, touched.iter().min()) {
+                    if t <= h && stale_from.map_or(true, |s| s > h) { rt.hole = None }
+                }
                 // Coverage follows ADMITTED outputs: touched times at/after the
                 // stale cutoff were not merged, and older outputs there were
                 // computed on replaced inputs, so coverage ends before it.
@@ -922,6 +1080,28 @@ impl Coordinator {
                 json!({ "more": true, "events": ev })
             }
         }
+    }
+
+    /// Lowest index `k >= from` such that the outputs `[k, to)` need at most
+    /// `MAX_PERIODS` period baselines (newest-first chunking; at least one
+    /// bar per chunk, so every chunk makes progress). `from` when the plugin
+    /// declares no periods or the whole range fits.
+    fn period_chunk(&self, id: &str, d: &Demand, from: usize, to: usize) -> usize {
+        let kinds = &self.sched.runtimes[id].periods;
+        let Some(tfs) = tf_seconds(&d.scope.tf) else { return from };
+        if kinds.is_empty() { return from }
+        let to = to.min(self.sched.bars.len());
+        let mut last: Vec<Option<i64>> = vec![None; kinds.len()];
+        let mut count = 0usize;
+        for i in (from..to).rev() {
+            let Some(t) = self.sched.bars[i].get("time").and_then(Value::as_i64) else { continue };
+            let starts: Vec<i64> = kinds.iter().map(|k| bar_period_start(*k, tfs, t)).collect();
+            let add = starts.iter().zip(&last).filter(|(s, l)| **l != Some(**s)).count();
+            if count + add > MAX_PERIODS && i + 1 < to { return i + 1 }
+            count += add;
+            for (l, s) in last.iter_mut().zip(starts) { *l = Some(s) }
+        }
+        from
     }
 
     fn times_of(&self, from: usize, to: usize) -> Vec<i64> {
