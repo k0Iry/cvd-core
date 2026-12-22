@@ -9,7 +9,9 @@
 // CVD_REPLAY_OUT (results.json + screenshots; default $TMPDIR/cvd-runtime-replay),
 // CVD_REPLAY_MOBILE=1 (extra 390x844 mobile viewport pass),
 // CVD_REPLAY_SOAK=1 (extra ~150 s paced live soak: numeric updates of the
-// latest bucket with a quality-only frame every 8th; no new buckets).
+// latest bucket with a quality-only frame every 8th; no new buckets),
+// CVD_REPLAY_EXPORT=1 (extra desktop + narrow HiDPI light passes over the PNGs
+// the app exports: written to CVD_REPLAY_OUT, then checked on their pixels).
 //
 // Worker requests are counted per op (m.type 'compute' + m.op: 1 history,
 // 2 live_init, 3 live_update, 4 book) with exact UTF-8 body bytes. Bar-frame
@@ -33,6 +35,7 @@ import crypto from 'node:crypto'
 import { launchChromium } from './chromium-launch.mjs'
 import { teardown } from './harness-teardown.mjs'
 import { makeBars, qualityFor, qualityOnly, numericUpdate, historyPage, bookFrame, wsTextFrame, decodePng, parseColor, pixelCensus, diffCounters, cloneBytes, postKey, bodyBytes, opTotals, opBreakdown, historyKind, historyCounts, pageLoads, splitOlderPages, soakFrameKind, numericCheck, freshBar, applyBar, continuityErrors, makeMarket, historyComputePosts, SERIES, CONTRACT_SERIES, SOURCE, EPOCH } from './runtime-replay-lib.mjs'
+import { exportLayout, frameInk, depthBars, neutralInk } from './screenshot-export-lib.mjs'
 
 const STATIC = process.env.CVD_STATIC_ROOT && path.resolve(process.env.CVD_STATIC_ROOT)
 const PLUGINS = process.env.CVD_PLUGIN_DIR && path.resolve(process.env.CVD_PLUGIN_DIR)
@@ -41,6 +44,7 @@ const CHROME = process.env.CVD_CHROMIUM || (process.platform === 'darwin' ? '/Ap
 const OUT = path.resolve(process.env.CVD_REPLAY_OUT || path.join(os.tmpdir(), 'cvd-runtime-replay'))
 const MOBILE = process.env.CVD_REPLAY_MOBILE === '1'
 const SOAK = process.env.CVD_REPLAY_SOAK === '1'
+const EXPORT = process.env.CVD_REPLAY_EXPORT === '1'
 fs.mkdirSync(OUT, { recursive: true })
 const WASM = Object.fromEntries(['cvd', 'cvd_anchored', 'flow', 'example_range', 'orderbook'].map(n => [n, path.join(PLUGINS, `cvd_indicator_${n}.wasm`)]))
 for (const f of [...Object.values(WASM), path.join(STATIC, 'index.html'), path.join(STATIC, 'wasm-host/cvd_browser_host.wasm')]) if (!fs.existsSync(f)) { console.error('missing ' + f); process.exit(2) }
@@ -59,6 +63,14 @@ let bars = makeMarket(END, NOW())
 const freshMarket = () => { bars = makeMarket(END, NOW()) }
 let rev = 0, bookSeq = 0, bookTimer = null, histStage = 'init'
 const log = { history: [], other404: [], wsUpgrades: 0, bookUpgrades: 0, bookFrames: 0, liveFrames: 0 }
+// Export passes: quantities fixed and growing with distance from the spread, so
+// bar widths are stable between frames and identify the scrolled rows.
+let bookSteady = false
+const nextBook = () => {
+  const f = bookFrame(++bookSeq, Math.round(bars.at(-1).price_close))
+  if (bookSteady) for (const side of [f.bids, f.asks]) side.forEach((l, i) => { l[1] = +(0.5 + i * 0.1).toFixed(3) })
+  return f
+}
 const wsClients = new Set(), bookClients = new Set(), allSockets = new Set()
 const send = (s, obj) => { try { s.write(wsTextFrame(JSON.stringify(obj))) } catch (_) {} }
 function pushBar(bar) {
@@ -96,9 +108,9 @@ server.on('upgrade', (req, socket) => {
   set.add(socket)
   socket.on('data', () => {}); const drop = () => { set.delete(socket); allSockets.delete(socket) }
   socket.on('close', drop); socket.on('error', drop)
-  if (url.pathname === '/book') { const f = bookFrame(++bookSeq, Math.round(bars.at(-1).price_close)); log.bookFrames++; send(socket, f) }
+  if (url.pathname === '/book') { const f = nextBook(); log.bookFrames++; send(socket, f) }
 })
-bookTimer = setInterval(() => { if (!bookClients.size) return; const f = bookFrame(++bookSeq, Math.round(bars.at(-1).price_close)); for (const s of bookClients) { log.bookFrames++; send(s, f) } }, 500)
+bookTimer = setInterval(() => { if (!bookClients.size) return; const f = nextBook(); for (const s of bookClients) { log.bookFrames++; send(s, f) } }, 500)
 const heartbeat = setInterval(() => { for (const s of wsClients) send(s, { type: 'heartbeat' }) }, 5000)
 await new Promise(r => server.listen(0, '127.0.0.1', r))
 const PORT = server.address().port, BASE = `http://127.0.0.1:${PORT}`
@@ -129,9 +141,9 @@ const INSTRUMENT = `(() => {
 
 // ------------------------------------------------------------ browser session
 const external = []
-async function openSession(tag, viewport = { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }) {
+async function openSession(tag, viewport = { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false }, chromeArgs = []) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cvd-replay-'))
-  const { child, promise } = launchChromium({ bin: CHROME, profile, budgetMs: 30000, extraArgs: ['--window-size=1440,900', '--disable-background-networking', '--hide-scrollbars', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'] })
+  const { child, promise } = launchChromium({ bin: CHROME, profile, budgetMs: 30000, extraArgs: ['--window-size=1440,900', '--disable-background-networking', '--hide-scrollbars', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', ...chromeArgs] })
   const S = { tag, child, profile, exceptions: [], console: [] }
   try {
     const info = await promise
@@ -536,12 +548,165 @@ async function mobileSession() {
   } finally { await closeSession(S) }
 }
 
+// ------------------------------------------------------------ exported PNG (opt-in)
+// Captures what the app hands to its download anchor / clipboard.write. The
+// clipboard is stubbed at navigator.clipboard.write (real ClipboardItem) so a
+// run never overwrites the operator's system clipboard.
+const EXPORT_HOOK = `(() => {
+  const st = globalThis.__shot = { anchors: [], clips: [], reject: false }
+  const b64 = async blob => { const u = new Uint8Array(await blob.arrayBuffer()); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s) }
+  const take = a => { const e = { scheme: a.href.slice(0, 22), name: a.download, data: null, error: null }; st.anchors.push(e); fetch(a.href).then(r => r.blob()).then(b64).then(d => { e.data = d }, x => { e.error = String(x) }) }
+  const click = HTMLAnchorElement.prototype.click, dispatch = EventTarget.prototype.dispatchEvent
+  HTMLAnchorElement.prototype.click = function () { return this.hasAttribute('download') ? take(this) : click.call(this) }
+  EventTarget.prototype.dispatchEvent = function (ev) { if (this instanceof HTMLAnchorElement && this.hasAttribute('download') && ev.type === 'click') { take(this); return true } return dispatch.call(this, ev) }
+  Object.defineProperty(navigator.clipboard, 'write', { configurable: true, value: async items => {
+    const e = { types: [...items].flatMap(i => [...i.types]), rejected: st.reject, data: null, error: null }; st.clips.push(e)
+    if (st.reject) { e.data = ''; throw new DOMException('Write permission denied (replay)', 'NotAllowedError') }
+    try { e.data = await b64(await items[0].getType('image/png')) } catch (x) { e.error = String(x); throw x }
+  } })
+  return true
+})()`
+// Client geometry of what the app captures: chart and book clipped to the
+// workspace scrollport, relative to the top left of their union.
+const exportGeom = S => S.evaluate(`(() => {
+  const c = document.getElementById('chart'), b = document.getElementById('book-panel'), wrap = c.parentElement, wr = wrap.getBoundingClientRect()
+  const px = wr.left + wrap.clientLeft, py = wr.top + wrap.clientTop
+  const view = e => { const r = e.getBoundingClientRect(), x = Math.max(r.left, px), y = Math.max(r.top, py); return { x, y, w: Math.min(r.right, px + wrap.clientWidth) - x, h: Math.min(r.bottom, py + wrap.clientHeight) - y } }
+  const shown = !!b && !b.hidden, cv = view(c), bv = shown ? view(b) : null
+  const x0 = Math.min(cv.x, bv?.x ?? cv.x), y0 = Math.min(cv.y, bv?.y ?? cv.y), rel = r => r && { x: r.x - x0, y: r.y - y0, w: r.w, h: r.h }
+  const labels = [...document.querySelectorAll('#pane-labels .pane-label')].map(e => { const r = (e.querySelector('.pane-title') ?? e).getBoundingClientRect(); return { pane: e.dataset.pane, ...rel({ x: r.left, y: r.top, w: r.width, h: r.height }) } })
+  const asks = shown ? b.querySelector('.book-asks') : null, ar = asks?.getBoundingClientRect()
+  const w = asks ? [...asks.querySelectorAll('.book-ask')].filter(e => { const r = e.getBoundingClientRect(); return r.top >= ar.top - 1 && r.bottom <= ar.bottom + 1 }).map(e => parseFloat(e.style.getPropertyValue('--w'))).sort((x, y) => x - y) : []
+  const plot = [...c.querySelectorAll('canvas')].reduce((a, e) => e.clientWidth > (a?.clientWidth ?? 0) ? e : a, null)
+  return { dpr: devicePixelRatio, bitmap: plot ? plot.width / plot.clientWidth : null, chart: rel(cv), book: rel(bv), labels, bookState: shown ? b.querySelector('.book-head')?.dataset.state ?? null : null, bookRows: shown ? ['asks', 'bids'].map(x => b.querySelectorAll('.book-' + x + ' .book-row').length) : null, askW: w.length ? w[w.length >> 1] : null, askTop: asks?.scrollTop ?? null, askMax: asks ? asks.scrollHeight - asks.clientHeight : null }
+})()`)
+// Visible = laid out and actually hit at its centre (not clipped or covered).
+const hittable = (S, sel) => S.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e || e.disabled) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) })()`)
+async function openShotMenu(S) {
+  if (await hittable(S, '#screenshot-copy') && await hittable(S, '#screenshot-download')) return true
+  if (!(await clickSel(S, '#screenshot-toggle'))) return false
+  await S.evaluate(frames2)
+  return await hittable(S, '#screenshot-copy') && await hittable(S, '#screenshot-download')
+}
+// Clicks `sel` and returns the captured PNG, written to OUT before any check.
+async function captureExport(S, sel, name, list = 'anchors') {
+  const n = await S.evaluate(`__shot.${list}.length`)
+  if (!(await clickSel(S, sel))) return { error: `${sel} absent` }
+  try { await S.waitFor(`__shot.${list}.length > ${n} && (__shot.${list}[${n}].data != null || __shot.${list}[${n}].error)`, 10000) } catch (_) { return { error: `${sel}: no ${list} capture` } }
+  const e = await S.evaluate(`__shot.${list}[${n}]`)
+  if (!e.data) return { ...e, error: e.error ?? (e.rejected ? null : 'empty') }
+  const buf = Buffer.from(e.data, 'base64'), file = path.join(OUT, `${S.tag}-${name}.png`)
+  delete e.data; fs.writeFileSync(file, buf)
+  try { return { ...e, file, img: decodePng(buf) } } catch (x) { return { ...e, file, error: x.message } }
+}
+// Shared assertions on one exported PNG. `kinds` = accepted layouts.
+function verifyExport(name, shot, geom, kinds) {
+  const { img } = shot, k = geom.dpr
+  const L = img ? exportLayout(img, geom) : null
+  const size = { error: shot.error ?? null, file: shot.file ?? null, export: img ? [img.width, img.height] : null, layout: L?.kind ?? null, headerLines: L?.lines ?? null, geom: { dpr: k, chart: geom.chart, book: geom.book } }
+  check(`${name}_exported_dimensions`, kinds.includes(L?.kind), JSON.stringify(size))
+  const frame = L ? frameInk(img, L, k) : null
+  check(`${name}_exported_header_ink`, frame && frame.lines.every(n => n >= 100 * k), JSON.stringify(frame ?? size))
+  check(`${name}_exported_padding_clean`, frame && frame.padding.every(n => n === 0), JSON.stringify(frame ?? size))
+  const labels = L ? geom.labels.map(l => ({ pane: l.pane, ...neutralInk(img, L.at({ x: l.x - 3, y: l.y - 3, w: l.w + 6, h: l.h + 6 })) })) : []
+  check(`${name}_exported_pane_labels`, labels.length >= 2 && labels.every(l => l.ink >= 30 * k && l.cols >= l.width * 0.35), JSON.stringify(labels))
+  if (!geom.book) { metric(name, { ...size, frame, labels }); return null }
+  const r = L?.book, bars = r ? depthBars(img, r) : null
+  const head = r ? neutralInk(img, { x: r.x + 4 * k, y: r.y + 4 * k, w: r.w - 8 * k, h: 22 * k }) : null
+  const price = r ? neutralInk(img, { x: r.x + r.w * 0.38, y: r.y + r.h * 0.2, w: r.w * 0.24, h: r.h * 0.55 }) : null
+  metric(name, { ...size, frame, labels, bars, head, price })
+  check(`${name}_exported_book_depth_colours`, bars && bars.ask.px >= 1500 * k && bars.bid.px >= 1500 * k && bars.ask.widths >= 4 && bars.bid.widths >= 4 && bars.ask.midY < bars.bid.midY, JSON.stringify(bars ?? size))
+  check(`${name}_exported_book_header_ink`, head && head.ink >= 100 * k && head.cols >= 50 * k, JSON.stringify(head ?? size))
+  check(`${name}_exported_book_price_ink`, price && price.ink >= 300 * k && price.rows >= 60 * k, JSON.stringify(price ?? size))
+  return bars
+}
+// The bar-width change in the PNG must equal the scrolled DOM's own change.
+async function scrolledExport(S, name, base, g0, kinds) {
+  const at = await S.evaluate(`(() => { const e = document.querySelector('.book-asks'); e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] })()`)
+  await S.call('Input.dispatchMouseEvent', { type: 'mouseWheel', x: at[0], y: at[1], deltaX: 0, deltaY: -4000 })
+  await sleep(1200)   // at least two later book frames: manual scroll must hold
+  const g = await exportGeom(S), bars = verifyExport(name, await captureExport(S, '#screenshot-btn', 'scrolled'), g, kinds)
+  const want = g.askW / g0.askW, got = bars && base?.ask.span ? bars.ask.span / base.ask.span : null
+  metric(`${name}_witness`, { from: g0.askTop, to: g.askTop, max: g.askMax, want, got })
+  check(`${name}_fixture_scrolled`, g0.askTop - g.askTop >= 40 && want > 1.2, JSON.stringify([g0, g]))
+  check(`${name}_exports_scrolled_rows`, got != null && Math.abs(got / want - 1) <= 0.15, JSON.stringify({ want, got }))
+}
+
+async function exportSession(tag, viewport, light, kinds) {
+  freshMarket(); bookSteady = true
+  // Device metrics emulation alone leaves canvas backing stores (sized from
+  // devicePixelContentBoxSize) at 1x, unlike a real HiDPI display.
+  const S = await openSession(tag, viewport, [`--force-device-scale-factor=${viewport.deviceScaleFactor}`]), P = `export_${tag}`
+  try {
+    histStage = P
+    await S.call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: light ? 'light' : 'dark' }] })
+    await section(`${P}_setup`, async () => {
+      await boot(S); await S.evaluate(EXPORT_HOOK)
+      for (const n of ['cvd', 'flow', 'orderbook']) { await importPlugin(S, WASM[n]); await setEnabled(S, n, true) }
+      await closeMenu(S); await waitBookRows(S); await settle(S, 1000)
+    })
+    const s0 = await snap(S)
+    let main, bars, geom
+    await section(`${P}_main`, async () => {
+      geom = await exportGeom(S)
+      check(`${P}_fixture_device_pixels`, geom.dpr === viewport.deviceScaleFactor && Math.abs(geom.bitmap - geom.dpr) < 0.02, JSON.stringify([geom.dpr, geom.bitmap]))
+      check(`${P}_fixture_book_active_scrollable`, geom.bookState === 'live' && geom.bookRows.every(n => n >= 6) && geom.askMax >= 40 && geom.askTop >= geom.askMax - 2, JSON.stringify(geom))
+      main = await captureExport(S, '#screenshot-btn', 'main')
+      bars = verifyExport(`${P}_main`, main, geom, kinds)
+      check(`${P}_main_png_filename`, /\.png$/.test(main.name ?? ''), main.name ?? main.error)
+      // JS click(): no microtask can run before the expression returns.
+      const sync = await S.evaluate(`(() => { const n = __shot.anchors.length; document.getElementById('screenshot-btn').click(); return { n: __shot.anchors.length - n, scheme: __shot.anchors.at(-1)?.scheme } })()`)
+      check(`${P}_main_is_sync_data_url`, sync.n === 1 && sync.scheme === 'data:image/png;base64,', JSON.stringify(sync))
+      if (light) { const lum = main.img ? neutralInk(main.img, exportLayout(main.img, geom)?.chart ?? { x: 0, y: 0, w: 0, h: 0 }).bgLum : null; check(`${P}_main_light_background`, lum > 200, lum) }
+    })
+    await section(`${P}_menu`, async () => {
+      const early = await hittable(S, '#screenshot-copy') || await hittable(S, '#screenshot-download')
+      check(`${P}_toggle_opens_menu`, !early && await openShotMenu(S), JSON.stringify({ early, present: await S.evaluate(`['toggle', 'copy', 'download'].filter(x => document.getElementById('screenshot-' + x))`) }))
+      const same = s => !!s.img && !!main?.img && s.img.width === main.img.width && s.img.height === main.img.height
+      const dl = await captureExport(S, '#screenshot-download', 'download')
+      verifyExport(`${P}_download`, dl, geom, kinds)
+      await openShotMenu(S)
+      const cp = await captureExport(S, '#screenshot-copy', 'clipboard', 'clips')
+      check(`${P}_clipboard_png_written`, same(cp) && cp.types.includes('image/png') && !cp.rejected, JSON.stringify({ error: cp.error, types: cp.types }))
+      verifyExport(`${P}_clipboard`, cp, geom, kinds)
+      await S.evaluate('__shot.reject = true, true'); await openShotMenu(S)
+      const rj = await captureExport(S, '#screenshot-copy', 'rejected', 'clips'); await sleep(300)
+      const notice = await S.evaluate(`({ kind: document.getElementById('screenshot-notice').dataset.kind ?? null, error: document.getElementById('screenshot-error').textContent, success: document.getElementById('screenshot-success').textContent })`)
+      check(`${P}_clipboard_refusal_notice`, notice.kind === 'error' && /denied clipboard access/.test(notice.error) && notice.success === '' && await hittable(S, '#screenshot-error') && await hittable(S, '#screenshot-fallback'), JSON.stringify(notice))
+      const fb = await captureExport(S, '#screenshot-fallback', 'fallback')
+      check(`${P}_refusal_fallback_downloads`, same(fb) && await S.evaluate(`document.getElementById('screenshot-error').textContent === '' && document.getElementById('screenshot-fallback').hidden`), JSON.stringify({ error: fb.error }))
+      const open = await openShotMenu(S), after = await captureExport(S, '#screenshot-download', 'download-after-reject')
+      check(`${P}_clipboard_rejection_keeps_download`, rj.rejected === true && open && same(after), JSON.stringify({ rejected: rj.rejected, error: rj.error, open, after: after.error }))
+      await S.evaluate('__shot.reject = false, true')
+      if (await hittable(S, '#screenshot-copy')) await clickSel(S, '#screenshot-toggle')
+    })
+    await section(`${P}_scrolled`, () => scrolledExport(S, `${P}_scrolled`, bars, geom, kinds))
+    const s1 = await snap(S), d = phase(s0, s1)
+    check(`${P}_no_history_or_workers`, pageLoads(d.hist) === 0 && d.workers === 0 && opTotals(d.byType).posts === 0 && d.bookUpgrades === 0, JSON.stringify(d))
+    await section(`${P}_hidden_book`, async () => {
+      await setEnabled(S, 'orderbook', false); await closeMenu(S)
+      await S.waitFor(`document.getElementById('book-panel').hidden`, 5000); await settle(S)
+      const g = await exportGeom(S)
+      verifyExport(`${P}_hidden_book`, await captureExport(S, '#screenshot-btn', 'hidden-book'), g, ['chart'])
+    })
+    check(`${P}_no_page_exceptions`, S.exceptions.length === 0, S.exceptions.join(' '))
+    // The one deliberate clipboard refusal is the only console error/warning.
+    const refusals = S.console.filter(m => m.includes('screenshot copy failed'))
+    check(`${P}_no_console_errors`, refusals.length === 1 && S.console.length === 1, S.console.join(' '))
+  } finally { bookSteady = false; await closeSession(S) }
+}
+
 let exitCode = 1
 try {
   console.log(`STATIC ${STATIC}\nPLUGINS ${PLUGINS}\nCHROME ${CHROME}\nOUT ${OUT}\nBASE ${BASE}`)
   await flowFirst()
   await bookFirst()
   if (MOBILE) await mobileSession()
+  if (EXPORT) {
+    // Short enough that the ask rows overflow their section and can scroll.
+    await exportSession('desktop', { width: 1440, height: 640, deviceScaleFactor: 1, mobile: false }, false, ['side'])
+    await exportSession('narrow2x', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, true, ['side', 'stack'])
+  }
   check('no_external_requests', external.length === 0, external.slice(0, 5).join(' '))
   metric('server', { historyTotal: log.history.length, historyKinds: historyCounts(log.history), historyByStage: Object.fromEntries([...new Set(log.history.map(r => r.stage))].map(st => [st, historyCounts(log.history.filter(r => r.stage === st))])), wsUpgrades: log.wsUpgrades, bookUpgrades: log.bookUpgrades, bookFrames: log.bookFrames, liveFrames: log.liveFrames, missing: [...new Set(log.other404)] })
   exitCode = checks.every(c => c.ok) ? 0 : 1

@@ -38,6 +38,16 @@ Your browser remembers imported indicators for this site. If you clear site
 data or switch browser, import them again. Updating the server does not update
 them: import a newer `.wasm` to replace one. No server restart is ever needed.
 
+## Take a screenshot
+
+**Screenshot** downloads a PNG of the current chart in one click, including the
+order book panel when it is shown. The arrow beside it opens **Copy to
+clipboard** and **Download PNG**.
+
+Copying needs HTTPS (or `localhost`) and a browser that can copy images; if it
+is unavailable or denied, the app says so and offers the download. Images are
+created in your browser and are not uploaded.
+
 ## Supported markets
 
 BTC and ETH on Binance spot (USDT/USDC), Binance perpetuals (USDT/USDC linear

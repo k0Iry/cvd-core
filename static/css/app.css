@@ -208,6 +208,28 @@ input[type="password"] {
     background: color-mix(in srgb, var(--accent-2) 16%, var(--panel));
 }
 
+/* Split Screenshot button: main action plus an options arrow. */
+.split-btn { display: inline-flex; align-items: stretch; }
+.split-btn .toolbar-btn:first-child { border-radius: 999px 0 0 999px; }
+.split-btn .toolbar-btn:last-child { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; margin-left: -1px; padding: 4px 8px 4px 7px; border-radius: 0 999px 999px 0; }
+.split-btn .toolbar-btn:hover { background: color-mix(in srgb, var(--text) 8%, var(--panel)); }
+.split-btn .toolbar-btn.active { background: color-mix(in srgb, var(--accent-2) 16%, var(--panel)); }
+.split-btn .toolbar-btn:focus-visible, .screenshot-notice .toolbar-btn:focus-visible { position: relative; z-index: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
+.split-caret { width: 6px; height: 6px; margin-top: -3px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+/* Fixed overlay outside .bar; placed from the split button's rect in JS. */
+.screenshot-menu { position: fixed; z-index: 20; display: flex; flex-direction: column; gap: 2px; padding: 5px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); }
+.screenshot-menu[hidden] { display: none; }
+.screenshot-menu button { flex: 0 0 auto; min-height: 34px; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.screenshot-menu button:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.screenshot-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (pointer: coarse) { .screenshot-menu button { min-height: 44px; } .split-btn .toolbar-btn:last-child { min-width: 36px; } }
+.screenshot-notice { position: fixed; z-index: 30; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: max-content; max-width: min(520px, calc(100vw - 24px)); font-size: 13px; pointer-events: none; }
+.screenshot-notice[data-kind] { padding: 8px 12px; border: 1px solid #27ae60; border-radius: 10px; background: var(--bg); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); pointer-events: auto; }
+.screenshot-notice[data-kind="error"] { border-color: #eb5757; }
+.screenshot-notice span { min-width: 0; overflow-wrap: anywhere; }
+.screenshot-notice span:empty { position: absolute; }
+.screenshot-notice [hidden] { display: none; }
+
 .plugin-controls { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .plugin-controls:empty, #plugin-state:empty { display: none; }
 .plugin-menu-trigger { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }

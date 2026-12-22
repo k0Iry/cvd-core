@@ -5,9 +5,10 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-25"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-25"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-25"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-26"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-26"
+import { composeScreenshot } from "./screenshot.js?v=local-wasm-26"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-26"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -128,8 +129,8 @@ const STORAGE_KEY = "cvd_prefs_v1"
 const DEFAULT_TITLE = "CVD"
 
 // ============================================================ DOM controls
-const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
-const { exchangeSel, symbolSel, marketSel, tfSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
+const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", screenshotToggle: "screenshot-toggle", screenshotMenuEl: "screenshot-menu", screenshotCopy: "screenshot-copy", screenshotDownload: "screenshot-download", screenshotNoticeEl: "screenshot-notice", screenshotSuccessEl: "screenshot-success", screenshotErrorEl: "screenshot-error", screenshotFallback: "screenshot-fallback", screenshotDismiss: "screenshot-dismiss", bookPanelEl: "book-panel", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
+const { exchangeSel, symbolSel, marketSel, tfSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, screenshotToggle, screenshotMenuEl, screenshotCopy, screenshotDownload, screenshotNoticeEl, screenshotSuccessEl, screenshotErrorEl, screenshotFallback, screenshotDismiss, bookPanelEl, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
 
 // ============================================================ preferences
 // One-time migration of pre-plugin preferences (cvd_prefs_v1 written by the
@@ -433,13 +434,13 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
 // Pure placement math (unit-tested with synthetic viewports). rect: trigger
 // client rect; view: visible region {x, y, width, height} in layout-viewport
 // coordinates; layoutH: layout viewport height (for CSS `bottom`).
-function placeIndicatorMenu(rect, view, layoutH) {
+function placeIndicatorMenu(rect, view, layoutH, maxWidth = 340, minBelow = 180) {
     const gap = 4, margin = 8
     const vLeft = view.x, vTop = view.y, vRight = view.x + view.width, vBottom = view.y + view.height
-    const width = Math.min(340, view.width - margin * 2)
+    const width = Math.min(maxWidth, view.width - margin * 2)
     const below = vBottom - Math.max(rect.bottom, vTop) - gap - margin
     const above = Math.min(rect.top, vBottom) - vTop - gap - margin
-    const up = below < 180 && above > below
+    const up = below < minBelow && above > below
     const maxHeight = Math.max(80, Math.min(420, up ? above : below, view.height - margin * 2))
     const left = Math.round(Math.min(Math.max(vLeft + margin, rect.left), vRight - width - margin))
     const top = Math.round(Math.max(vTop + margin, Math.min(rect.bottom + gap, vBottom - margin - maxHeight)))
@@ -1155,7 +1156,7 @@ async function initLocalPlugins() {
         const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
         localCoord = await createCoordinator(coordBytes)
         const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-25", location.origin) })
+        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-26", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
@@ -1985,13 +1986,163 @@ function updateDocumentTitle() {
     document.title = `${symbolSel.value} ${arrow} ${lastClose.toFixed(2)} · ${tfSel.value} · live`
 }
 
+// Applied price grouping per enabled order-book plugin, read from its saved
+// params through the descriptor (never from the open, unsaved params form).
+// Tick options are those the descriptor ties to the exchange tick size; a
+// selected one overrides a numeric group width.
+function appliedBookGrouping() {
+    const grouping = new Map()
+    for (const record of localRecords.values()) {
+        if (!record.enabled || !isBookRecord(record)) continue
+        const specs = record.descriptor.params ?? [], requires = record.descriptor.context?.book_requires ?? {}
+        const value = spec => record.params?.[spec.key] ?? spec.default
+        const tick = specs.find(spec => spec.type === "choice" && requires[spec.key]?.[value(spec)]?.includes("tick_size"))
+        if (tick) {
+            const option = String(value(tick)), n = /^(\d+)(?:[_ ]ticks?)?$/.exec(option)?.[1]
+            grouping.set(record.id, n ? `${n} exchange tick${n === "1" ? "" : "s"}` : option.replaceAll("_", " "))
+            continue
+        }
+        const width = specs.find(spec => (spec.type === "float" || spec.type === "int") && /group/i.test(`${spec.key} ${spec.label ?? ""}`))
+        const n = width ? Number(value(width)) : NaN
+        if (Number.isFinite(n)) grouping.set(record.id, n > 0 ? `${n} (manual width)` : "Exact prices")
+    }
+    return grouping
+}
+
+// Bar time (Unix s) behind the pane readouts when it is not the latest bar.
+function historicalReadoutTime() {
+    const bar = hoveredBar()
+    return bar && (bar !== page.bars.at(-1) || !page.reachedEnd) ? bar.time : null
+}
+
+function captureScreenshot(now = new Date()) {
+    const exchange = exchangeSel.value
+    return composeScreenshot({
+        canvas: chart.takeScreenshot(), priceAxisWidth: chart.priceScale("right").width(),
+        readoutTime: historicalReadoutTime(), chartEl, bookEl: bookPanelEl, labelsEl: paneLabels,
+        symbol: symbolSel.value, exchange: exchange.charAt(0).toUpperCase() + exchange.slice(1),
+        market: marketLabel(exchange, marketSel.value), timeframe: tfSel.value,
+        aggregate: useAggregateMode(), now, grouping: appliedBookGrouping(),
+    })
+}
+
 function downloadChartScreenshot() {
-    const canvas = chart.takeScreenshot()
+    const now = new Date()
+    const canvas = captureScreenshot(now)
+    // Over-limit canvases encode to "data:," without throwing.
+    const url = canvas.toDataURL("image/png")
+    if (!url.startsWith("data:image/png;base64,")) throw new Error("PNG encoding failed")
     const link = document.createElement("a")
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
-    link.href = canvas.toDataURL("image/png")
+    const stamp = now.toISOString().replace(/[:.]/g, "-")
+    link.href = url
     link.download = `cvd-${exchangeSel.value}-${marketSel.value}-${symbolSel.value}-${tfSel.value}-${stamp}.png`
     link.click()
+}
+
+// Must be called directly from the click: Safari only accepts a clipboard
+// write started in the user gesture, so the PNG is passed as a promise.
+// Rejects with a user-facing message.
+async function copyChartScreenshot() {
+    const clipboard = globalThis.navigator?.clipboard
+    if (typeof clipboard?.write !== "function" || typeof globalThis.ClipboardItem !== "function")
+        throw new Error(globalThis.isSecureContext === false
+            ? "Copying images needs HTTPS or localhost. Download the PNG instead."
+            : "This browser cannot copy images. Download the PNG instead.")
+    let encodeFailed = false
+    try {
+        const canvas = captureScreenshot()
+        const png = new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("PNG encoding failed")), "image/png"))
+        png.catch(() => { encodeFailed = true })
+        await clipboard.write([new ClipboardItem({ "image/png": png })])
+    } catch (error) {
+        console.warn("screenshot copy failed", error)
+        throw new Error(!encodeFailed && error?.name === "NotAllowedError"
+            ? "The browser denied clipboard access. Download the PNG instead."
+            : "The screenshot could not be copied. Download the PNG instead.")
+    }
+}
+
+// Screenshot options: a disclosure of two plain buttons (native Tab order),
+// plus its own notice. Never writes the page/source status badges.
+function setupScreenshotControls() {
+    const items = [screenshotCopy, screenshotDownload]
+    let open = false, attempt = 0, noticeTimer = null
+
+    function notify(kind, text = "", canDownload = false) {
+        clearTimeout(noticeTimer)
+        if (kind) screenshotNoticeEl.dataset.kind = kind
+        else delete screenshotNoticeEl.dataset.kind
+        screenshotSuccessEl.textContent = kind === "success" ? text : ""
+        screenshotErrorEl.textContent = kind === "error" ? text : ""
+        screenshotFallback.hidden = !canDownload
+        screenshotDismiss.hidden = kind !== "error"
+        // Errors stay until dismissed or the next screenshot action.
+        if (kind === "success") noticeTimer = setTimeout(() => notify(null), 4000)
+    }
+    function position() {
+        const vv = window.visualViewport
+        const view = vv ? { x: vv.offsetLeft, y: vv.offsetTop, width: vv.width, height: vv.height }
+            : { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight }
+        if (!view.width || !view.height) return
+        const p = placeIndicatorMenu(screenshotBtn.getBoundingClientRect(), view, window.innerHeight, 190, 110)
+        Object.assign(screenshotMenuEl.style, {
+            width: `${p.width}px`, maxHeight: `${p.maxHeight}px`, left: `${p.left}px`,
+            top: p.up ? "auto" : `${p.top}px`, bottom: p.up ? `${p.bottomPx}px` : "auto",
+        })
+    }
+    function setOpen(next, focusToggle = false) {
+        if (open !== next) {
+            open = next
+            screenshotMenuEl.hidden = !open
+            screenshotToggle.setAttribute("aria-expanded", String(open))
+            screenshotToggle.classList.toggle("active", open)
+            if (open) position()
+        }
+        if (focusToggle) screenshotToggle.focus()
+    }
+    function download() {
+        attempt++ // a still-pending copy no longer reports
+        notify(null)
+        try { downloadChartScreenshot() } catch (error) {
+            console.warn("screenshot download failed", error)
+            notify("error", "The screenshot could not be created. Please try again.")
+        }
+    }
+    function copy() {
+        const id = ++attempt
+        notify(null)
+        copyChartScreenshot().then(
+            () => { if (id === attempt) notify("success", "Screenshot copied to clipboard") },
+            error => { if (id === attempt) notify("error", error.message, true) })
+    }
+
+    screenshotBtn.onclick = () => { setOpen(false); download() }
+    screenshotToggle.onclick = () => setOpen(!open)
+    screenshotCopy.onclick = () => { copy(); setOpen(false, true) }
+    screenshotDownload.onclick = () => { download(); setOpen(false, true) }
+    screenshotFallback.onclick = () => { download(); screenshotToggle.focus() }
+    screenshotDismiss.onclick = () => { notify(null); screenshotToggle.focus() }
+
+    const inside = node => screenshotMenuEl.contains(node) || screenshotToggle.contains(node)
+    function handleArrows(event) {
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+        event.preventDefault()
+        setOpen(true)
+        const i = items.indexOf(event.target), down = event.key === "ArrowDown"
+        items[i < 0 ? (down ? 0 : items.length - 1) : (i + (down ? 1 : -1) + items.length) % items.length].focus()
+    }
+    const closeOnLeave = event => { if (open && event.relatedTarget && !inside(event.relatedTarget)) setOpen(false) }
+    for (const el of [screenshotToggle, screenshotMenuEl]) {
+        el.addEventListener("keydown", handleArrows)
+        el.addEventListener("focusout", closeOnLeave)
+    }
+    document.addEventListener("keydown", event => { if (open && event.key === "Escape") { event.preventDefault(); setOpen(false, true) } })
+    document.addEventListener("pointerdown", event => { if (open && !inside(event.target)) setOpen(false) }, true)
+    const reposition = () => { if (open) position() }
+    window.addEventListener("resize", reposition)
+    window.visualViewport?.addEventListener("resize", reposition)
+    window.visualViewport?.addEventListener("scroll", reposition)
+    document.addEventListener("scroll", reposition, true) // includes toolbar scroll
 }
 
 function setBars(bars, keepRange = null, dataKind = null) {
@@ -3113,7 +3264,7 @@ tfSel.onchange = () => persistAndReload()
 aggToggle.onchange = () => {
     refreshModeData()
 }
-screenshotBtn.onclick = () => downloadChartScreenshot()
+setupScreenshotControls()
 
 // Local plugin Workers follow page visibility: hidden -> cancel in-flight
 // calls and issue none (Safari suspends Workers while the deadline timer keeps

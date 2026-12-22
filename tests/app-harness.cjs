@@ -167,7 +167,7 @@ function harness(checked = {}, options = {}) {
     const elements = Object.fromEntries([
         'exchangeSel', 'symbolSel', 'marketSel', 'tfSel',
         'aggToggle', 'pluginControlsEl', 'pluginMenuEl', 'pluginStateEl',
-        'screenshotBtn', 'statusEl', 'qualityStateEl', 'sourceStateEl', 'sourceSeriesEl', 'chartEl', 'paneLabels',
+        'screenshotBtn', 'screenshotToggle', 'screenshotMenuEl', 'screenshotCopy', 'screenshotDownload', 'screenshotNoticeEl', 'screenshotSuccessEl', 'screenshotErrorEl', 'screenshotFallback', 'screenshotDismiss', 'bookPanelEl', 'statusEl', 'qualityStateEl', 'sourceStateEl', 'sourceSeriesEl', 'chartEl', 'paneLabels',
     ].map(key => [key, element()]))
     Object.assign(elements.exchangeSel, { value: 'binance' })
     Object.assign(elements.symbolSel, { value: 'BTC' })
@@ -178,6 +178,8 @@ function harness(checked = {}, options = {}) {
     const document = { hidden: false, title: '', activeElement: null, documentElement: { style: { setProperty: noop } },
         addEventListener: listen('document:'), createElement: element }
     const context = vm.createContext({
+        // Drawing is exercised by the real browser gate, not this DOM stub.
+        composeScreenshot: ({ canvas }) => canvas,
         elements, document, console, URL, AbortController, DOMException, TextEncoder, TextDecoder,
         location: { origin: 'https://example.test', host: 'example.test', protocol: 'https:' },
         localStorage: { getItem: () => null, setItem: noop },

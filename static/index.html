@@ -9,7 +9,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
 
-    <link rel="stylesheet" href="/css/app.css?v=local-wasm-25">
+    <link rel="stylesheet" href="/css/app.css?v=local-wasm-26">
 
     <script type="importmap">
     {
@@ -57,13 +57,22 @@
 
         <span id="plugin-controls" class="plugin-controls"></span>
         <label class="toggle-pill" title="Current active contract basket: Binance + new Coinbase DRB USDC; retired INTX history is not continuous. Spot aggregates separately."><input id="toggle-agg" type="checkbox"> Agg</label>
-        <button id="screenshot-btn" class="toolbar-btn" type="button">Screenshot</button>
+        <span class="split-btn" role="group" aria-label="Screenshot">
+            <button id="screenshot-btn" class="toolbar-btn" type="button" title="Download a PNG screenshot">Screenshot</button>
+            <button id="screenshot-toggle" class="toolbar-btn" type="button" aria-label="Screenshot options" aria-expanded="false" aria-controls="screenshot-menu" title="Screenshot options"><span class="split-caret" aria-hidden="true"></span></button>
+        </span>
 
         <div id="status" class="pill" title="Page connection">loading…</div>
         <span id="source-state" class="quality-badge" data-state="attention" role="status" title="Selected source ingestion state (from /health)">Source checking…</span>
         <span id="source-series" class="pill" role="note">Spot series</span>
         <span id="plugin-state" class="quality-badge" data-state="quiet" role="status"></span>
         <span id="quality-state" class="quality-badge" data-state="quiet" title="No retained source evidence">Quality unknown</span>
+    </div>
+    <!-- Screenshot options: also outside the clipping toolbar, and directly after
+         its last control so native Tab order runs arrow -> options -> page. -->
+    <div id="screenshot-menu" class="screenshot-menu" role="group" aria-label="Screenshot options" hidden>
+        <button id="screenshot-copy" type="button">Copy to clipboard</button>
+        <button id="screenshot-download" type="button">Download PNG</button>
     </div>
     <!-- Indicator popup: outside the overflow:auto toolbar so it never clips;
          placed with position:fixed next to its trigger by the indicator menu in js/app.js. -->
@@ -78,7 +87,15 @@
         <aside id="book-panel" class="book-panel" aria-label="Order book" hidden></aside>
     </div>
 
-    <script type="module" src="/js/app.js?v=local-wasm-25"></script>
+    <!-- Always rendered (visually empty when idle) so both live regions announce. -->
+    <div id="screenshot-notice" class="screenshot-notice">
+        <span id="screenshot-success" role="status"></span>
+        <span id="screenshot-error" role="alert"></span>
+        <button id="screenshot-fallback" class="toolbar-btn" type="button" hidden>Download PNG</button>
+        <button id="screenshot-dismiss" class="toolbar-btn" type="button" aria-label="Dismiss screenshot message" hidden>✕</button>
+    </div>
+
+    <script type="module" src="/js/app.js?v=local-wasm-26"></script>
 </body>
 
 </html>
