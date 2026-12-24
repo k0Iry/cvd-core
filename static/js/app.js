@@ -5,7 +5,7 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, createDisplayTimes, displayTimeZone, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
 import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-27"
 import { composeScreenshot } from "./screenshot.js?v=local-wasm-27"
 import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-27"
@@ -129,8 +129,8 @@ const STORAGE_KEY = "cvd_prefs_v1"
 const DEFAULT_TITLE = "CVD"
 
 // ============================================================ DOM controls
-const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", screenshotToggle: "screenshot-toggle", screenshotMenuEl: "screenshot-menu", screenshotCopy: "screenshot-copy", screenshotDownload: "screenshot-download", screenshotNoticeEl: "screenshot-notice", screenshotSuccessEl: "screenshot-success", screenshotErrorEl: "screenshot-error", screenshotFallback: "screenshot-fallback", screenshotDismiss: "screenshot-dismiss", bookPanelEl: "book-panel", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
-const { exchangeSel, symbolSel, marketSel, tfSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, screenshotToggle, screenshotMenuEl, screenshotCopy, screenshotDownload, screenshotNoticeEl, screenshotSuccessEl, screenshotErrorEl, screenshotFallback, screenshotDismiss, bookPanelEl, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
+const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", displayTzSel: "display-tz", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", screenshotToggle: "screenshot-toggle", screenshotMenuEl: "screenshot-menu", screenshotCopy: "screenshot-copy", screenshotDownload: "screenshot-download", screenshotNoticeEl: "screenshot-notice", screenshotSuccessEl: "screenshot-success", screenshotErrorEl: "screenshot-error", screenshotFallback: "screenshot-fallback", screenshotDismiss: "screenshot-dismiss", bookPanelEl: "book-panel", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
+const { exchangeSel, symbolSel, marketSel, tfSel, displayTzSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, screenshotToggle, screenshotMenuEl, screenshotCopy, screenshotDownload, screenshotNoticeEl, screenshotSuccessEl, screenshotErrorEl, screenshotFallback, screenshotDismiss, bookPanelEl, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
 
 // ============================================================ preferences
 // One-time migration of pre-plugin preferences (cvd_prefs_v1 written by the
@@ -655,9 +655,40 @@ chart.timeScale().applyOptions({ rightOffset: 2, minBarSpacing: 0.5 })
 // open time (display only). labelTf is the tf the chart data was rendered
 // with, falling back to the selector before the first render.
 let labelTf = null
-const timeLabels = createTimeLabelFormatters(() => labelTf ?? tfSel.value)
+// Display zone: browser local (default) or UTC, kept under its own key because
+// it never affects what is loaded.
+const DISPLAY_TZ_KEY = "cvd_display_tz"
+let displayTz = "local"
+try {
+    if (localStorage.getItem(DISPLAY_TZ_KEY) === "utc") displayTz = "utc"
+} catch (error) {
+    console.warn("display time zone could not be read", error)
+}
+let displayZone = displayTimeZone(displayTz)
+const getLabelTf = () => labelTf ?? tfSel.value
+const timeLabels = createTimeLabelFormatters(getLabelTf, () => displayZone)
+const displayTimes = createDisplayTimes(getLabelTf, () => displayZone)
 chart.applyOptions({ localization: { timeFormatter: timeLabels.timeFormatter } })
 chart.timeScale().applyOptions({ tickMarkFormatter: timeLabels.tickMarkFormatter })
+
+// Relabels only: no reload, series write or viewport change.
+function setDisplayTz(value) {
+    displayTz = value === "utc" ? "utc" : "local"
+    displayZone = displayTimeZone(displayTz)
+    try {
+        localStorage.setItem(DISPLAY_TZ_KEY, displayTz)
+    } catch (error) {
+        console.warn("display time zone could not be saved", error)
+    }
+    // Re-applying the same formatters drops the library's cached labels.
+    chart.applyOptions({ localization: { timeFormatter: timeLabels.timeFormatter }, timeScale: { tickMarkFormatter: timeLabels.tickMarkFormatter } })
+    updateQualityReadout()
+    if (sourceEvidence) renderSourceStatus(sourceStatusDisplay(...sourceEvidence, displayTimes))
+}
+if (displayTzSel) {
+    displayTzSel.value = displayTz
+    displayTzSel.onchange = () => setDisplayTz(displayTzSel.value)
+}
 
 function onMediaQueryChange(mq, handler) {
     if (typeof mq.addEventListener === "function") {
@@ -1820,7 +1851,7 @@ function setText(element, key, value) {
 }
 
 function updateQualityReadout(bar = hoveredBar()) {
-    const badge = qualityDisplay(bar, useAggregateMode(), Date.now(), hoveredFlowTime === null || bar === page.bars.at(-1), { exchange: exchangeSel.value, market: marketSel.value })
+    const badge = qualityDisplay(bar, useAggregateMode(), Date.now(), hoveredFlowTime === null || bar === page.bars.at(-1), { exchange: exchangeSel.value, market: marketSel.value }, displayTimes)
     setText(qualityStateEl, "textContent", badge.label)
     setText(qualityStateEl, "title", badge.tooltip)
     setText(qualityStateEl.dataset, "state", ['Quality ·', 'Quality unknown', 'Source ·', 'Source unknown'].includes(badge.label) ? 'quiet' : 'attention')
@@ -1841,6 +1872,7 @@ const SOURCE_TIMEOUT_MS = 8000
 let sourceTimer = null
 let sourceController = null
 let sourceGeneration = 0
+let sourceEvidence = null // last rendered sourceStatusDisplay arguments
 function renderSourceStatus(display) {
     setText(sourceStateEl, "textContent", display.label)
     setText(sourceStateEl, "title", display.tooltip)
@@ -1852,18 +1884,22 @@ async function pollSourceStatus() {
     const scope = { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value }
     const controller = sourceController = new AbortController()
     const timeout = setTimeout(() => controller.abort(), SOURCE_TIMEOUT_MS)
-    let display
+    let evidence, display
     try {
         const response = await fetch("/health", { cache: "no-store", signal: controller.signal })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        display = sourceStatusDisplay(await response.json(), scope, Date.now())
+        evidence = [await response.json(), scope, Date.now(), null]
+        display = sourceStatusDisplay(...evidence, displayTimes)
     } catch (error) {
-        display = sourceStatusDisplay(null, scope, Date.now(), error?.name === "AbortError" ? "timeout" : error?.message ?? error)
+        evidence = [null, scope, Date.now(), error?.name === "AbortError" ? "timeout" : error?.message ?? error]
+        display = sourceStatusDisplay(...evidence, displayTimes)
     } finally {
         clearTimeout(timeout)
         if (sourceController === controller) sourceController = null
     }
-    if (generation === sourceGeneration) renderSourceStatus(display)
+    if (generation !== sourceGeneration) return
+    sourceEvidence = evidence
+    renderSourceStatus(display)
 }
 function stopSourceStatus() {
     sourceGeneration++
@@ -1874,6 +1910,7 @@ function stopSourceStatus() {
 }
 function restartSourceStatus() {
     stopSourceStatus()
+    sourceEvidence = null
     renderSourceStatus({ label: "Source checking…", state: "attention", tooltip: "Selected source ingestion state (from /health); not yet observed." })
     if (pageAway) return
     pollSourceStatus()
@@ -2036,10 +2073,10 @@ function historicalReadoutTime() {
 }
 
 function captureScreenshot(now = new Date()) {
-    const exchange = exchangeSel.value
+    const exchange = exchangeSel.value, readoutTime = historicalReadoutTime()
     return composeScreenshot({
         canvas: chart.takeScreenshot(), priceAxisWidth: chart.priceScale("right").width(),
-        readoutTime: historicalReadoutTime(), chartEl, bookEl: bookPanelEl, labelsEl: paneLabels,
+        readoutLabel: readoutTime === null ? null : displayTimes.barTime(readoutTime), timeZone: displayZone, chartEl, bookEl: bookPanelEl, labelsEl: paneLabels,
         symbol: symbolSel.value, exchange: exchange.charAt(0).toUpperCase() + exchange.slice(1),
         market: marketLabel(exchange, marketSel.value), timeframe: tfSel.value,
         aggregate: useAggregateMode(), now, grouping: appliedBookGrouping(),

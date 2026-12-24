@@ -135,7 +135,7 @@ function header(ctx, items, family, width, draw) {
     return y + line
 }
 
-export function composeScreenshot({ canvas, priceAxisWidth = 0, readoutTime = null, chartEl, bookEl, labelsEl, symbol, exchange, market, timeframe, aggregate, now, grouping }) {
+export function composeScreenshot({ canvas, priceAxisWidth = 0, readoutLabel = null, timeZone = "UTC", chartEl, bookEl, labelsEl, symbol, exchange, market, timeframe, aggregate, now, grouping }) {
     const port = scrollport(chartEl.parentElement)
     const chartRect = chartEl.getBoundingClientRect()
     const chartView = intersect(chartRect, port)
@@ -159,15 +159,15 @@ export function composeScreenshot({ canvas, priceAxisWidth = 0, readoutTime = nu
 
     const page = getComputedStyle(document.body)
     const text = page.color, muted = page.getPropertyValue("--muted").trim() || text
-    const utc = date => date.toISOString().slice(0, 19).replace("T", " ") + " UTC"
     const items = [
         { text: symbol, color: text, weight: 600 },
         { text: `${exchange} · ${market}`, color: text },
         { text: timeframe, color: text },
         { text: aggregate ? "Agg on · chart aggregates sources" : "Agg off", color: text },
-        { text: utc(now), color: muted },
+        { text: `Chart times: ${timeZone}`, color: text },
+        { text: `Captured ${now.toISOString().slice(0, 19).replace("T", " ")} UTC`, color: muted },
     ]
-    if (readoutTime !== null) items.push({ text: `Indicator readouts: historical bar ${utc(new Date(readoutTime * 1000))}`, color: text })
+    if (readoutLabel !== null) items.push({ text: `Indicator readouts: historical bar ${readoutLabel}`, color: text })
     if (showBook) {
         items.push({ text: `Book: single source${aggregate ? " (not aggregated)" : ""}`, color: muted })
         const boxes = [...bookEl.querySelectorAll("[data-plugin]")].filter(b => visible(intersect(b.getBoundingClientRect(), bookView)))

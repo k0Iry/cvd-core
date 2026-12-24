@@ -202,6 +202,12 @@ pub struct ContextSpec {
     /// it disabled with a reason and the configured value is kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub book_requires: BTreeMap<String, BTreeMap<String, Vec<BookMetaField>>>,
+    /// Opt-in incremental input (book descriptors only): after a successful
+    /// full `OP_BOOK` the host may send `OP_BOOK_UPDATE` with a
+    /// [`crate::book::BookDelta`], handled by [`crate::Indicator::book_update`].
+    /// Absent / false = full snapshots only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub book_delta: bool,
 }
 
 /// Instrument metadata a book plugin may opt into (`context.book`).
@@ -711,7 +717,8 @@ impl Output {
 
 impl Descriptor {
     /// Order-book descriptor: consumes [`InputField::OrderBook`] and is invoked
-    /// only with `OP_BOOK`, never with bar operations.
+    /// only with `OP_BOOK` (and `OP_BOOK_UPDATE` if it declares
+    /// `context.book_delta`), never with bar operations.
     pub fn is_book(&self) -> bool {
         self.inputs.contains(&InputField::OrderBook)
     }
@@ -779,6 +786,9 @@ impl Descriptor {
         bk.dedup();
         if bk.len() != self.context.book.len() || (!bk.is_empty() && !self.is_book()) {
             return Err(PluginError::new(codes::INCOMPATIBLE, "duplicate book metadata or book metadata on a bar descriptor"));
+        }
+        if self.context.book_delta && !self.is_book() {
+            return Err(PluginError::new(codes::INCOMPATIBLE, "book_delta requires the order_book input"));
         }
         let mut pkeys = std::collections::BTreeSet::new();
         for p in &self.params {

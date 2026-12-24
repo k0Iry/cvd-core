@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>CVD</title>
     <link rel="stylesheet" href="/css/app.css?v=local-wasm-27">
 
@@ -31,7 +31,7 @@
 <body>
 
     <div class="bar">
-        <div class="pill">Source: local axum</div>
+        <div id="page-source" class="pill">Source: local axum</div>
 
         <label for="exchange">Exchange</label>
         <select id="exchange">
@@ -61,10 +61,26 @@
             <option>1h</option>
         </select>
 
+        <button id="bar-more-btn" class="toolbar-btn bar-more-btn" type="button" popovertarget="bar-more" aria-label="More settings and status details" title="More settings and status details">
+            <svg class="bar-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h6M13 6h4M3 14h2M9 14h8"/><circle cx="11" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg>
+        </button>
+
         <span id="plugin-controls" class="plugin-controls"></span>
-        <label class="toggle-pill" title="Current active contract basket: Binance + new Coinbase DRB USDC; retired INTX history is not continuous. Spot aggregates separately."><input id="toggle-agg" type="checkbox"> Agg</label>
+        <!-- One set of settings: inline on wide screens (display: contents), a
+             native popover behind the More button on small ones. -->
+        <div id="bar-more" class="bar-more" popover role="group" aria-label="View settings">
+            <label class="toggle-pill" title="Current active contract basket: Binance + new Coinbase DRB USDC; retired INTX history is not continuous. Spot aggregates separately."><input id="toggle-agg" type="checkbox"> Agg</label>
+            <span class="tz-field">
+                <label for="display-tz">Time zone</label>
+                <select id="display-tz">
+                    <option value="local" selected>Local</option>
+                    <option value="utc">UTC</option>
+                </select>
+            </span>
+            <dl id="bar-details" class="bar-details"></dl>
+        </div>
         <span class="split-btn" role="group" aria-label="Screenshot">
-            <button id="screenshot-btn" class="toolbar-btn" type="button" title="Download a PNG screenshot">Screenshot</button>
+            <button id="screenshot-btn" class="toolbar-btn" type="button" title="Download a PNG screenshot"><svg class="bar-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h3l1.5-2h5L14 6h3v10H3z"/><circle cx="10" cy="11" r="3"/></svg><span class="btn-text">Screenshot</span></button>
             <button id="screenshot-toggle" class="toolbar-btn" type="button" aria-label="Screenshot options" aria-expanded="false" aria-controls="screenshot-menu" title="Screenshot options"><span class="split-caret" aria-hidden="true"></span></button>
         </span>
 
@@ -90,6 +106,7 @@
                 <div class="pane-label" data-pane="price">Price</div>
             </div>
         </div>
+        <button id="book-toggle" class="book-toggle" type="button" aria-label="Order book" aria-expanded="true" aria-controls="book-panel"><span class="split-caret" aria-hidden="true"></span></button>
         <aside id="book-panel" class="book-panel" aria-label="Order book" hidden></aside>
     </div>
 
@@ -102,6 +119,7 @@
     </div>
 
     <script type="module" src="/js/app.js?v=local-wasm-27"></script>
+    <script defer src="/js/mobile.js?v=local-wasm-27"></script>
 </body>
 
 </html>

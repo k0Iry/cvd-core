@@ -5,14 +5,14 @@
 //! * [`abi`] — wire constants (statuses, operation codes).
 //! * [`model`] — typed descriptors, canonical input bars and outputs.
 //! * [`author`] — bar runtime (history/live windows, output validation).
-//! * [`book`] — order-book snapshot/price-level contract.
+//! * [`book`] — order-book snapshot/delta/price-level contract.
 //! * [`wasm`] — the shared `cvd-wasm` v1 runtime for every domain.
 //!
 //! See `docs/plugin-api-v1.md` for the normative contract.
 
 pub mod abi;
 pub mod author;
-/// Live order-book plugin contract (`OP_BOOK`).
+/// Live order-book plugin contract (`OP_BOOK`, opt-in `OP_BOOK_UPDATE`).
 pub mod book;
 pub mod model;
 pub mod plugin;
@@ -20,7 +20,7 @@ pub mod plugin;
 pub mod wasm;
 
 pub use author::{ComputeContext, ComputePhase, SeriesSet};
-pub use book::{BookSnapshot, PriceLevelRow, PriceLevels};
+pub use book::{BookDelta, BookSnapshot, PriceLevelRow, PriceLevels};
 pub use model::*;
 pub use plugin::{Bars, BarsInput, Book, Domain, Indicator};
 

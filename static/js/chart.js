@@ -505,7 +505,7 @@ export function candlePoint(bar, previousBar, aggregate) {
 // Display-only bar labels. Canonical Bar.time is the inclusive bucket END
 // second ((id+1)*tf-1); charts label a bar by its interval START instead.
 // Stored/series times are never changed: only LWC tick/crosshair text.
-// Convention: UTC, matching LWC's default for UTCTimestamp values.
+// Default zone: UTC, matching LWC's default for UTCTimestamp values.
 export const TF_SECONDS = Object.freeze({ "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600 })
 
 export function barOpenTime(time, tf) {
@@ -517,27 +517,77 @@ export function barOpenTime(time, tf) {
 const pad = n => String(n).padStart(2, "0")
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-function hm(sec, seconds) {
-    const d = new Date(sec * 1000)
-    const base = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`
-    return seconds ? `${base}:${pad(d.getUTCSeconds())}` : base
+// Wall-clock fields of a Unix second in an IANA zone, DST included. One
+// cached Intl formatter per zone; UTC needs none.
+const zoneFormats = new Map()
+function zoned(sec, timeZone) {
+    const date = new Date(sec * 1000)
+    if (timeZone === "UTC") return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(),
+        hour: date.getUTCHours(), minute: date.getUTCMinutes(), second: date.getUTCSeconds(), offset: "UTC" }
+    let format = zoneFormats.get(timeZone)
+    if (!format) zoneFormats.set(timeZone, format = new Intl.DateTimeFormat("en-GB", { timeZone, hourCycle: "h23", year: "numeric", month: "numeric",
+        day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", timeZoneName: "shortOffset" }))
+    const fields = {}
+    for (const { type, value } of format.formatToParts(date)) fields[type === "timeZoneName" ? "offset" : type] = type === "timeZoneName" ? value : Number(value)
+    return fields
+}
+const hm = z => `${pad(z.hour)}:${pad(z.minute)}`
+const hms = z => `${hm(z)}:${pad(z.second)}`
+const ymd = z => `${z.year}-${pad(z.month)}-${pad(z.day)}`
+const dayMonth = z => `${z.day} ${MONTHS[z.month - 1]}`
+
+// Display preference ("local" | "utc") -> IANA zone, with UTC aliases folded.
+export function displayTimeZone(preference) {
+    const zone = preference === "utc" ? "UTC" : new Intl.DateTimeFormat().resolvedOptions().timeZone
+    return !zone || /^(?:Etc\/)?(?:UTC|UCT|GMT|Universal|Zulu)$/.test(zone) ? "UTC" : zone
 }
 
-// getTf() is read on every call, so timeframe switches never use a stale tf.
-// Date-level tick types (Year/Month/DayOfMonth) return null -> LWC default.
-export function createTimeLabelFormatters(getTf) {
+// getTf() and getTimeZone() are read on every call, so switches never use a
+// stale value. In UTC, date-level tick types (Year/Month/DayOfMonth) return
+// null -> LWC default. LWC places those ticks at UTC midnight, so other zones
+// label them with the bar's own local date, and mark local midnight as a date.
+export function createTimeLabelFormatters(getTf, getTimeZone = () => "UTC") {
     return {
         tickMarkFormatter(time, tickMarkType) {
             if (typeof time !== "number") return null
-            if (tickMarkType === 3) return hm(barOpenTime(time, getTf()), false)
-            if (tickMarkType === 4) return hm(barOpenTime(time, getTf()), true)
-            return null
+            const timeZone = getTimeZone(), local = timeZone !== "UTC"
+            const isTime = tickMarkType === 3 || tickMarkType === 4
+            if (!isTime && !local) return null
+            const z = zoned(barOpenTime(time, getTf()), timeZone)
+            const midnight = z.hour === 0 && z.minute === 0 && z.second === 0
+            if (isTime) return local && midnight ? dayMonth(z) : tickMarkType === 4 ? hms(z) : hm(z)
+            if (tickMarkType === 0 && z.month === 1) return String(z.year)
+            // At most 8 characters, the width LWC reserves per label.
+            return tickMarkType === 2 && !midnight ? `${z.day} ${hm(z)}` : dayMonth(z)
         },
         timeFormatter(time) {
             if (typeof time !== "number") return String(time)
-            const open = barOpenTime(time, getTf())
-            const d = new Date(open * 1000)
-            return `${pad(d.getUTCDate())} ${MONTHS[d.getUTCMonth()]} '${pad(d.getUTCFullYear() % 100)}   ${hm(open, false)}`
+            const timeZone = getTimeZone(), z = zoned(barOpenTime(time, getTf()), timeZone)
+            // The offset tells the repeated autumn DST hour apart.
+            return `${pad(z.day)} ${MONTHS[z.month - 1]} '${pad(z.year % 100)}   ${hm(z)}${timeZone === "UTC" ? "" : ` ${z.offset}`}`
+        },
+    }
+}
+
+// Instants (ms) and bar times (canonical end second -> bar open) for the
+// quality, source-status and screenshot text, in the chart's display zone.
+export function createDisplayTimes(getTf, getTimeZone) {
+    const valid = ms => Number.isFinite(ms) && ms > 0 && ms <= 8.64e15
+    return {
+        stamp(ms) {
+            if (!valid(ms)) return "unknown"
+            const z = zoned(ms / 1000, getTimeZone())
+            return `${ymd(z)} ${hms(z)} ${z.offset}`
+        },
+        clock(ms) {
+            if (!valid(ms)) return null
+            const timeZone = getTimeZone()
+            return hm(zoned(ms / 1000, timeZone)) + (timeZone === "UTC" ? "Z" : "")
+        },
+        barTime(time) {
+            if (!valid(time * 1000)) return "unknown"
+            const z = zoned(barOpenTime(time, getTf()), getTimeZone())
+            return `${ymd(z)} ${hm(z)} ${z.offset}`
         },
     }
 }
@@ -653,7 +703,9 @@ const stamp = ms => Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? new Date(ms
 // exchange/market/symbol match only; missing/failed/odd evidence never reads live.
 const SOURCE_LIVE_MS = 90_000;
 const clock = ms => Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? new Date(ms).toISOString().slice(11, 16) + 'Z' : null;
-export function sourceStatusDisplay(health, scope, now = Date.now(), failure = null) {
+// Raw UTC/epoch text for callers without a display zone (see createDisplayTimes).
+const RAW_TIMES = { stamp, clock, barTime: time => time ?? 'unknown' };
+export function sourceStatusDisplay(health, scope, now = Date.now(), failure = null, { stamp, clock } = RAW_TIMES) {
     const unknown = why => ({ label: 'Source status unknown', state: 'attention', tooltip: `${why} Not treated as live.` });
     if (failure) return unknown(`Health check failed (${String(failure).slice(0, 120)}).`);
     if (!health || !Array.isArray(health.sources)) return unknown('No health evidence.');
@@ -680,7 +732,7 @@ export function sourceStatusDisplay(health, scope, now = Date.now(), failure = n
         tooltip: `${name}: live, but last trade ${stamp(processed)} is older than ${SOURCE_LIVE_MS / 1000}s.` };
     return { label: 'Source live', state: 'quiet', tooltip: `${name}: live; last trade ${stamp(processed)}.` };
 }
-export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, scope = null) {
+export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, scope = null, { stamp, barTime } = RAW_TIMES) {
     // Only a matching source row may describe a selected venue. Aggregate
     // participation counts never attest selected-feed completeness.
     const q = bar?.quality;
@@ -698,9 +750,9 @@ export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, 
         const recovering = ['starting', 'recovering', 'needs_backfill', 'unavailable'].includes(source.recovery);
         const label = missing ? 'Source missing' : recovering ? 'Source recovering' : source.recovery !== 'live' ? 'Source unknown' : 'Source ·';
         return { label: stale ? (label === 'Source ·' ? 'Source stale' : `${label} · stale`) : label,
-            tooltip: `${prefix}${source.exchange} ${source.market}: ${source.contribution || 'unknown'}, recovery ${source.recovery || 'unknown'}; bar ${source.bar_time ?? 'unknown'}, last trade ${stamp(source.last_trade_ms)}. Inputs observed ${stamp(q.observed_at_ms)}; status observed ${stamp(q.status_observed_at_ms)}. Aggregate delivery observation only, not proof of selected-feed completeness; ${q.bar_state === 'elapsed' ? 'elapsed is not final' : 'bar forming'}.` };
+            tooltip: `${prefix}${source.exchange} ${source.market}: ${source.contribution || 'unknown'}, recovery ${source.recovery || 'unknown'}; bar ${barTime(source.bar_time)}, last trade ${stamp(source.last_trade_ms)}. Inputs observed ${stamp(q.observed_at_ms)}; status observed ${stamp(q.status_observed_at_ms)}. Aggregate delivery observation only, not proof of selected-feed completeness; ${q.bar_state === 'elapsed' ? 'elapsed is not final' : 'bar forming'}.` };
     }
-    const sources = entries.map(s => `${s.exchange || '?'} ${s.market || '?'}: ${s.contribution || 'unknown'}, recovery ${s.recovery || 'unknown'} (bar ${s.bar_time ?? 'unknown'}, last trade ${stamp(s.last_trade_ms)})`);
+    const sources = entries.map(s => `${s.exchange || '?'} ${s.market || '?'}: ${s.contribution || 'unknown'}, recovery ${s.recovery || 'unknown'} (bar ${barTime(s.bar_time)}, last trade ${stamp(s.last_trade_ms)})`);
     const missing = entries.some(s => s.contribution === 'missing' || s.contribution === 'carried');
     const recovery = entries.some(s => ['starting', 'recovering', 'needs_backfill', 'unavailable'].includes(s.recovery));
     const unknownRecovery = entries.length !== q.sources.length || entries.some(s => !['starting','live','recovering','needs_backfill','unavailable'].includes(s.recovery));

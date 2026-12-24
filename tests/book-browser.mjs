@@ -15,6 +15,8 @@
 //   CVD_LEGACY_WASM_DIR dir with caller-supplied bar plugins cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm
 //                       (any WASM v1 build; the env name is historical)
 //   CVD_BOOK_SHOTS    dir for screenshots
+//   CVD_EXPECT_BOOK_DELTA=1  additionally require incremental book input
+//                     (op 5) from an opted-in plugin; unset = legacy suite
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -26,6 +28,7 @@ const STATIC = process.env.CVD_SERVED_STATIC_DIR
 const BOOK = process.env.CVD_BOOK_WASM
 const LEGACY = process.env.CVD_LEGACY_WASM_DIR
 const SHOTS = process.env.CVD_BOOK_SHOTS
+const DELTA = process.env.CVD_EXPECT_BOOK_DELTA === '1'
 const CHROMIUM = process.env.CVD_CHROMIUM || '/usr/bin/chromium'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const checks = []
@@ -62,6 +65,69 @@ function expectedRows(mid, tick, levels, overrides) {
 }
 const q3 = v => v === '' ? '' : (v >= 1 ? fmt(v, 3) : fmt(v, 4))
 
+// CVD_EXPECT_BOOK_DELTA=1: observes the REAL Worker traffic (op 4 full book,
+// op 5 patch) and its replies. Installed before any page script. A subclass, so
+// its reply listener precedes the bridge's onmessage: the next compute may be
+// posted from a microtask of that handler. `basis` is the last book this Worker
+// answered successfully; any error or termination clears it.
+const BOOK_CAPTURE = `(() => {
+  const cap = globalThis.__bookCap = { log: [], violations: [], hold: false, held: [], release() { cap.hold = false; for (const f of cap.held.splice(0)) f() } }
+  let workers = 0
+  const ordered = (l, s) => l.every((x, i) => i === 0 || s * x[0] > s * l[i - 1][0])
+  globalThis.Worker = class extends globalThis.Worker {
+    constructor(...a) {
+      super(...a)
+      const st = this.__book = { worker: ++workers, basis: null, open: new Map() }
+      this.addEventListener('message', ev => {
+        const e = st.open.get(ev.data?.id)
+        if (!e) return
+        st.open.delete(ev.data.id)
+        e.state = ev.data.type === 'result' ? 'ok' : 'error'
+        e.ms = performance.now() - e.t0
+        if (document.hidden) e.hidden = true
+        st.basis = e.state === 'ok' ? { key: e.key, seq: e.seq } : null
+      })
+    }
+    postMessage(m, ...rest) {
+      if (m?.type !== 'compute' || (m.op !== 4 && m.op !== 5)) return super.postMessage(m, ...rest)
+      const st = this.__book, b = JSON.parse(m.body), src = [b.source.exchange, b.source.market, b.source.symbol].join('/')
+      const e = { n: cap.log.length, worker: st.worker, op: m.op, source: src, generation: b.generation, seq: b.seq, base: b.base_seq ?? null, bytes: m.body.length,
+        levels: [b.bids.length, b.asks.length], patch: m.op === 5 && b.bids.length + b.asks.length <= 16 ? [b.bids, b.asks] : null,
+        key: JSON.stringify([src, b.base, b.quote, b.generation, b.tick_size ?? null]), state: 'open', hidden: document.hidden, held: cap.hold, t0: performance.now(), ms: null }
+      const bad = why => cap.violations.push({ n: e.n, why, op: e.op, seq: e.seq, base: e.base, basis: st.basis?.seq ?? null })
+      if (!ordered(b.bids, -1) || !ordered(b.asks, 1)) bad('order')
+      if (m.op === 4 && e.base !== null) bad('full_with_base')
+      if (m.op === 5) {
+        if (!st.basis) bad('no_basis')
+        else if (st.basis.key !== e.key) bad('identity')
+        else if (st.basis.seq !== e.base || !(e.seq > e.base)) bad('base_seq')
+      }
+      cap.log.push(e); st.open.set(m.id, e)
+      if (cap.hold) { cap.held.push(() => super.postMessage(m, ...rest)); return }
+      return super.postMessage(m, ...rest)
+    }
+    terminate() { for (const e of this.__book.open.values()) e.state = 'cancelled'; this.__book.open.clear(); this.__book.basis = null; return super.terminate() }
+  }
+})()`
+const bookLog = () => evaluate('window.__bookCap.log')
+const brief = es => JSON.stringify(es.map(e => e && [e.worker, e.op, e.source, e.generation, e.base, e.seq, e.bytes, e.levels, e.state, e.hidden, e.patch]))
+// First book compute matching `pred` is a completed, visible full input.
+async function checkFirstFull(name, pred) {
+  const e = (await bookLog()).find(pred)
+  check(name, e?.op === 4 && e.state === 'ok' && !e.hidden && e.levels[0] > 0 && e.levels[1] > 0, brief([e]))
+}
+// Whole-document audit. Only visible, successfully answered work is measured;
+// cancelled, failed, unanswered and hidden work is reported separately.
+async function auditDelta(name) {
+  const log = await bookLog(), violations = await evaluate('window.__bookCap.violations')
+  const span = v => { const x = v.slice().sort((a, b) => a - b); return x.length ? { min: +x[0].toFixed(1), med: +x[x.length >> 1].toFixed(1), max: +x.at(-1).toFixed(1) } : null }
+  const good = op => log.filter(e => e.op === op && e.state === 'ok' && !e.hidden)
+  const stats = op => { const g = good(op); return { posted: log.filter(e => e.op === op).length, answered: g.length, bodyBytes: span(g.map(e => e.bytes)), replyMs: span(g.filter(e => !e.held).map(e => e.ms)) } }
+  const count = f => log.filter(f).length
+  console.log(`METRIC ${name} ${JSON.stringify({ op4: stats(4), op5: stats(5), cancelled: count(e => e.state === 'cancelled'), errors: count(e => e.state === 'error'), open: count(e => e.state === 'open'), hidden: count(e => e.hidden), violations: violations.length })}`)
+  check(name, violations.length === 0 && good(4).length > 0 && good(5).length > 0 && count(e => e.hidden) === 0 && count(e => e.op === 5 && e.state === 'error') === 0, JSON.stringify(violations.slice(0, 5)))
+}
+
 try {
   if (!DIR || !STATIC || !BOOK) throw new Error('CVD_SERVED_CHAIN_DIR, CVD_SERVED_STATIC_DIR, CVD_BOOK_WASM required')
   for (let i = 0; i < 600 && !info; i++) { try { info = JSON.parse(fs.readFileSync(path.join(DIR, 'port'), 'utf8')) } catch { await sleep(200) } }
@@ -94,6 +160,7 @@ try {
     if (m.method === 'Network.webSocketCreated') sockets.push(m.params.url) })
   await call('Runtime.enable'); await call('Network.enable'); await call('DOM.enable'); await call('Page.enable')
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+  if (DELTA) await call('Page.addScriptToEvaluateOnNewDocument', { source: BOOK_CAPTURE })
   await call('Page.navigate', { url: `${BASE}/?exchange=binance&market=usdm&symbol=BTC&tf=1m` })
   await waitFor(`!!window.__cvdLocal && !!window.__cvdLocal.host() && !!window.__cvdLocal.book()`, 30000)
   const L = 'window.__cvdLocal'
@@ -232,6 +299,7 @@ try {
   check('import_orderbook_plugin', await importFile(BOOK))
   const desc = await evaluate(`${L}.records().get('orderbook')?.descriptor`)
   check('orderbook_descriptor_book_input', desc?.inputs?.[0] === 'order_book' && desc?.outputs?.[0]?.type === 'price_levels', JSON.stringify(desc))
+  if (DELTA) check('delta_descriptor_opt_in', desc?.context?.book_delta === true, JSON.stringify(desc?.context))
   check('orderbook_not_a_bar_series_plugin', !(await evaluate(`${L}.compute().running?.() ?? []`)).includes('orderbook'))
 
   if (!real) {
@@ -343,6 +411,46 @@ try {
       check('lifecycle_bars_driver_resumed_healthy', late.bars === false && (!LEGACY || await evaluate(valuesReady)), String(late.bars))
       await evaluate(`(delete ${H}.compute, true)`)
     }
+    // V. Incremental book input over the scripted feed (same Worker as U's return).
+    if (DELTA) {
+      let log = await bookLog()
+      const cut = log.findLastIndex(e => e.state === 'cancelled'), back = log[cut + 1]
+      check('delta_hidden_return_new_worker_full', cut >= 0 && back?.op === 4 && back.state === 'ok' && !back.hidden && back.worker !== log[cut].worker, brief([log[cut], back]))
+      const over = [['b', 29999.9, 9.999], ['a', 30000.2, 0]]
+      const rowsNow = () => expectedRows(30000, 0.1, 200, over).map(r => [q3(r[0]), r[1], q3(r[2])])
+      const diff = async (b, a) => { await mailbox({ op: 'event', sym: 'BTCUSDT', U: btcU + 1, u: btcU + 1, pu: btcU, b, a }); return ++btcU }
+      const shown = u => waitFor(`${B}.state().plugins[0].seq === ${u}`, 4000).catch(() => {})
+      const since = async n => (await bookLog()).slice(n)
+      const isPatch = (e, base, seq, patch) => e?.op === 5 && e.base === base && e.seq === seq && e.state === 'ok' && !e.hidden && JSON.stringify(e.patch) === JSON.stringify(patch)
+      const full = log.findLast(e => e.op === 4 && e.state === 'ok' && !e.hidden)
+      // One frame per compute: unchanged book, then replace + delete.
+      let mark = log.length
+      const u0 = btcU, u1 = await diff([], []); await shown(u1)
+      const u2 = await diff([['29999.80', '3.25'], ['29999.70', '0']], [['30000.30', '4.5']]); await shown(u2)
+      over.push(['b', 29999.8, 3.25], ['b', 29999.7, 0], ['a', 30000.3, 4.5])
+      log = await since(mark); d = await dom()
+      check('delta_sequential_patches_exact', log.length === 2 && isPatch(log[0], u0, u1, [[], []]) && isPatch(log[1], u1, u2, [[[29999.8, 3.25], [29999.7, 0]], [[30000.3, 4.5]]]), brief(log))
+      check('delta_same_worker_smaller_than_full', !!full && log.length > 0 && log.every(e => e.worker === full.worker && e.generation === full.generation && e.bytes < full.bytes), brief([full, ...log]))
+      check('delta_sequential_rows_exact', JSON.stringify(d.rows) === JSON.stringify(rowsNow()), JSON.stringify(d.rows.slice(17, 25)))
+      // Busy: the first compute is held at the Worker boundary (well inside the
+      // host deadline) while two more frames arrive. The middle frame is never
+      // computed; the last is one patch against the first, carrying both changes.
+      mark += log.length
+      let h1, h2, h3
+      await evaluate('(window.__bookCap.hold = true)')
+      try {
+        h1 = await diff([['29999.60', '7.75']], []); await waitFor('window.__bookCap.held.length === 1', 1200).catch(() => {})
+        h2 = await diff([['29999.50', '0']], [['30000.40', '9']]); await waitFor(`${B}.state().seq === ${h2}`, 1200).catch(() => {})
+        h3 = await diff([['29999.60', '0'], ['29999.50', '0.625']], []); await waitFor(`${B}.state().seq === ${h3}`, 1200).catch(() => {})
+        const busy = await evaluate(`({ held: window.__bookCap.held.length, posted: window.__bookCap.log.length, seq: ${B}.state().seq })`)
+        check('delta_busy_two_frames_queued', busy.held === 1 && busy.posted === mark + 1 && busy.seq === h3, JSON.stringify({ busy, mark, h3 }))
+      } finally { await evaluate('(window.__bookCap.release(), true)') }
+      await shown(h3)
+      over.push(['b', 29999.6, 0], ['b', 29999.5, 0.625], ['a', 30000.4, 9])
+      log = await since(mark); d = await dom()
+      check('delta_coalesced_patch_from_accepted_base', log.length === 2 && isPatch(log[0], u2, h1, [[[29999.6, 7.75]], []]) && isPatch(log[1], h1, h3, [[[29999.6, 0], [29999.5, 0.625]], [[30000.4, 9]]]), brief(log))
+      check('delta_coalesced_rows_exact', JSON.stringify(d.rows) === JSON.stringify(rowsNow()), JSON.stringify(d.rows.slice(17, 25)))
+    }
     // C. pu gap => server withdraws (stale), resyncs with a new generation.
     await mailbox({ op: 'event', sym: 'BTCUSDT', U: btcU + 1, u: btcU + 5, pu: btcU, b: [['29999.80', '1.25']], a: [] })
     await waitFor(`${B}.state().seq === ${btcU + 5}`, 10000)
@@ -359,6 +467,7 @@ try {
     d = await dom()
     want = expectedRows(30010, 0.1, 200, []).map(r => [q3(r[0]), r[1], q3(r[2])])
     check('resync_new_generation_exact_rows', JSON.stringify(d.rows) === JSON.stringify(want), JSON.stringify(d.rows.slice(0, 3)))
+    if (DELTA) { const g = (await bookState()).generation; await checkFirstFull('delta_new_generation_full', e => e.source === 'binance/usdm/BTC' && e.generation === g) }
     // D. silent exchange feed => stale (server timer), withdrawn.
     await waitFor(`/stale \\(stale_feed\\)/.test(document.querySelector('#book-panel .book-status')?.textContent ?? '')`, 12000)
     check('silent_feed_stale_withdrawn', (await dom()).rows.length === 0)
@@ -399,6 +508,7 @@ try {
     d = await dom()
     want = expectedRows(2000, 0.01, 1000, []).map(r => [q3(r[0]), r[1], q3(r[2])])
     check('eth_rows_exact_and_distinct', JSON.stringify(d.rows) === JSON.stringify(want) && /ETHUSDT/.test(d.venue) && /qty ETH/.test(d.title), JSON.stringify(d.rows.slice(0, 3)))
+    if (DELTA) await checkFirstFull('delta_new_source_full', e => e.source === 'binance/usdm/ETH')
     // Keep the scripted ETH feed alive (empty diffs continue the pu chain) while
     // parameters/layout are exercised; results must stay admitted, not aged out.
     let ethU = 501, pumping = true
@@ -1006,6 +1116,7 @@ try {
     await waitFor(`${B}.state().status.state === 'live' && ${B}.state().plugins[0]?.rows === 14`, 15000)
     const clicksBefore = toggleClicks
     await mailbox({ op: 'snapshot', sym: 'BTCUSDT', id: 4000, mid: 30030, tick: 0.1, levels: 200 })
+    if (DELTA) await auditDelta('delta_replay_chain')
     const sockR1 = sockets.length
     await reopen()
     const rec1 = await evaluate(`(() => { const r = ${L}.records().get('orderbook'); return { enabled: r?.enabled, params: r?.params } })()`)
@@ -1013,6 +1124,7 @@ try {
     await waitFor(`${B}.state().status.state === 'live' && ${B}.state().plugins[0]?.rows === 14 && ${B}.state().plugins[0].state === 'ready'`, 20000)
     d = await dom()
     check('reload_enabled_restores_params_and_computes_without_reenable', toggleClicks === clicksBefore && rec1.enabled === true && rec1.params?.rows === 7 && d.rows.length === 14 && /30,030\.1|30,029\.9/.test(JSON.stringify(d.rows)) && sockets.slice(sockR1).some(u => u.includes('/book')), JSON.stringify({ rec1, n: d.rows.length }))
+    if (DELTA) await checkFirstFull('delta_reload_full', () => true)
     // R2. disabled, then reload: stays disabled, no book socket/Worker/demand.
     await toggle('orderbook', false); await closeMenu(); await sleep(500)
     const sockR2 = sockets.length
@@ -1055,6 +1167,7 @@ try {
     console.log(`NOTE real spot input=${JSON.stringify(sli)}`)
     check('real_spot_btc_live_deep_input', /Binance spot BTCUSDT/.test(d.venue) && sli?.bids === 5000 && sli?.asks === 5000, JSON.stringify([d.venue, sli]))
     await shot('book-real-spot-btc.png')
+    if (DELTA) await auditDelta('delta_real_chain')
     await toggle('orderbook', false)
     await sleep(500)
     const st = await mailbox({ op: 'state' })

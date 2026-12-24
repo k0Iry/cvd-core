@@ -253,12 +253,12 @@ export class WasmPluginHost {
         return { generation: rec.generation, descriptor: m.descriptor }
     }
 
-    /** op: 1 history, 2 live_init, 3 live_update, 4 book (order_book plugins only); body: request JSON string. One request in flight per instance (else `busy`). Resolves to validated Output JSON text. */
+    /** op: 1 history, 2 live_init, 3 live_update, 4 book (order_book plugins only), 5 book_update (order_book plugins with context.book_delta, after a successful 4/5); body: request JSON string. One request in flight per instance (else `busy`). Resolves to validated Output JSON text. */
     async compute(instance, scopeKey, revision, op, body) {
         const rec = this.instances.get(instance)
         if (!rec) throw codeError("stale", "instance is not running")
         if (typeof scopeKey !== "string" || scopeKey.startsWith("__") || !Number.isSafeInteger(revision) || revision < 0) throw codeError("invalid_input", "bad scope/revision")
-        if (![1, 2, 3, 4].includes(op)) throw codeError("invalid_input", "unknown operation")
+        if (![1, 2, 3, 4, 5].includes(op)) throw codeError("invalid_input", "unknown operation")
         boundedText(body, CAPS.MAX_INPUT_BYTES, "body")
         const m = await this._send(rec, instance, { type: "compute", body }, scopeKey, revision, op, this.limits.compute_ms)
         return m.output

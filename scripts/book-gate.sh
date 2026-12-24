@@ -7,6 +7,8 @@
 # Optional:
 #   CVD_LEGACY_WASM_DIR  dir with released cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm
 #   CVD_CHROMIUM         browser binary (default /usr/bin/chromium)
+#   CVD_EXPECT_BOOK_DELTA  0|1 (default 0); 1 needs replay mode and requires the
+#                        browser's PASS delta_replay_chain marker
 # Builds cvd_browser_host.wasm + cvd_browser_coordinator.wasm from THIS checkout
 # into OUT/target, assembles the static tree, starts a disposable unix-socket
 # PostgreSQL under a fresh mktemp dir, runs the production app_router
@@ -23,8 +25,11 @@ BOOK=${CVD_BOOK_WASM:?CVD_BOOK_WASM required}
 PB=${CVD_PG_BIN:?CVD_PG_BIN required}
 LEGACY=${CVD_LEGACY_WASM_DIR:-}
 CHROME=${CVD_CHROMIUM:-/usr/bin/chromium}
+DELTA=${CVD_EXPECT_BOOK_DELTA:-0}
 fail() { echo "FAIL $*" >&2; exit 1; }
 magic() { head -c 4 "$1" | od -An -tx1 | grep -q '00 61 73 6d'; }
+case "$DELTA" in 0|1) ;; *) fail "CVD_EXPECT_BOOK_DELTA must be 0|1";; esac
+[ "$DELTA" = 0 ] || [ "$MODE" = replay ] || fail "CVD_EXPECT_BOOK_DELTA=1 requires replay mode"
 # Stage 0: explicit inputs exist and are what they claim (identity recorded).
 [ -s "$BOOK" ] && magic "$BOOK" || fail "CVD_BOOK_WASM is not a wasm file: $BOOK"
 for b in initdb postgres pg_ctl; do [ -x "$PB/$b" ] || fail "missing $PB/$b"; done
@@ -81,10 +86,11 @@ done
 echo "served bytes OK (cache token $V)" | tee -a "$OUT/served-assets.log"
 echo "== stage browser"
 CVD_SERVED_CHAIN_DIR=$M CVD_SERVED_STATIC_DIR=$S/static CVD_BOOK_WASM=$BOOK CVD_LEGACY_WASM_DIR=$LEGACY CVD_CHROMIUM=$CHROME \
-  CVD_BOOK_SHOTS=$OUT/shots timeout 600 node tests/book-browser.mjs > "$OUT/browser-$MODE.log" 2>&1
+  CVD_EXPECT_BOOK_DELTA=$DELTA CVD_BOOK_SHOTS=$OUT/shots timeout 600 node tests/book-browser.mjs > "$OUT/browser-$MODE.log" 2>&1
 BRC=$?; echo "browser rc=$BRC" | tee -a "$OUT/browser-$MODE.log"
 grep -E '^(PASS|FAIL)' "$OUT/browser-$MODE.log" | sort | uniq -c | awk '{print $2}' | sort | uniq -c
 [ "$BRC" -eq 0 ] || exit 1
 ! grep -q '^FAIL' "$OUT/browser-$MODE.log" || exit 1
+[ "$DELTA" = 0 ] || grep -q '^PASS delta_replay_chain' "$OUT/browser-$MODE.log" || fail "missing PASS delta_replay_chain marker"
 echo "BOOK GATE PASS ($MODE)"
 exit 0

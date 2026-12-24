@@ -17,6 +17,11 @@
 //!   computed from; newer raw frames never refresh it. Beyond
 //!   `MAX_RESULT_AGE_MS` the view is `stale`; a newer frame awaiting compute
 //!   shows `updating`.
+//! - An action carries `base_token` only when the plugin's accepted result is
+//!   also the last compute its current Worker finished, on the same basis and
+//!   generation: the adapter may then send a delta from that result's frame.
+//!   Anything that leaves the Worker's own basis unknown (reload, any error,
+//!   supersede, fenced completion) omits it until a full compute is accepted.
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -70,6 +75,9 @@ struct Plugin {
     in_flight: Option<(u64, Meta)>,
     pending: bool,
     accepted: Option<(u64, Meta)>,
+    /// `accepted` is also the current Worker's last completed compute (it can
+    /// stay displayed after this is lost, e.g. across a reload).
+    base_ok: bool,
     fault: Option<Fault>,
 }
 
@@ -141,7 +149,11 @@ impl BookSched {
         let t = self.next_token;
         p.in_flight = Some((t, latest));
         p.pending = false;
-        Some(json!({ "plugin": id, "token": t, "generation": latest.generation, "seq": latest.seq }))
+        let mut action = json!({ "plugin": id, "token": t, "generation": latest.generation, "seq": latest.seq });
+        if let Some((base, _)) = p.accepted.filter(|(_, a)| p.base_ok && a.basis == latest.basis && a.generation == latest.generation) {
+            action["base_token"] = json!(base);
+        }
+        Some(action)
     }
 
     fn withdraw(&mut self) {
@@ -221,6 +233,7 @@ impl BookSched {
                 }
                 p.in_flight = None;
                 p.pending = false;
+                p.base_ok = false; // new Worker: no retained book
                 if v.get("ok").and_then(Value::as_bool) == Some(false) {
                     p.ready = false;
                     let code = v.get("error").and_then(Value::as_str).unwrap_or("load_failed").to_string();
@@ -281,6 +294,8 @@ impl BookSched {
                 };
                 let _ = t;
                 p.in_flight = None;
+                // Only an admitted success re-establishes a common base.
+                p.base_ok = false;
                 let met = p.requires.iter().all(|r| self.latest_meta.contains(r));
                 let current = m.basis == basis && self.latest.is_some_and(|l| l.generation == m.generation) && met;
                 let admit = match err {
@@ -300,6 +315,7 @@ impl BookSched {
                             false
                         } else {
                             p.accepted = Some((token, m));
+                            p.base_ok = true;
                             p.fault = None;
                             true
                         }

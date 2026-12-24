@@ -31,6 +31,9 @@ The SDK enables `serde_json/float_roundtrip` for bit-exact finite `f64` values.
 * `context.bars` (optionally per timeframe `1m 5m 15m 30m 1h`) is the bounded
   warm-up the host supplies **before** the first requested output bar. Max 8192.
   Required context comes from this declaration, never from host constants.
+* `context.book_delta: bool` (default `false`, omitted when false; book
+  descriptors only) — opts in to
+  [incremental book updates](plugin-wasm-v1.md#incremental-book-updates-op-5-optional).
 * Output kinds: `line`, `histogram`, `dual_range` (upper/lower band),
   `segmented_lines` (`layers` 1..=32 independent horizontal step lines; `null`
   breaks a segment; `tail_marker` asks the renderer to label the last value).
@@ -112,7 +115,8 @@ impl Indicator for MyType {
 export_indicator!(Bars: MyType);
 ```
 
-A `Book` indicator's `compute` takes `&BookSnapshot` and returns `PriceLevels`.
+A `Book` indicator's `compute` takes `&BookSnapshot` and returns `PriceLevels`
+(see [Book indicators](#book-indicators)).
 The macro emits the [WASM ABI](plugin-wasm-v1.md) exports on `wasm32` only;
 there is no native C ABI. Native tests drive `author::Instance` or
 `wasm::WasmGlue` directly. A module's descriptor must match its `Domain`
@@ -123,3 +127,88 @@ Source written against an earlier SDK (the former `BookIndicator` trait and
 legacy macros) must migrate to this trait and rebuild to use the current SDK.
 The WASM v1 binary ABI is unchanged, so the host does not deliberately reject
 previously built modules; they are simply not a supported or tested target.
+
+### Book indicators
+
+A `Book` indicator needs only `compute`, which receives the full book on every
+call. This remains fully supported:
+
+```rust
+use cvd_indicator_sdk::*;
+
+const DEPTH: usize = 20;
+
+/// Best `DEPTH` levels per side, highest price first.
+fn top_rows(book: &BookSnapshot) -> Vec<PriceLevelRow> {
+    let asks = book.asks.iter().take(DEPTH).rev().map(|l| PriceLevelRow { price: l[0], bid: 0.0, ask: l[1] });
+    let bids = book.bids.iter().take(DEPTH).map(|l| PriceLevelRow { price: l[0], bid: l[1], ask: 0.0 });
+    asks.chain(bids).collect()
+}
+
+fn levels(book: &BookSnapshot, rows: Vec<PriceLevelRow>) -> PriceLevels {
+    PriceLevels { unit: book.base.clone(), best_bid: book.bids[0][0], best_ask: book.asks[0][0], rows }
+}
+
+struct TopBook;
+
+impl Indicator for TopBook {
+    type Domain = Book;
+    fn descriptor() -> Descriptor { /* order_book input, one price_levels output */ }
+    fn new(_: &ParamValues) -> Result<Self, PluginError> { Ok(TopBook) }
+    fn compute(&mut self, book: &BookSnapshot) -> Result<PriceLevels, PluginError> {
+        Ok(levels(book, top_rows(book)))
+    }
+}
+export_indicator!(Book: TopBook);
+```
+
+To reuse work between calls, set `context.book_delta` and also implement
+`book_update`. The same indicator, rebuilding rows only when a change can
+affect them:
+
+```rust
+use cvd_indicator_sdk::{book::BookDelta, *};
+
+struct TopBook { rows: Vec<PriceLevelRow> }
+
+impl Indicator for TopBook {
+    type Domain = Book;
+    fn descriptor() -> Descriptor {
+        // as before, plus:
+        // context: ContextSpec { book_delta: true, ..Default::default() }
+    }
+    fn new(_: &ParamValues) -> Result<Self, PluginError> { Ok(TopBook { rows: Vec::new() }) }
+
+    /// Full book: replace all cached state.
+    fn compute(&mut self, book: &BookSnapshot) -> Result<PriceLevels, PluginError> {
+        self.rows = top_rows(book);
+        Ok(levels(book, self.rows.clone()))
+    }
+
+    /// `book` is the validated NEW full book, `delta` what changed.
+    fn book_update(&mut self, book: &BookSnapshot, delta: &BookDelta) -> Result<PriceLevels, PluginError> {
+        let visible = self.rows.len() < 2 * DEPTH
+            || delta.asks.iter().any(|l| l[0] <= self.rows[0].price)
+            || delta.bids.iter().any(|l| l[0] >= self.rows[self.rows.len() - 1].price);
+        if visible {
+            self.rows = top_rows(book);
+        }
+        Ok(levels(book, self.rows.clone()))
+    }
+}
+export_indicator!(Book: TopBook);
+```
+
+* Always return the complete `PriceLevels`; for the same book, `compute` and
+  `book_update` should return the same result.
+* A delta does not carry the previous quantity. Running sums must keep the old
+  value per level, or be recomputed from `book`.
+* The default `book_update` returns an unsupported error, so opting in without
+  implementing it fails on the first delta.
+* Opt in only if it saves work. An indicator that rescans the whole book on
+  every call gains nothing over plain `compute`.
+
+Upgrading is optional. Built modules keep working unchanged. When rebuilding
+against the newer SDK, `ContextSpec` literals that list every field need
+`book_delta: false` or `..Default::default()`. Exact wire, validation and error
+rules: [WASM contract §5a](plugin-wasm-v1.md#incremental-book-updates-op-5-optional).

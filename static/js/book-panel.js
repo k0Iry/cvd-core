@@ -1,4 +1,5 @@
-// Generic live price-level panel for `order_book` plugins (OP_BOOK = 4).
+// Generic live price-level panel for `order_book` plugins (OP_BOOK = 4;
+// OP_BOOK_UPDATE = 5 for modules declaring `context.book_delta`).
 //
 // Thin adapter: the Rust server owns the exchange book (/book WebSocket,
 // identity = exchange/market/symbol, no timeframe); the Rust browser host
@@ -13,6 +14,9 @@
 import { faultDiag, shortDigest, diagText, currentDiag } from "../wasm-host/host-bridge.js?v=local-wasm-27"
 
 export const BOOK_OP = 4
+export const BOOK_UPDATE_OP = 5
+// SDK MAX_BOOK_LEVELS: a deeper side goes out in full so the host rejects it.
+const MAX_BOOK_LEVELS = 5000
 export const BOOK_STALE_MS = 5000
 // Hidden longer than this: the /book socket is closed (server-side demand is
 // released, no wire) and the return resyncs over a fresh socket. Shorter hides
@@ -81,6 +85,40 @@ function rebuildLevels(prev, changes, desc) {
     }
     return [...m.values()].sort(desc ? (a, b) => b[0] - a[0] : (a, b) => a[0] - b[0])
 }
+// Absolute changes turning accepted side `prev` into `next`, best first (qty 0 =
+// removed), or null when over `budget` or when `next` is not canonical. Every
+// `next` level is checked, changed or not: a patch hides unchanged ones from the
+// host, so irregular input must go out in full for the host to reject.
+function diffSide(prev, next, desc, budget) {
+    const s = desc ? -1 : 1, out = []
+    let i = 0, last = -Infinity
+    for (const l of next) {
+        if (!Array.isArray(l) || l.length !== 2) return null
+        const [price, qty] = l, k = s * price
+        if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0 || k <= last) return null
+        last = k
+        while (i < prev.length && s * prev[i][0] < k) out.push([prev[i++][0], 0])
+        if (i < prev.length && prev[i][0] === price) { if (prev[i++][1] !== qty) out.push(l) }
+        else out.push(l)
+        if (out.length > budget) return null
+    }
+    while (i < prev.length) out.push([prev[i++][0], 0])
+    return out.length > budget ? null : out
+}
+// `{ bids, asks }` patch from the frame a plugin last accepted to `next`, or
+// null = send the full snapshot (other identity/generation, seq not newer,
+// irregular levels, or a patch with more levels than the snapshot).
+export function diffBook(prev, next) {
+    const a = prev?.source, b = next?.source
+    if (!a || !b || a.exchange !== b.exchange || a.market !== b.market || a.symbol !== b.symbol) return null
+    if (prev.base !== next.base || prev.quote !== next.quote || prev.generation !== next.generation) return null
+    if (!Number.isSafeInteger(prev.seq) || !Number.isSafeInteger(next.seq) || next.seq <= prev.seq) return null
+    if (![prev.bids, prev.asks, next.bids, next.asks].every(x => Array.isArray(x) && x.length <= MAX_BOOK_LEVELS)) return null
+    const budget = next.bids.length + next.asks.length
+    const bids = diffSide(prev.bids, next.bids, true, budget)
+    const asks = bids && diffSide(prev.asks, next.asks, false, budget - bids.length)
+    return asks && { bids, asks }
+}
 const INSTANCE_BASE = 2 ** 29
 
 export function isBookDescriptor(d) {
@@ -134,7 +172,8 @@ function priceDigits(rows) {
 // (app.js owns the source list); the default fails closed. The server's
 // /book admission remains final.
 export function createBookPanel({ host, coord, container, wsUrl, bookSupported = () => false, WebSocketImpl = globalThis.WebSocket, now = () => Date.now(), timers = globalThis, onChange = null }) {
-    const plugins = new Map() // id -> { id, name, loadKey, spec, instance, inflight: Map(token -> frame), shown: { token, frame, out } | null }
+    const plugins = new Map() // id -> { id, name, loadKey, spec, instance, inflight: Map(token -> frame), shown: { token, frame, out } | null,
+    //   delta: loaded descriptor declares context.book_delta, held: token of the book its Worker holds | null }
     let source = null
     let epoch = 0
     let ws = null
@@ -329,18 +368,43 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     // declares `context.book: ["tick_size"]`; others get the exact old body.
     // Serialized once per frame and projection, shared by every plugin.
     const bodies = new WeakMap()
+    const wantsTick = (f, p) => !!(p?.spec?.bookMeta?.includes("tick_size") && frameMeta(f).length)
     function bodyOf(f, p) {
-        const tick = !!(p?.spec?.bookMeta?.includes("tick_size") && frameMeta(f).length)
+        const tick = wantsTick(f, p)
         let c = bodies.get(f)
         if (!c) bodies.set(f, c = {})
         const k = tick ? "tick" : "plain"
         if (c[k] == null) { counters.bodies++; c[k] = bodyText(f, tick) }
         return c[k]
     }
-    function bodyText(f, tick) {
+    // OP_BOOK_UPDATE body from the exact frame this Worker last accepted (not the
+    // latest wire delta: frames are coalesced while it computes), or null = full
+    // snapshot. The base must be named by the coordinator, be the shown result
+    // AND be the book the Worker holds. Shared per (frame, base, projection);
+    // weak base keys, so cached patches never chain old frames together.
+    const patches = new WeakMap()
+    function patchOf(f, p, baseToken) {
+        const base = p.shown
+        if (!p.delta || !base || !Number.isSafeInteger(baseToken) || baseToken !== base.token || baseToken !== p.held) return null
+        const tick = wantsTick(f, p)
+        if (tick !== wantsTick(base.frame, p) || (tick && f.tick_size !== base.frame.tick_size)) return null
+        let byBase = patches.get(f)
+        if (!byBase) patches.set(f, byBase = new WeakMap())
+        let c = byBase.get(base.frame)
+        if (!c) byBase.set(base.frame, c = {})
+        const k = tick ? "tick" : "plain"
+        if (c[k] === undefined) {
+            const d = diffBook(base.frame, f)
+            if (d) counters.bodies++
+            c[k] = d && bodyText({ ...f, ...d }, tick, base.frame.seq)
+        }
+        return c[k]
+    }
+    function bodyText(f, tick, baseSeq = null) {
         const b = { source: f.source, base: f.base, quote: f.quote, generation: f.generation, seq: f.seq,
             exchange_time_ms: f.exchange_time_ms, bids: f.bids, asks: f.asks, coverage: f.coverage }
         if (tick) b.tick_size = f.tick_size
+        if (baseSeq != null) b.base_seq = baseSeq
         return JSON.stringify(b)
     }
 
@@ -355,12 +419,12 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             if (!p || !f || suspended || p.reload || f.seq !== a.seq || f.generation !== a.generation) { complete(a.plugin, a.token, "superseded"); continue }
             p.inflight.set(a.token, f)
             counters.computes++
-            // Bounded diagnostic: level counts/bytes handed to the Worker and
+            // Bounded diagnostic: book depth, bytes handed to the Worker and
             // wall time of the last compute (no market values retained).
-            const body = bodyOf(f, p), t0 = performance.now()
+            const patch = patchOf(f, p, a.base_token), body = patch ?? bodyOf(f, p), t0 = performance.now()
             lastInput = { bids: f.bids.length, asks: f.asks.length, bytes: body.length, ms: null }
             const li = lastInput
-            host.compute(p.instance, `book:${srcKey(f.source)}`, f.generation, BOOK_OP, body).then(
+            host.compute(p.instance, `book:${srcKey(f.source)}`, f.generation, patch == null ? BOOK_OP : BOOK_UPDATE_OP, body).then(
                 text => { li.ms = Math.round(performance.now() - t0); complete(a.plugin, a.token, null, text, p) },
                 err => complete(a.plugin, a.token, err?.code || "error", null, p, publicCode(err), err?.diag))
         }
@@ -375,6 +439,8 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
 
     function complete(id, token, error, text = null, p = plugins.get(id), public_code = null, diag = null) {
         const f = p?.inflight.get(token)
+        // Also for fenced completions: the Worker's own book moved (or was reset).
+        if (f) p.held = error ? null : token
         p?.inflight.delete(token)
         let out = null
         if (!error) { try { out = JSON.parse(text) } catch (_) { error = "invalid_output" } }
@@ -390,11 +456,13 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         if (suspended) { p.reload = true; return }   // loaded by resume()
         const seq = p.loadSeq = (p.loadSeq ?? 0) + 1
         p.reload = true
-        let ok = true, code = null, pub = null, diag = null
-        try { await host.load(p.instance, p.spec.bytes, JSON.stringify(p.spec.params ?? {})) } catch (err) { ok = false; code = err?.code || "load_failed"; pub = publicCode(err); diag = err?.diag }
+        p.held = null
+        let ok = true, code = null, pub = null, diag = null, loaded = null
+        try { loaded = await host.load(p.instance, p.spec.bytes, JSON.stringify(p.spec.params ?? {})) } catch (err) { ok = false; code = err?.code || "load_failed"; pub = publicCode(err); diag = err?.diag }
         if (plugins.get(p.id) !== p) { host.disable(p.instance); return }
         if (p.loadSeq !== seq) return   // cancelled by suspend(); resume() reloads
         p.reload = false
+        p.delta = loaded?.descriptor?.context?.book_delta === true
         const r = book("loaded", { plugin: p.id, load_key: p.loadKey, ok, error: code, public_code: pub })
         if (r.admit) { p.diag = ok ? null : faultDiag(diag, code, p.digest); run(r.actions) }
         render()
@@ -408,7 +476,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         }
         for (const id of r.start ?? []) {
             const s = want.get(id)
-            const p = { id, name: s.name || id, loadKey: s.loadKey, spec: s, instance: nextInstance++, inflight: new Map(), shown: null, diag: null, digest: shortDigest(s.digest) }
+            const p = { id, name: s.name || id, loadKey: s.loadKey, spec: s, instance: nextInstance++, inflight: new Map(), shown: null, delta: false, held: null, diag: null, digest: shortDigest(s.digest) }
             plugins.set(id, p)
             start(p)
         }
