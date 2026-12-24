@@ -15,18 +15,17 @@
 //! resyncs with a new generation. Coverage is the snapshot's price range;
 //! levels outside it are never reported (unknown, not zero).
 //!
-//! Wire (`/book` WebSocket): legacy viewers get every published frame as a
-//! full `type:"book"` frame, byte-identical to before. Viewers opting in with
-//! `delta=1` get full frames carrying `rev` (snapshot) and, between two live
-//! frames of one generation, `type:"book_delta"` frames: every full-frame
-//! field except levels, plus `rev`, `base_rev`, `levels:[n_bids,n_asks]` and
-//! per-side changed levels `[price, qty]` (qty 0 = removed from the published
-//! top-N). A delta is sent only when `base_rev` is exactly the rev this viewer
-//! last received; otherwise (coalesced/skipped frames) the full frame is sent.
-//! Deltas are computed and serialized ONCE per publish by the producer, never
-//! per viewer; only the previous published levels are retained. A client that
+//! Wire (`/book` WebSocket): every frame carries `rev`, the publish revision.
+//! A snapshot is a full `type:"book"` frame. Between two live frames of one
+//! generation a viewer gets `type:"book_delta"` frames instead: every snapshot
+//! field except levels, plus `base_rev`, `levels:[n_bids,n_asks]` and per-side
+//! changed levels `[price, qty]` (qty 0 = removed from the published top-N).
+//! A delta is sent only when `base_rev` is exactly the rev this viewer last
+//! received; otherwise (first frame, coalesced/skipped frames) the snapshot is
+//! sent. Both are serialized ONCE per publish by the producer, never per
+//! viewer; only the previous published levels are retained. A client that
 //! detects a gap or count mismatch sends `{"type":"resync"}` and the server
-//! answers with the current full frame. Older servers ignore `delta=1`.
+//! answers with the current snapshot.
 
 use anyhow::{anyhow, bail, Result};
 use futures::{Stream, StreamExt};
@@ -732,12 +731,10 @@ impl BookStatus {
 pub struct BookFrame {
     pub status: BookStatus,
     pub generation: u64,
-    /// Legacy full frame (unchanged wire for viewers without `delta=1`).
-    pub json: String,
     /// Per-entry publish revision (monotonic across generations).
     pub rev: u64,
-    /// Full frame plus `rev` for delta-mode viewers (snapshot/resync).
-    pub snap_json: String,
+    /// Full frame including `rev` (snapshot/resync).
+    pub json: String,
     /// Delta from the previous published live frame of the same generation.
     pub delta: Option<BookDelta>,
 }
@@ -756,12 +753,6 @@ pub type PublishedLevels = (Vec<[f64; 2]>, Vec<[f64; 2]>);
 /// the full frame instead (a delta never exceeds the snapshot it replaces).
 pub fn delta_change_cap(publish: usize) -> usize {
     publish
-}
-
-fn with_rev(json: &str, rev: u64) -> String {
-    // Serialized JSON object: splice `rev` before the closing brace.
-    debug_assert!(json.ends_with('}'));
-    format!("{},\"rev\":{rev}}}", &json[..json.len() - 1])
 }
 
 /// Changed levels between two published sides: new/changed `[p, q]`, removed
@@ -790,14 +781,13 @@ pub fn stamp(
     prev: Option<(u64, &PublishedLevels)>,
 ) -> (BookFrame, Option<PublishedLevels>) {
     let (mut v, levels) = frame_value(key, status, generation, book, reason, tick);
+    v["rev"] = rev.into();
     let json = v.to_string();
-    let snap_json = with_rev(&json, rev);
     let mut delta = None;
     if let (Some((base_rev, (ob, oa))), Some((nb, na))) = (prev, levels.as_ref()) {
         let (db, da) = (diff_side(ob, nb), diff_side(oa, na));
         if db.len() + da.len() <= delta_change_cap(key.venue().publish_levels()) {
             v["type"] = "book_delta".into();
-            v["rev"] = rev.into();
             v["base_rev"] = base_rev.into();
             v["levels"] = serde_json::json!([nb.len(), na.len()]);
             v["bids"] = serde_json::json!(db);
@@ -805,19 +795,16 @@ pub fn stamp(
             delta = Some(BookDelta { base_rev, json: v.to_string() });
         }
     }
-    (BookFrame { status, generation, json, rev, snap_json, delta }, levels)
+    (BookFrame { status, generation, rev, json, delta }, levels)
 }
 
-/// Per-viewer wire selection. Legacy: the full frame. Delta mode: the delta
-/// iff it chains from exactly the rev this viewer last received, else the
-/// full frame with `rev`. `sent` tracks that rev (`None` = resync needed).
-pub fn wire_text(f: &BookFrame, delta_mode: bool, sent: &mut Option<u64>) -> String {
-    if !delta_mode {
-        return f.json.clone();
-    }
+/// Per-viewer wire selection: the delta iff it chains from exactly the rev this
+/// viewer last received, else the snapshot. `sent` tracks that rev (`None` =
+/// first frame or resync needed).
+pub fn wire_text(f: &BookFrame, sent: &mut Option<u64>) -> String {
     let text = match (&f.delta, *sent) {
         (Some(d), Some(s)) if d.base_rev == s => d.json.clone(),
-        _ => f.snap_json.clone(),
+        _ => f.json.clone(),
     };
     *sent = Some(f.rev);
     text

@@ -64,7 +64,7 @@ All scalars are `i32`.
 | `cvd_dealloc` | `(ptr, len)` | frees a `cvd_alloc` buffer |
 | `cvd_describe` | `() -> status` | Descriptor JSON in the result slot |
 | `cvd_create` | `(ptr, len) -> status` | creates the one instance from params JSON; a second call → 3 |
-| `cvd_invoke` | `(op, ptr, len) -> status` | op 1 History, 2 LiveInit, 3 LiveUpdate; op 4 Book only for descriptors declaring the `order_book` input + `price_levels` output (§5a; bar plugins reject it); op 5 BookUpdate only for book descriptors that also set `context.book_delta` (§5a). |
+| `cvd_invoke` | `(op, ptr, len) -> status` | op 1 History, 2 LiveInit, 3 LiveUpdate; op 4 Book (full snapshot) only for descriptors declaring the `order_book` input + `price_levels` output (§5a; bar plugins reject it); op 5 BookUpdate only for book descriptors that also set `context.book_delta` (§5a). |
 | `cvd_destroy` | `() -> ()` | idempotent |
 | `cvd_result_ptr` / `cvd_result_len` | `() -> i32` | location of the last result |
 
@@ -149,8 +149,7 @@ receive op 4 or 5. Implement `cvd_indicator_sdk::Indicator` with `type Domain = 
 
 ### Incremental book updates (op 5, optional)
 
-Op 5 is an additive part of `cvd-wasm` v1: no new exports, same ABI version.
-A book descriptor opts in with `"context": { "bars": 0, "book_delta": true }`.
+Op 5 uses the same exports as op 4. A book descriptor opts in with `"context": { "bars": 0, "book_delta": true }`.
 The field defaults to `false`, is omitted when false, and is invalid on a bar
 descriptor. The input sent to the plugin is the only thing that changes; the
 result is the same complete `PriceLevels`, never a patch.
@@ -237,11 +236,6 @@ full depth from those; the two formats have separate rules.
 merges it (`BookDelta::apply`) and passes both the new full book and the change.
 Modules written without the SDK must keep the basis and apply the rules above
 themselves.
-
-**Compatibility.** Existing modules need no change or rebuild: without
-`book_delta` they receive the same op 4 bodies as before. A host that predates
-op 5 ignores the field and sends op 4 every time, so an opted-in module still
-works there.
 
 ## 6. Runtime, failures and isolation
 

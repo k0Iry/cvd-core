@@ -1,26 +1,11 @@
-//! Opt-in compact wire form of per-bar quality for `GET /history`.
+//! Compact wire form of per-bar quality, the only form of `GET /history`.
 //!
-//! `quality=compact-v1` moves each `bar.quality` into one top-level sparse
-//! `quality_v1` array of positional tuples. Every other field is unchanged and
-//! the original objects can be rebuilt exactly. The legacy form is the default.
+//! Each `bar.quality` moves into one top-level sparse `quality_v1` array of
+//! positional tuples. Every other field is unchanged and the original objects
+//! can be rebuilt exactly. `/ws` bars keep their inline `quality`.
 use crate::models::HistoryPayload;
 use crate::quality::{BarQuality, SourceQuality};
-use serde::{Deserialize, Serialize, Serializer};
-
-const COMPACT_V1: &str = "compact-v1";
-
-/// Kept apart from the selection `Params`, which `/ws` shares.
-#[derive(Debug, Deserialize)]
-pub(crate) struct QualityParams {
-    quality: Option<String>,
-}
-
-impl QualityParams {
-    /// Any other value keeps the legacy form.
-    pub(crate) fn is_compact_v1(&self) -> bool {
-        self.quality.as_deref() == Some(COMPACT_V1)
-    }
-}
+use serde::{Serialize, Serializer};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CompactHistory {
@@ -238,7 +223,8 @@ mod tests {
         page(bars)
     }
 
-    fn legacy_json(page: HistoryPayload) -> String {
+    /// The page with its in-memory per-bar quality: a test oracle, never served.
+    fn canonical_json(page: HistoryPayload) -> String {
         serde_json::to_string(&page).unwrap()
     }
 
@@ -299,10 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn compact_history_expands_exactly_to_legacy() {
+    fn compact_history_expands_exactly_to_canonical() {
         let compact = parse(&compact_json(mixed()));
         assert_eq!(compact["quality_v1"].as_array().unwrap().len(), 3);
-        assert_eq!(expand(compact), parse(&legacy_json(mixed())));
+        assert_eq!(expand(compact), parse(&canonical_json(mixed())));
     }
 
     #[test]
@@ -334,47 +320,22 @@ mod tests {
 
     /// Without observations the two forms are the same bytes, and nothing is null.
     #[test]
-    fn compact_history_without_quality_equals_legacy() {
+    fn compact_history_without_quality_equals_canonical() {
         for n in [0, 4] {
             let compact = compact_json(page(bars(n)));
-            assert_eq!(compact, legacy_json(page(bars(n))));
+            assert_eq!(compact, canonical_json(page(bars(n))));
             assert!(!compact.contains("quality"));
         }
     }
 
-    fn format(query: &str) -> Result<Query<QualityParams>, axum::extract::rejection::QueryRejection> {
-        Query::try_from_uri(&format!("/history?{query}").parse().unwrap())
-    }
-
-    #[test]
-    fn only_the_exact_format_name_opts_in() {
-        let compact = |query: &str| format(query).is_ok_and(|q| q.is_compact_v1());
-        assert!(compact("quality=compact-v1"));
-        assert!(compact("exchange=binance&symbol=BTC&quality=compact-v1&limit=5"));
-        for query in [
-            "",
-            "exchange=binance",
-            "quality",
-            "quality=",
-            "quality=full",
-            "quality=compact-v2",
-            "quality=COMPACT-V1",
-            "Quality=compact-v1",
-            // Repeated keys are not a new error: they stay legacy too.
-            "quality=compact-v1&quality=compact-v1",
-        ] {
-            assert!(!compact(query), "{query}");
-        }
-    }
-
     #[tokio::test]
-    async fn format_does_not_change_selection_errors() {
+    async fn leftover_quality_parameter_does_not_change_selection_errors() {
         let state = std::sync::Arc::new(crate::tests::state().await);
         let mut seen = Vec::new();
         for suffix in ["", "&quality=other", "&quality=compact-v1", "&quality=a&quality=b"] {
-            let query = format!("exchange=nowhere&market=spot&symbol=BTC&tf=1m{suffix}");
-            let params = Query::try_from_uri(&format!("/history?{query}").parse().unwrap()).unwrap();
-            let response = crate::history_route(State(state.clone()), format(&query), params).await.into_response();
+            let uri = format!("/history?exchange=nowhere&market=spot&symbol=BTC&tf=1m{suffix}").parse().unwrap();
+            let params = Query::try_from_uri(&uri).unwrap();
+            let response = crate::history(State(state.clone()), params).await.into_response();
             let (status, headers) = (response.status(), response.headers().clone());
             assert!(status.is_client_error(), "{status}");
             seen.push((status, headers, axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()));
@@ -416,7 +377,8 @@ mod tests {
         let out =
             std::path::PathBuf::from(std::env::var_os("CVD_P1_OUT").expect("CVD_P1_OUT must name a new directory"));
         std::fs::create_dir(&out).expect("CVD_P1_OUT must be creatable and not already exist");
-        for (enriched, legacy_name, compact_name) in [
+        // `tests/quality-heap.mjs` documents these file names.
+        for (enriched, canonical_name, compact_name) in [
             (false, "p1-legacy.json", "p1-compact.json"),
             (true, "p1-enriched-legacy.json", "p1-enriched-compact.json"),
         ] {
@@ -428,10 +390,11 @@ mod tests {
                 assert!(bar.price_high >= bar.price_open.max(bar.price_close));
                 assert!(bar.quality.as_ref().unwrap().sources.len() >= 2);
             }
-            let (legacy, compact) = (legacy_json(page), compact_json(measured_page(enriched)));
-            assert_eq!(expand(parse(&compact)), parse(&legacy));
-            println!("enriched={enriched} legacy={} compact={}", legacy.len(), compact.len());
-            std::fs::write(out.join(legacy_name), legacy).unwrap();
+            let (canonical, compact) = (canonical_json(page), compact_json(measured_page(enriched)));
+            assert_eq!(expand(parse(&compact)), parse(&canonical));
+            assert!(compact.len() < canonical.len(), "compact JSON is smaller");
+            println!("enriched={enriched} canonical={} compact={}", canonical.len(), compact.len());
+            std::fs::write(out.join(canonical_name), canonical).unwrap();
             std::fs::write(out.join(compact_name), compact).unwrap();
         }
     }

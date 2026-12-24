@@ -23,15 +23,12 @@ export const BOOK_STALE_MS = 5000
 // keep the socket (no snapshot churn) but frames are not parsed or admitted.
 export const HIDDEN_WIRE_MS = 15000
 const VIEW_TICK_MS = 500
-// Opt-in snapshot+delta wire (server `delta=1`; older servers ignore it and
-// keep sending full frames). A delta applies only on top of exactly the rev
-// it names; a gap or level-count mismatch asks the server for a full frame
+// Wire: full `book` snapshots and `book_delta` frames, both carrying `rev`. A
+// delta applies only on top of exactly the rev it names; a gap, a level-count
+// mismatch or a frame without a valid rev asks the server for a snapshot
 // (`{"type":"resync"}`) and reconnects if none arrives in time.
 export const BOOK_RESYNC_MS = 3000
-export function deltaUrl(u) {
-    const t = String(u)
-    return t.includes("delta=") ? t : `${t}${t.includes("?") ? "&" : "?"}delta=1`
-}
+const isRev = v => Number.isSafeInteger(v) && v >= 0
 // Rebuilds full sides from the previous full sides and a delta's changes
 // ([price, qty], qty 0 = removed); bids price-descending, asks ascending.
 // Normal chains merge in linear time; anything irregular takes the rebuild.
@@ -287,7 +284,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         const want = { ...source }
         setStatus("connecting")
         let s
-        try { s = new WebSocketImpl(deltaUrl(wsUrl(want))) } catch (_) { scheduleReconnect(e); return }
+        try { s = new WebSocketImpl(wsUrl(want)) } catch (_) { scheduleReconnect(e); return }
         ws = s
         s.onmessage = ev => {
             if (e !== epoch) { counters.fenced++; return }
@@ -305,7 +302,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             try { f = JSON.parse(data) } catch (_) { return }
             if (f?.type === "book_delta" && srcKey(f.source) === srcKey(want)) { f = fromDelta(f); if (!f) return }
             else if (f?.type !== "book" || srcKey(f.source) !== srcKey(want)) { counters.fenced++; return }
-            else track(f)
+            else if (!track(f)) return
             counters.frames++
             attempt = 0
             const ts = ["loading", "available", "unavailable"].includes(f.tick_size_state) ? f.tick_size_state : null
@@ -314,16 +311,19 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         }
     }
 
-    // Full frame: becomes the delta base iff it carries a rev (delta server).
+    // Snapshot: becomes the delta base. One without a valid rev is refused (false):
+    // it resyncs, or is fenced while an answer is already due.
     function track(f) {
+        if (!isRev(f.rev)) { if (resyncTimer) counters.fenced++; else resync(); return false }
         if (resyncTimer) { timers.clearTimeout(resyncTimer); resyncTimer = null }
-        chain = Number.isSafeInteger(f.rev) ? { rev: f.rev, generation: f.generation, bids: Array.isArray(f.bids) ? f.bids : [], asks: Array.isArray(f.asks) ? f.asks : [] } : null
+        chain = { rev: f.rev, generation: f.generation, bids: Array.isArray(f.bids) ? f.bids : [], asks: Array.isArray(f.asks) ? f.asks : [] }
+        return true
     }
-    // Delta -> the exact full frame the legacy wire would carry, or null (gap).
+    // Delta -> the exact full frame of the same publish, or null (gap).
     function fromDelta(d) {
         if (resyncTimer) { counters.fenced++; return null }   // awaiting a full frame
         const c = chain
-        const bids = c && c.rev === d.base_rev && c.generation === d.generation ? applyLevels(c.bids, d.bids, true) : null
+        const bids = c && isRev(d.rev) && d.rev > c.rev && c.rev === d.base_rev && c.generation === d.generation ? applyLevels(c.bids, d.bids, true) : null
         const asks = bids && applyLevels(c.asks, d.asks, false)
         if (!asks || !Array.isArray(d.levels) || bids.length !== d.levels[0] || asks.length !== d.levels[1]) { resync(); return null }
         const f = { ...d, type: "book", bids, asks }

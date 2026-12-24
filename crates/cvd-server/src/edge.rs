@@ -2,9 +2,10 @@
 //! liveness probe. Nothing here reads the database, the outbox or a source.
 //!
 //! Cache rule: only `.js`/`.mjs`/`.css` and the two trusted runtime modules,
-//! requested with exactly the `?v=` token that the deployed `index.html`
-//! references, are immutable. Everything else (HTML, API, other wasm, the wasm
-//! manifest, unversioned, stale or future tokens, errors) is `no-cache`.
+//! requested with exactly the assembled `?v=` token that the deployed
+//! `index.html` references, are immutable. Everything else (HTML, API, other
+//! wasm, the wasm manifest, the source placeholder, unversioned, stale or
+//! future tokens, errors) is `no-cache`.
 //! Changed bytes therefore need a new token; see docs/deployment.md.
 
 use std::{
@@ -37,7 +38,7 @@ const TRUSTED_WASM: [&str; 2] = ["/wasm-host/cvd_browser_host.wasm", "/wasm-host
 
 /// Facts taken once, at startup, from the deployed `index.html`.
 struct StaticPolicy {
-    /// `v=<token>`, or `None` when the page has no single valid token.
+    /// `v=<token>`, or `None` when the page has no single assembled token.
     current_query: Option<String>,
     csp: HeaderValue,
 }
@@ -54,14 +55,14 @@ impl StaticPolicy {
     }
 }
 
-/// The page's only `?v=` token. Mixed or malformed tokens disable immutable
-/// caching instead of guessing which one is current.
-/// The source tree uses 1 to 6 digits; assembled assets use exactly 64.
+/// The page's only `?v=` token, if it is an assembled content fingerprint
+/// (exactly 64 digits). The source placeholder does not identify content, so
+/// it, like mixed or malformed tokens, disables immutable caching.
 fn build_token(html: &str) -> Option<&str> {
     let mut tokens = html.split("?v=").skip(1).map(|rest| rest.split(['"', '\'', '&', '#', '<', ' ']).next().unwrap());
     let token = tokens.next()?;
     let digits = token.strip_prefix("local-wasm-")?;
-    let valid = matches!(digits.len(), 1..=6 | 64) && digits.bytes().all(|b| b.is_ascii_digit());
+    let valid = digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_digit());
     (valid && tokens.all(|other| other == token)).then_some(token)
 }
 
@@ -120,7 +121,7 @@ pub fn static_files(dir: &Path) -> Router {
     let html = std::fs::read_to_string(dir.join("index.html")).unwrap_or_default();
     let policy = Arc::new(StaticPolicy::from_index(&html));
     if policy.current_query.is_none() {
-        eprintln!("static index.html has no single ?v= token; versioned assets will revalidate");
+        eprintln!("static index.html has no single assembled ?v= token; all assets will revalidate");
     }
     let compressible = SizeAbove::new(MIN_GZIP_BYTES).and(
         |_: StatusCode, _: axum::http::Version, headers: &HeaderMap, _: &axum::http::Extensions| {

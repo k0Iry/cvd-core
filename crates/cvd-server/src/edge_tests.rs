@@ -40,6 +40,31 @@ fn index(token: &str) -> String {
     format!("<link href=\"/css/app.css?v={token}\"><script type=\"module\" src=\"/js/app.js?v={token}\"></script>")
 }
 
+/// The one token the source tree carries; assembly replaces it.
+const PLACEHOLDER: &str = "local-wasm-27";
+const CHARTS: &str = "/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs";
+const HISTOGRAM: &str =
+    "/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js";
+const SHIPPED: [&str; 7] = [
+    "/css/app.css",
+    "/js/app.js",
+    "/js/chart.js",
+    "/js/book-panel.js",
+    "/js/screenshot.js",
+    "/wasm-host/host-bridge.js",
+    "/wasm-host/plugin-worker.js",
+];
+
+/// An assembled token: two digits repeated to exactly 64.
+fn fingerprint(pair: &str) -> String {
+    format!("local-wasm-{}", pair.repeat(32))
+}
+
+async fn cache(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    let response = get_with(addr, path, &[]).await;
+    (response.status().as_u16(), header(&response, "cache-control").unwrap().to_owned())
+}
+
 /// Every `?v=` token in the shipped page and scripts.
 fn shipped_tokens(dir: &Path) -> std::collections::BTreeSet<String> {
     let mut tokens = std::collections::BTreeSet::new();
@@ -95,7 +120,8 @@ async fn shipped_scripts_are_gzipped_and_negotiated() {
 #[tokio::test]
 async fn only_the_current_token_is_immutable_and_a_new_build_invalidates_it() {
     let builds = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    for (dir, token) in builds.iter().zip(["local-wasm-26", "local-wasm-27"]) {
+    let (old_token, new_token, other_token) = (fingerprint("26"), fingerprint("27"), fingerprint("28"));
+    for (dir, token) in builds.iter().zip([&old_token, &new_token]) {
         write(dir.path(), "index.html", &index(token));
         write(dir.path(), "js/app.js", &format!("// {token}\n"));
         write(dir.path(), "css/app.css", "a{}");
@@ -107,26 +133,22 @@ async fn only_the_current_token_is_immutable_and_a_new_build_invalidates_it() {
     }
     let old = serve(builds[0].path()).await;
     let new = serve(builds[1].path()).await;
-    let cache = |addr, path: &'static str| async move {
-        let response = get_with(addr, path, &[]).await;
-        (response.status().as_u16(), header(&response, "cache-control").unwrap().to_owned())
-    };
     // The same URL is immutable only on the build whose page references it.
-    for (path, on_old, on_new) in
-        [("/js/app.js?v=local-wasm-26", IMMUTABLE, "no-cache"), ("/js/app.js?v=local-wasm-27", "no-cache", IMMUTABLE)]
-    {
-        assert_eq!(cache(old, path).await, (200, on_old.into()), "{path}");
-        assert_eq!(cache(new, path).await, (200, on_new.into()), "{path}");
+    for (token, on_old, on_new) in [(&old_token, IMMUTABLE, "no-cache"), (&new_token, "no-cache", IMMUTABLE)] {
+        let path = format!("/js/app.js?v={token}");
+        assert_eq!(cache(old, &path).await, (200, on_old.into()), "{path}");
+        assert_eq!(cache(new, &path).await, (200, on_new.into()), "{path}");
     }
-    assert_eq!(cache(new, "/css/app.css?v=local-wasm-27").await, (200, IMMUTABLE.into()));
+    assert_eq!(cache(new, &format!("/css/app.css?v={new_token}")).await, (200, IMMUTABLE.into()));
     // The trusted modules follow the same rule and keep their exact bytes.
     for path in TRUSTED_WASM {
         let source = std::fs::read(builds[1].path().join(&path[1..])).unwrap();
         for (query, policy) in [
-            ("?v=local-wasm-27", IMMUTABLE),
-            ("?v=local-wasm-26", "no-cache"),
-            ("?v=local-wasm-28", "no-cache"),
-            ("", "no-cache"),
+            (format!("?v={new_token}"), IMMUTABLE),
+            (format!("?v={old_token}"), "no-cache"),
+            (format!("?v={other_token}"), "no-cache"),
+            (format!("?v={PLACEHOLDER}"), "no-cache"),
+            (String::new(), "no-cache"),
         ] {
             let response = get_with(new, &format!("{path}{query}"), &[("accept-encoding", "gzip")]).await;
             assert_eq!(header(&response, "cache-control"), Some(policy), "{path}{query}");
@@ -139,25 +161,27 @@ async fn only_the_current_token_is_immutable_and_a_new_build_invalidates_it() {
     for path in [
         "/",
         "/index.html",
-        "/index.html?v=local-wasm-27",
-        "/?v=local-wasm-27",
+        "/index.html?v=TOKEN",
+        "/?v=TOKEN",
         "/js/app.js",
         "/js/app.js?v=",
-        "/js/app.js?v=local-wasm-270",
-        "/js/app.js?v=local-wasm-27&x=1",
-        "/js/app.js?x=1&v=local-wasm-27",
-        "/wasm-host/x.wasm?v=local-wasm-27",
-        "/wasm-host/assets.json?v=local-wasm-27",
-        "/meta?v=local-wasm-27",
-        "/health?v=local-wasm-27",
-        "/livez?v=local-wasm-27",
+        "/js/app.js?v=local-wasm-27",
+        "/js/app.js?v=TOKEN0",
+        "/js/app.js?v=TOKEN&x=1",
+        "/js/app.js?x=1&v=TOKEN",
+        "/wasm-host/x.wasm?v=TOKEN",
+        "/wasm-host/assets.json?v=TOKEN",
+        "/meta?v=TOKEN",
+        "/health?v=TOKEN",
+        "/livez?v=TOKEN",
     ] {
-        assert_eq!(cache(new, path).await, (200, "no-cache".into()), "{path}");
+        let path = path.replace("TOKEN", &new_token);
+        assert_eq!(cache(new, &path).await, (200, "no-cache".into()), "{path}");
     }
-    assert_eq!(cache(new, "/js/missing.js?v=local-wasm-27").await, (404, "no-cache".into()));
+    assert_eq!(cache(new, &format!("/js/missing.js?v={new_token}")).await, (404, "no-cache".into()));
 
     // Revalidation keeps the policy and Vary of the matching 200.
-    for (path, policy) in [("/js/app.js?v=local-wasm-27", IMMUTABLE), ("/", "no-cache")] {
+    for (path, policy) in [(format!("/js/app.js?v={new_token}").as_str(), IMMUTABLE), ("/", "no-cache")] {
         let modified = header(&get_with(new, path, &[]).await, "last-modified").unwrap().to_owned();
         let response = get_with(new, path, &[("if-modified-since", &modified), ("accept-encoding", "gzip")]).await;
         assert_eq!(response.status(), 304);
@@ -204,15 +228,20 @@ async fn assembled_64_digit_token_is_immutable_only_on_an_exact_query() {
         assert_eq!(header(&response, "cache-control"), Some(policy), "{query}");
     }
 
-    // Any other length, a non-digit or a second token disables the policy.
+    // The source placeholder, any other length, a non-digit or a second token
+    // disables the policy.
     let malformed = [
+        PLACEHOLDER.to_owned(),
         "local-wasm-".to_owned(),
+        "local-wasm-1".to_owned(),
+        "local-wasm-26".to_owned(),
+        "local-wasm-123456".to_owned(),
         "local-wasm-1234567".to_owned(),
         format!("local-wasm-{}", &digits[..63]),
         format!("local-wasm-{}", &digits[..65]),
         format!("local-wasm-{}a", &digits[..63]),
     ];
-    let mixed = ["local-wasm-27".to_owned(), format!("local-wasm-{}4", &digits[..63])];
+    let mixed = [PLACEHOLDER.to_owned(), format!("local-wasm-{}4", &digits[..63])];
     let pages = malformed
         .iter()
         .map(|own| (index(own), own))
@@ -228,24 +257,31 @@ async fn assembled_64_digit_token_is_immutable_only_on_an_exact_query() {
     }
 }
 
+/// The source page works at its placeholder but always revalidates. The same
+/// files with the token rewritten, as assembly does, are immutable.
 #[tokio::test]
-async fn shipped_page_references_one_token_and_it_is_immutable() {
-    let dir = tests::state().await.static_dir;
-    let tokens = shipped_tokens(&dir);
-    assert_eq!(tokens.len(), 1, "page and scripts must agree: {tokens:?}");
-    let token = tokens.first().unwrap();
-    let addr = serve(&dir).await;
-    for path in [
-        "css/app.css",
-        "js/app.js",
-        "js/chart.js",
-        "js/book-panel.js",
-        "js/screenshot.js",
-        "wasm-host/host-bridge.js",
-        "wasm-host/plugin-worker.js",
-    ] {
-        let response = get_with(addr, &format!("/{path}?v={token}"), &[("accept-encoding", "gzip")]).await;
-        assert_eq!(header(&response, "cache-control"), Some(IMMUTABLE), "{path}");
+async fn shipped_page_references_one_token_and_only_its_assembled_form_is_immutable() {
+    let source = tests::state().await.static_dir;
+    assert_shipped_page(&source, PLACEHOLDER, "no-cache").await;
+
+    let assembled = tempfile::tempdir().unwrap();
+    let token = fingerprint("27");
+    for path in SHIPPED.into_iter().chain([CHARTS, HISTOGRAM, "/index.html"]) {
+        let text = std::fs::read_to_string(source.join(&path[1..])).unwrap();
+        let text = text.replace(&format!("?v={PLACEHOLDER}"), &format!("?v={token}"));
+        write(assembled.path(), &path[1..], &text);
+    }
+    assert_shipped_page(assembled.path(), &token, IMMUTABLE).await;
+}
+
+async fn assert_shipped_page(dir: &Path, token: &str, policy: &str) {
+    let tokens = shipped_tokens(dir);
+    assert!(tokens.len() == 1 && tokens.contains(token), "page and scripts must agree on {token}: {tokens:?}");
+    let addr = serve(dir).await;
+    for path in SHIPPED {
+        let response = get_with(addr, &format!("{path}?v={token}"), &[("accept-encoding", "gzip")]).await;
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(header(&response, "cache-control"), Some(policy), "{path}");
         assert_eq!(header(&response, "content-encoding"), Some("gzip"), "{path}");
     }
 
@@ -254,22 +290,16 @@ async fn shipped_page_references_one_token_and_it_is_immutable() {
     let html = std::fs::read_to_string(dir.join("index.html")).unwrap().replace("\r\n", "\n");
     let (_, map) = html.split_once("<script type=\"importmap\">").unwrap();
     let (map, _) = map.split_once("</script>").unwrap();
-    let charts = "/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs";
-    let histogram = "/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js";
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(map).unwrap(),
         serde_json::json!({"imports": {
-            "lightweight-charts": format!("{charts}?v={token}"),
-            "@tradingview/lwc-plugin-dual-range-histogram-series": format!("{histogram}?v={token}"),
+            "lightweight-charts": format!("{CHARTS}?v={token}"),
+            "@tradingview/lwc-plugin-dual-range-histogram-series": format!("{HISTOGRAM}?v={token}"),
         }})
     );
-    for path in [charts, histogram] {
+    for path in [CHARTS, HISTOGRAM] {
         let response = get_with(addr, &format!("{path}?v={token}"), &[]).await;
-        assert_eq!(
-            (response.status(), header(&response, "cache-control")),
-            (StatusCode::OK, Some(IMMUTABLE)),
-            "{path}"
-        );
+        assert_eq!((response.status(), header(&response, "cache-control")), (StatusCode::OK, Some(policy)), "{path}");
     }
     let page = get_with(addr, "/", &[]).await;
     assert_eq!(header(&page, "cache-control"), Some("no-cache"));
@@ -436,8 +466,9 @@ async fn small_api_bodies_livez_and_upgrades_are_not_encoded() {
         assert_eq!((response.status().as_u16(), header(&response, "content-encoding")), (status, None), "{path}");
         assert_eq!(header(&response, "vary"), None, "{path}");
     }
-    let mut request =
-        format!("ws://{addr}/ws?exchange=binance&market=spot&symbol=BTC&tf=1m").into_client_request().unwrap();
+    let mut request = format!("ws://{addr}/ws?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1")
+        .into_client_request()
+        .unwrap();
     request.headers_mut().insert("accept-encoding", "gzip".parse().unwrap());
     let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
     assert_eq!(response.status(), 101);
@@ -507,10 +538,12 @@ async fn large_history_page_is_gzipped_and_negotiated() {
         let mut state = tests::state().await;
         state.db = db.clone();
         let addr = serve_router(app_router(Arc::new(state))).await;
-        let path = "/history?exchange=binance&market=spot&symbol=BTC&tf=1m&limit=500";
+        let path = "/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1&limit=500";
         let page: serde_json::Value =
             serde_json::from_str(&get_with(addr, path, &[]).await.text().await.unwrap()).unwrap();
         assert_eq!(page["bars"].as_array().unwrap().len(), 500);
+        assert!(page["bars"].as_array().unwrap().iter().all(|bar| bar.get("quality").is_none()));
+        assert!(page.get("quality_v1").is_none(), "stored rows have no observations");
         assert_json_negotiates(addr, path).await;
     })
     .catch_unwind()

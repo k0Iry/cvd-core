@@ -5,10 +5,19 @@
 import zlib from 'node:zlib'
 
 // Replayed source: Binance BTC/USDT spot (legacy USDT spot => series 'spot-v1').
-// /meta still advertises the contract series the app requires.
 export const SERIES = 'spot-v1'
 export const CONTRACT_SERIES = 'contracts-drb-v1'
 export const SOURCE = { exchange: 'binance', market: 'spot', symbol: 'BTC' }
+export const seriesFor = market => /^spot/.test(market ?? '') ? SERIES : CONTRACT_SERIES
+
+// /meta for the given Binance BTC markets, with the producer's descriptors.
+const INSTRUMENTS = [
+  { ...SOURCE, native_symbol: 'BTCUSDT', category: 'spot', contract_kind: null, quote_asset: 'USDT', settlement_asset: null },
+  { ...SOURCE, market: 'usdm', native_symbol: 'BTCUSDT', category: 'contract', contract_kind: 'linear', quote_asset: 'USDT', settlement_asset: 'USDT' },
+]
+export function metaPayload(markets) {
+  return { exchanges: [{ exchange: SOURCE.exchange, markets, symbols: [SOURCE.symbol] }], instruments: INSTRUMENTS.filter(i => markets.includes(i.market)), contract_series: CONTRACT_SERIES, spot_series: SERIES }
+}
 
 // Deterministic synthetic 1m bars ending at `endTime` (aligned bucket start).
 // buy - sell = delta (both signs), cvd accumulates delta.
@@ -34,7 +43,7 @@ export function makeBars(total, endTime, step = 60) {
 // Source-observation (quality) object for a bar, observed at `nowMs`.
 export function qualityFor(bar, nowMs) {
   return { observed_at_ms: nowMs, status_observed_at_ms: nowMs, coverage: 'unverified', bar_state: 'forming', expected_sources: 1, present_sources: 1,
-    sources: [{ exchange: SOURCE.exchange, market: SOURCE.market, contribution: 'present', recovery: 'live', bar_time: bar.time, last_trade_ms: nowMs }] }
+    sources: [{ exchange: SOURCE.exchange, market: SOURCE.market, contribution: 'same_bucket', recovery: 'live', bar_time: bar.time, last_trade_ms: nowMs }] }
 }
 
 // Quality-only re-send: identical numeric inputs, only `quality` differs.
@@ -108,11 +117,42 @@ export function historyPage(bars, params) {
     if (before != null) { end = bars.findIndex(b => b.time >= before); if (end < 0) end = bars.length }
     const s = Math.max(0, end - limit); rows = bars.slice(s, end); moreBefore = s > 0; moreAfter = end < bars.length
   }
-  return { series: SERIES, bars: rows, invalid_times: [], epoch: EPOCH, has_more_before: moreBefore, has_more_after: moreAfter,
-    oldest_time: rows[0]?.time ?? null, newest_time: rows.at(-1)?.time ?? null, realtime_enabled: true }
+  return compactHistory({ series: SERIES, bars: rows, invalid_times: [], epoch: EPOCH, has_more_before: moreBefore, has_more_after: moreAfter,
+    oldest_time: rows[0]?.time ?? null, newest_time: rows.at(-1)?.time ?? null, realtime_enabled: true })
 }
 
-// Synthetic live order book around `mid` (full frame, no rev => no delta chain).
+// /history wire form: bar.quality moves into sparse top-level positional rows,
+// absent when no bar has evidence. /ws bars keep `quality`.
+export function compactHistory(page) {
+  const rows = []
+  const bars = page.bars.map(({ quality: q, ...bar }, i) => {
+    if (q) rows.push([i, bar.time, q.observed_at_ms, q.status_observed_at_ms, q.bar_state, q.coverage, q.expected_sources, q.present_sources,
+      q.sources.map(s => [s.exchange, s.market, s.bar_time, s.contribution, s.recovery, s.last_trade_ms])])
+    return bar
+  })
+  return { ...page, bars, ...(rows.length ? { quality_v1: rows } : {}) }
+}
+
+// Deviations of a /history body from the current wire (empty = conforming).
+export function historyPageErrors(page, series = SERIES) {
+  const out = []
+  if (page.series !== series) out.push(`series ${page.series}`)
+  if (!Number.isSafeInteger(page.epoch) || page.epoch <= 0) out.push(`epoch ${page.epoch}`)
+  if (page.bars.some(b => Object.hasOwn(b, 'quality'))) out.push('per-bar quality')
+  if (Object.hasOwn(page, 'quality_v1') && !(page.quality_v1?.length > 0 && page.quality_v1.every(q => page.bars[q[0]]?.time === q[1]))) out.push('quality_v1 rows')
+  return out
+}
+
+// Requests that use a retired opt-in or omit/misstate `series`.
+export function wireViolations(urls) {
+  return urls.filter(u => {
+    const { pathname, searchParams: q } = new URL(u, 'http://127.0.0.1')
+    if (!['/history', '/ws', '/book'].includes(pathname)) return false
+    return ['quality', 'heartbeat', 'delta'].some(k => q.has(k)) || (pathname !== '/book' && q.get('series') !== seriesFor(q.get('market')))
+  })
+}
+
+// Synthetic live order book around `mid` (always a full snapshot, so it carries `rev`).
 export function bookFrame(seq, mid, levels = 40, tick = 0.1) {
   const r = v => +v.toFixed(1)
   const bids = [], asks = []
@@ -120,7 +160,7 @@ export function bookFrame(seq, mid, levels = 40, tick = 0.1) {
     bids.push([r(mid - tick * (i + 1)), +(0.5 + ((i + seq) % 7) * 0.25).toFixed(3)])
     asks.push([r(mid + tick * (i + 1)), +(0.25 + ((i + 2 * seq) % 5) * 0.5).toFixed(3)])
   }
-  return { type: 'book', status: 'live', source: { ...SOURCE }, base: 'BTC', quote: 'USDT', generation: 1, seq, exchange_time_ms: Date.now(), depth_limit: 1000,
+  return { type: 'book', status: 'live', source: { ...SOURCE }, base: 'BTC', quote: 'USDT', generation: 1, seq, rev: seq, exchange_time_ms: Date.now(), depth_limit: 1000,
     tick_size: '0.10', tick_size_state: 'available', bids, asks, coverage: { bid_floor: bids.at(-1)[0], ask_ceiling: asks.at(-1)[0] } }
 }
 
@@ -228,11 +268,13 @@ export function cloneBytes(v, seen = new Set()) {
 
 
 // ------------------------------------------------------------ request accounting
-// host-bridge compute ops: 1 history, 2 live_init, 3 live_update, 4 book.
-export const OPS = Object.freeze({ 1: 'history', 2: 'live_init', 3: 'live_update', 4: 'book' })
-// Bar-driven ops. The order-book op (4) follows its own /book stream and is
+// host-bridge compute ops: 1 history, 2 live_init, 3 live_update, 4 book,
+// 5 book_update (patch, only for modules declaring context.book_delta).
+export const OPS = Object.freeze({ 1: 'history', 2: 'live_init', 3: 'live_update', 4: 'book', 5: 'book_update' })
+// Bar-driven ops. The order-book ops follow their own /book stream and are
 // excluded from bar-frame (quality-only / numeric) assertions.
 export const BAR_OPS = Object.freeze([1, 2, 3])
+export const BOOK_OPS = Object.freeze([4, 5])
 
 // Stringified into the page: accounting key of one Worker.postMessage
 // argument (compute requests by op, everything else by type).

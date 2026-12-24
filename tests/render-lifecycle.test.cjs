@@ -31,7 +31,7 @@ test('historical windows ignore live tail chart writes and retain complete new d
     h.run('modeConnectionsReady = true')
     h.run(`setBars(${JSON.stringify(Array.from({ length: 16000 }, (_, index) => bar((index + 1) * 60)))}, {from:7000,to:7020})`)
     h.flushFrames(); h.writes.length = 0
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(960060, 150))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(960060, 150))}})`)
     assert.equal(h.run('page.bars.length'), 16001)
     assert.equal(h.run('page.newestTime'), 960060)
     // Only the timestamp backbone extends (one incremental update); no price/
@@ -54,7 +54,7 @@ test('long-history prepend preserves the viewport moved during the request witho
     h.run('chart.timeScale().setVisibleLogicalRange({from:7100,to:7120})')
     const priceData = h.series[0].data
     h.writes.length = 0
-    h.run(`historyResponse({ok:true,json:async()=>({bars:${JSON.stringify(Array.from({ length: 400 }, (_, index) => bar((index + 9600) * 60)))},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
+    h.run(`historyResponse({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify(Array.from({ length: 400 }, (_, index) => bar((index + 9600) * 60)))},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
     await loading; h.flushFrames()
     assert.equal(h.run('page.bars.length'), 16400)
     assert.equal(h.run('JSON.stringify(currentChartRange())'), '{"from":7500,"to":7520}')
@@ -65,7 +65,7 @@ test('long-history prepend preserves the viewport moved during the request witho
     assert.equal(h.run('page.bars[Math.floor(currentChartRange().from)].time'), bars[7100].time)
     h.document.hidden = true; h.emit('document', 'visibilitychange')
     h.run(`setBars([${JSON.stringify(bar(9599 * 60))}, ...page.bars], (r => r && { from: r.from + 1, to: r.to + 1 })(currentChartRange()))`)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(26000 * 60))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(26000 * 60))}})`)
     h.document.hidden = false; h.emit('document', 'visibilitychange'); h.flushFrames()
     assert.equal(h.run('currentChartRange().from'), 7501)
     assert.equal(h.run('page.bars[Math.floor(currentChartRange().from)].time'), bars[7100].time)
@@ -209,7 +209,7 @@ test('hidden realtime ticks update data/title but defer every chart write', () =
     const h = harness(); seed(h)
     h.document.hidden = true; h.emit('document', 'visibilitychange')
     h.writes.length = 0
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.equal(h.run('page.newestTime'), 180)
     assert.match(h.document.title, /125\.00/)
     assert.match(h.run('flowSummaryEl.textContent'), flowRe('6', '5', '1'))
@@ -245,7 +245,7 @@ test('hiding cancels already queued LEVELS work instead of replaying it on retur
 
 test('visible live ticks retain incremental updates after initial paint', () => {
     const h = harness(); seed(h)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.ok(h.writes.includes('update'))
     assert.equal(h.writes.filter(value => value === 'update').length, 4,
         'visible price/CVD/Delta/zero update incrementally; hidden Buy-Sell does not')
@@ -281,7 +281,7 @@ test('dataset reload resets historical flow hover while visible or hidden', asyn
         if (hidden) h.emit('document', 'visibilitychange')
         h.writes.length = 0
         const latest = ind({ ...rawBar(240), buy_volume_usdt: 30, sell_volume_usdt: 10, delta_usdt: 20 })
-        h.run(`fetch = async () => ({ok:true,json:async()=>({bars:${JSON.stringify([bar(60), latest])},has_more_before:false,has_more_after:false,realtime_enabled:false})})`)
+        h.run(`fetch = async () => ({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify([bar(60), latest])},has_more_before:false,has_more_after:false,realtime_enabled:false})})`)
         await h.run('reload()')
         assert.equal(h.run('hoveredFlowTime'), null)
         assert.match(h.run('flowSummaryEl.textContent'), flowRe('30', '10', '20'))
@@ -313,7 +313,7 @@ test('hidden mode changes defer chart writes and restore latest summary in one r
     const h = harness(); seed(h)
     h.document.hidden = true; h.emit('document', 'visibilitychange'); h.writes.length = 0
     h.run('flowModeSel.value = "flow/buy_sell"; flowModeSel.onchange()')
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.equal(h.writes.length, 0)
     assert.equal(h.frames.size, 0)
     assert.match(h.run('flowSummaryEl.textContent'), flowRe('6', '5', '1'))
@@ -327,10 +327,10 @@ test('pending prepend viewport survives subsequent hidden live catch-up', async 
     const h = harness(); seed(h)
     h.run('chart.timeScale().setVisibleLogicalRange({from:0,to:1})')
     h.document.hidden = true; h.emit('document', 'visibilitychange')
-    h.run(`fetch = async () => ({ok:true,json:async()=>({bars:${JSON.stringify([bar(30)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
+    h.run(`fetch = async () => ({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify([bar(30)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
     await h.run('loadMoreBefore()')
     assert.equal(h.run('JSON.stringify(pendingChartRange)'), '{"from":1,"to":2}')
-    h.run(`fetch = async () => ({ok:true,json:async()=>({bars:${JSON.stringify([bar(180)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
+    h.run(`fetch = async () => ({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify([bar(180)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
     await h.run('catchUpHistory(wsGeneration, new Map())')
     assert.equal(h.run('JSON.stringify(pendingChartRange)'), '{"from":1,"to":2}')
     h.document.hidden = false; h.emit('document', 'visibilitychange'); h.flushFrames()
@@ -342,7 +342,7 @@ test('pagehide blocks late ticks even before document.hidden changes', () => {
     assert.equal(h.document.hidden, false)
     h.emit('window', 'pagehide', { persisted: true })
     h.writes.length = 0
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.equal(h.writes.length, 0)
     assert.equal(h.frames.size, 0)
     assert.match(h.document.title, /125\.00/)
@@ -410,8 +410,8 @@ test('unselected flow mode receives no chart data until revealed', () => {
     const h = harness(); seed(h)
     const snapshot = name => JSON.parse(JSON.stringify(h.run(`${name}.data`)))
     const buySellBefore = snapshot('buySellSeries')
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 126))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 126))}})`)
     assert.deepEqual(snapshot('buySellSeries'), buySellBefore, 'unselected Buy-Sell untouched')
     assert.equal(h.writes.filter(v => v === 'update').length, 7, 'price/CVD/Delta twice; zero backbone only for the new timestamp')
     h.writes.length = 0
@@ -526,7 +526,7 @@ function startAt(h, list, range) {
     h.flushFrames(); h.writes.length = 0
 }
 function respond(bars, extra = {}) {
-    return `({ok:true,json:async()=>({bars:${JSON.stringify(bars)},has_more_before:true,has_more_after:false,realtime_enabled:true,...${JSON.stringify(extra)}})})`
+    return `({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify(bars)},has_more_before:true,has_more_after:false,realtime_enabled:true,...${JSON.stringify(extra)}})})`
 }
 
 test('loadMoreAfter interior insert keeps the timestamp anchor captured at response time', async () => {
@@ -589,8 +589,8 @@ test('timeline backbone tracks full timestamp membership, not just length/first/
     h.writes.length = 0
     h.run('const zero = deltaZeroSeries.data; setBars(page.bars.map(b => ({...b, price_close: 101})), {from:2,to:3})')
     assert.equal(h.run('deltaZeroSeries.data === zero'), true, 'value-only replacement does not resubmit backbone')
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(360))}})`)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(360, 105))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(360))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(360, 105))}})`)
     assert.deepEqual(times(h, 'deltaZeroSeries.data'), [60, 120, 181, 240, 300, 360])
     h.run('setBars(page.bars.map((b, i) => i === 1 ? {...b, time: 121} : b), {from:2,to:3})')
     assert.deepEqual(times(h, 'deltaZeroSeries.data'), [60, 121, 181, 240, 300, 360], 'snapshot follows tail appends')
@@ -638,7 +638,7 @@ for (const hidden of [false, true]) for (const [from, to] of [['flow/buy_sell', 
         assert.deepEqual(JSON.parse(h.run(`JSON.stringify(${other}.data.map(p => p.time))`)), [60, 120])
         h.document.hidden = hidden
         if (hidden) h.emit('document', 'visibilitychange')
-        h.run(`fetch = async () => ({ ok: true, json: async () => ({ series: 'spot-v1', bars: ${JSON.stringify([bar(300), bar(600)])}, has_more_before: false, has_more_after: false, realtime_enabled: true }) })`)
+        h.run(`fetch = async () => ({ ok: true, json: async () => ({ series: 'spot-v1', epoch: 1, bars: ${JSON.stringify([bar(300), bar(600)])}, has_more_before: false, has_more_after: false, realtime_enabled: true }) })`)
         h.writes.length = 0
         await h.run('reload()')
         if (hidden) {

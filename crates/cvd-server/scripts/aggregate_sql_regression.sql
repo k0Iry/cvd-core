@@ -208,22 +208,26 @@ AS $sql$
 SELECT
     b.time,
     COALESCE(
-        SUM(price_open * (buy_volume_base + sell_volume_base)) /
-            NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
-        AVG(price_open)
+        SUM(price_open * (buy_volume_base + sell_volume_base)
+            ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") /
+            NULLIF(SUM(buy_volume_base + sell_volume_base
+                ORDER BY b.exchange COLLATE "C", b.market COLLATE "C"), 0),
+        AVG(price_open ORDER BY b.exchange COLLATE "C", b.market COLLATE "C")
     ) AS price_open,
     MAX(price_high) AS price_high,
     MIN(price_low) AS price_low,
     COALESCE(
-        SUM(price_close * (buy_volume_base + sell_volume_base)) /
-            NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
-        AVG(price_close)
+        SUM(price_close * (buy_volume_base + sell_volume_base)
+            ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") /
+            NULLIF(SUM(buy_volume_base + sell_volume_base
+                ORDER BY b.exchange COLLATE "C", b.market COLLATE "C"), 0),
+        AVG(price_close ORDER BY b.exchange COLLATE "C", b.market COLLATE "C")
     ) AS price_close,
-    SUM(delta_usdt) AS delta_usdt,
-    SUM(buy_volume_base) AS buy_volume_base,
-    SUM(sell_volume_base) AS sell_volume_base,
-    SUM(buy_volume_usdt) AS buy_volume_usdt,
-    SUM(sell_volume_usdt) AS sell_volume_usdt
+    SUM(delta_usdt ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS delta_usdt,
+    SUM(buy_volume_base ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS buy_volume_base,
+    SUM(sell_volume_base ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS sell_volume_base,
+    SUM(buy_volume_usdt ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS buy_volume_usdt,
+    SUM(sell_volume_usdt ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS sell_volume_usdt
 FROM unnest($6::text[], $7::text[]) AS k(exchange, market)
 JOIN bars AS b ON b.exchange = k.exchange AND b.market = k.market
 WHERE k.market = ANY($3)

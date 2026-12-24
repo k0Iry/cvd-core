@@ -18,25 +18,14 @@ docker compose up -d --no-deps --no-build cvd &&
 docker compose logs --tail=50 cvd
 ```
 
-升级后，Coinbase USDC 合约会从该来源自身已存的历史自动回补（不使用旧 INTX 数据），
-可能需要一段时间；工具栏显示 `Source recovering`，完成后显示 `Source live`。请保留
-数据库和 outbox，无需重置或新建分段。服务器还需能访问公共 HTTPS `history.deribit.com`。
+重启后，Coinbase USDC 合约会从该来源自身已存的历史自动恢复，可能需要一段时间；
+工具栏显示 `Source recovering`，完成后显示 `Source live`。请保留数据库和 outbox，不要重置。
+服务器还需能访问公共 HTTPS `history.deribit.com`。
 
+服务器只支持当前的 `bars` 表结构，不会迁移或回填旧结构；确认新版本运行正常前，请保留备份。
+
+页面与服务器使用同一种数据格式，不支持其他版本；升级后请刷新所有已打开的页面。
 升级服务器不会替换浏览器中已导入的指标。需要新版 Order Book 时，请重新下载并导入。
-
-<details>
-<summary>仍在使用旧的源码构建或 TOML 配置？</summary>
-
-只修改原有 Compose 文件中的 `cvd` 服务：
-
-- 用 `image: ${CVD_IMAGE:-ghcr.io/k0iry/cvd-core:latest}` 替换
-  `build:` / `pull_policy: never`。
-- `cvd.toml` 和 `CVD_CONFIG` 已不再读取。如果旧 `[server]` 配置改过
-  `http_addr` 或 `static_dir`，先将值移到 `CVD_HTTP_ADDR` 或 `CVD_STATIC_DIR`，
-  再移除 `CVD_CONFIG` 和旧的配置/插件挂载。
-- 执行上方升级命令，之后再删除旧配置文件；不要删除数据库或 outbox 存储。
-
-</details>
 
 ## 首次安装
 
@@ -94,8 +83,7 @@ ssh -N -L 8080:127.0.0.1:8080 user@server
 即使 `"healthy"` 为 `false`，`/health` 仍返回 HTTP 200，因此告警应检查该字段，而非
 状态码。启动、数据源恢复或有 K 线等待写入时，它为 `false` 属正常现象，不要因此重启容器。
 
-镜像内置的健康检查使用 `/livez`。旧镜像没有 `/livez`，如果 Compose 文件可能运行旧镜像，
-不要把这项检查复制进去。
+镜像内置的健康检查使用 `/livez`。
 
 ## 反向代理与缓存
 
@@ -116,18 +104,21 @@ JSON 压缩。校验清单时使用解压后的模块字节。
 `/meta` 和 `/health` 的成功 JSON 响应；较小的响应和错误响应原样发送。请保留现有代理
 配置，转发 `Accept-Encoding`，并保留 `Content-Encoding` 和 `Vary`。
 
-`/history` 还支持可选查询参数 `quality=compact-v1`，将每根 K 线的质量信息移到顶层的
-紧凑数组 `quality_v1`。结构定义见
-[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs)。不带该参数时，
-原有 JSON 格式不变；无论是否使用，WebSocket 消息都不变。
+`/history` 只有一种格式：每根 K 线的质量信息放在顶层稀疏数组 `quality_v1` 中；没有任何
+质量证据时，不返回该字段。不提供 `quality` 查询参数。结构定义见
+[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs)。
+
+图表 WebSocket `/ws` 始终每 15 秒发送一次心跳帧，反向代理的 WebSocket 读取超时应大于该间隔。
 
 **静态文件版本自动生成。**源码中所有资源 URL 都使用固定占位标记 `?v=local-wasm-27`，
 无需手动递增。构建时会将暂存副本中的标记改写为 `?v=local-wasm-<64 位十进制数字>`，
 由全部暂存资源（含两个真实 `.wasm` 文件）的哈希得出。内容相同则标记不变，
 任何字节变化都会产生新标记。
 
-- 与 `index.html` 标记一致的 URL 以 `immutable` 缓存一年；HTML、API 和其他 URL
+- 与 `index.html` 中 64 位数字标记一致的 URL 以 `immutable` 缓存一年；HTML、API 和其他 URL
   每次都重新验证。
+- 直接从源码运行时，占位标记不会使用 `immutable`，所有资源每次都重新验证（`no-cache`）；
+  不识别其他短版本号。
 - 暂存文件应整套部署，之后不要再修改；需要改动时重新构建，避免不同内容共用同一标记。
 - 服务器在启动时读取标记；替换文件后需要重启。
 

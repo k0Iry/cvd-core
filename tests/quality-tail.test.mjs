@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { createLocalCompute, createCoordinator } from '../static/wasm-host/host-bridge.js'
+import { compactHistory } from './runtime-replay-lib.mjs'
 
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL('../static/wasm-host/cvd_browser_coordinator.wasm', import.meta.url))
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/plugin-web.json', import.meta.url)))
@@ -19,7 +20,7 @@ const FLOW = FX.descriptors.find(d => d.id === 'flow')
 const tick = (n = 30) => new Promise(r => { let i = 0; const f = () => ++i >= n ? r() : setTimeout(f, 0); f() })
 const clone = v => JSON.parse(JSON.stringify(v))
 const HIST = clone(FX.history.bars)
-const SERIES = FX.live.append_bar.series
+const { series: SERIES, epoch: EPOCH } = FX.live.append_bar
 const next = clone(FX.live.append_bar.bar)                   // newest forming bar after setup
 const T = next.time
 
@@ -89,11 +90,15 @@ async function setup({ agg = false } = {}) {
   h.run(`applyHistoryPage(${JSON.stringify(clone(FX.history))})`); h.flushFrames()
   const settle = async () => { for (let i = 0; i < 6; i++) { await tick(); h.flushFrames() } }
   await settle()
-  h.run(`applyRealtimeBase(${JSON.stringify({ bar: next, rev: 1, series: SERIES })})`)
+  h.run(`applyRealtimeBase(${JSON.stringify({ bar: next, rev: 1, series: SERIES, epoch: EPOCH })})`)
   h.flushFrames(); await settle()
   assert.equal(h.run('page.bars.at(-1).time'), T)
-  const quality = (contribution = 'missing') => ({ observed_at_ms: Date.now(), status_observed_at_ms: Date.now(), bar_state: 'forming', coverage: 'unverified',
-    expected_sources: 2, present_sources: 1, sources: [{ exchange: h.run('exchangeSel.value'), market: h.run('marketSel.value'), contribution, recovery: 'live', bar_time: T }] })
+  // Producer evidence for the selected source, in decoded field order: a missing source has no bar.
+  const quality = (contribution = 'missing') => {
+    const now = Date.now(), present = contribution === 'same_bucket'
+    return { observed_at_ms: now, status_observed_at_ms: now, bar_state: 'forming', coverage: 'unverified', expected_sources: 1, present_sources: present ? 1 : 0,
+      sources: [{ exchange: h.run('exchangeSel.value'), market: h.run('marketSel.value'), bar_time: present ? T : null, contribution, recovery: 'live', last_trade_ms: present ? now : null }] }
+  }
   return { h, c, calls, settle, quality }
 }
 
@@ -108,7 +113,7 @@ function assertQuiet(s, before, label, skip = []) {
 }
 const value = (s, mode, t = T) => s.h.run(`localValues.get('flow/delta|${mode}')?.get(${t})`)
 const rendered = (s, t = T) => s.h.run(`renderers.get('flow/delta').seriesHandle().data.find(p => p.time === ${t})?.value`)
-const ws = (s, bar, rev) => { s.h.run(`applyRealtimeBase(${JSON.stringify({ bar, rev, series: SERIES })})`); s.h.flushFrames() }
+const ws = (s, bar, rev) => { s.h.run(`applyRealtimeBase(${JSON.stringify({ bar, rev, series: SERIES, epoch: EPOCH })})`); s.h.flushFrames() }
 const badge = s => s.h.run('qualityStateEl.textContent')
 function assertCanonical(s, bar, label) {
   assert.equal(s.h.run('JSON.stringify(page.bars.at(-1))'), JSON.stringify(bar), `${label}: canonical newest`)
@@ -178,8 +183,8 @@ test('/history latest row differing only in quality is display-only; numeric con
     const done = s.h.run('catchUpHistory(wsGeneration, new Map())'); await tick(5)
     const req = s.h.run('__fetchQ.at(-1)'); assert.match(req.url, /\/history/)
     const prev = s.h.run('page.bars.at(-2)')
-    req.resolve({ ok: true, status: 200, json: async () => clone({ ...FX.history, bars: [prev, row], has_more_before: true, has_more_after: false,
-      oldest_time: prev.time, newest_time: T, validity: [{ time: prev.time, rev: 1, valid: true }, { time: T, rev: 5, valid: true }] }) })
+    req.resolve({ ok: true, status: 200, json: async () => clone(compactHistory({ ...FX.history, bars: [prev, row], has_more_before: true, has_more_after: false,
+      oldest_time: prev.time, newest_time: T, validity: [{ time: prev.time, rev: 1, valid: true }, { time: T, rev: 5, valid: true }] })) })
     assert.equal(await done, true); s.h.flushFrames(); await s.settle()
   }
   const before = state(s)

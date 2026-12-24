@@ -29,7 +29,8 @@ async function harness() {
   return { panel, sockets, calls, advance, now: () => t }
 }
 function rowsFor(b) { return { unit: b.base, best_bid: b.bids[0][0], best_ask: b.asks[0][0], rows: [{ price: b.asks[0][0], bid: 0, ask: b.asks[0][1] }, { price: b.bids[0][0], bid: b.bids[0][1], ask: 0 }] } }
-const frame = (symbol, generation, seq) => ({ data: JSON.stringify({ type: "book", status: "live", source: { exchange: "binance", market: "usdm", symbol }, base: symbol, quote: "USDT", generation, seq, exchange_time_ms: 1,
+let wireRev = 0 // server publish revision: every snapshot carries one
+const frame = (symbol, generation, seq) => ({ data: JSON.stringify({ type: "book", status: "live", source: { exchange: "binance", market: "usdm", symbol }, base: symbol, quote: "USDT", generation, seq, rev: ++wireRev, exchange_time_ms: 1,
   bids: [[100, 1]], asks: [[101, 2]], coverage: { bid_floor: 99, ask_ceiling: 102 } }) })
 const flush = () => new Promise(r => setImmediate(r))
 const BTC = { exchange: "binance", market: "usdm", symbol: "BTC" }

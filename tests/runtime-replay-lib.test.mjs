@@ -1,8 +1,10 @@
 // Unit tests for the runtime-replay QA harness helpers (no browser).
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import zlib from 'node:zlib'
-import { makeBars, qualityOnly, numericUpdate, numericKeysChanged, historyPage, bookFrame, wsTextFrame, decodePng, parseColor, pixelCensus, diffCounters, cloneBytes, SERIES, CONTRACT_SERIES, SOURCE, qualityFor, postKey, bodyBytes, opTotals, opBreakdown, BAR_OPS, historyKind, historyCounts, pageLoads, splitOlderPages, soakFrameKind, scalarOf, numericCheck, freshBar, applyBar, continuityErrors, makeMarket, historyComputePosts } from './runtime-replay-lib.mjs'
+import { decodeHistoryQuality } from '../static/js/chart.js'
+import { makeBars, qualityOnly, numericUpdate, numericKeysChanged, historyPage, bookFrame, wsTextFrame, decodePng, parseColor, pixelCensus, diffCounters, cloneBytes, SERIES, CONTRACT_SERIES, SOURCE, qualityFor, postKey, bodyBytes, opTotals, opBreakdown, BAR_OPS, BOOK_OPS, historyKind, historyCounts, pageLoads, splitOlderPages, soakFrameKind, scalarOf, numericCheck, freshBar, applyBar, continuityErrors, makeMarket, historyComputePosts, EPOCH, compactHistory, historyPageErrors, metaPayload, wireViolations } from './runtime-replay-lib.mjs'
 
 function encodePng(w, h, rgba, filter) {
   const bpp = 4, stride = w * 4, rows = []
@@ -69,10 +71,51 @@ test('history paging: initial, before, after', () => {
   const c = p(`limit=500&after=${bars[89].time}`); assert.equal(c.bars.length, 10); assert.equal(c.has_more_after, false)
 })
 
+test('history wire: per-bar evidence travels only as sparse quality_v1 rows the shipped decoder restores', () => {
+  const market = makeMarket(1_800_000_000, 5, 10), before = JSON.parse(JSON.stringify(market))
+  const page = JSON.parse(JSON.stringify(historyPage(market, new URLSearchParams('limit=8'))))
+  assert.equal(page.series, SERIES); assert.equal(page.epoch, EPOCH)
+  assert.ok(page.bars.every(b => !Object.hasOwn(b, 'quality')))
+  assert.deepEqual(page.quality_v1.map(q => q.slice(0, 2)), [3, 4, 5, 6, 7].map(i => [i, page.bars[i].time]))
+  assert.deepEqual(historyPageErrors(page), [])
+  assert.deepEqual(decodeHistoryQuality(page).bars, before.slice(-8))
+  assert.deepEqual(market, before, 'the store (and so /ws) keeps bar.quality')
+  // No evidence in range: the key is absent, not an empty array.
+  const bare = historyPage(market, new URLSearchParams(`limit=3&before=${market[4].time}`))
+  assert.equal(bare.bars.length, 3); assert.equal(Object.hasOwn(bare, 'quality_v1'), false)
+  assert.deepEqual(historyPageErrors(bare), [])
+})
+
+test('historyPageErrors rejects per-bar quality, empty or misaligned evidence, foreign series and missing epoch', () => {
+  const good = () => historyPage(makeMarket(1_800_000_000, 5, 6), new URLSearchParams('limit=6'))
+  assert.deepEqual(historyPageErrors(good()), [])
+  for (const breakIt of [p => { p.bars[0].quality = null }, p => { p.quality_v1 = [] }, p => { p.quality_v1[0][1] += 60 }, p => { delete p.series }, p => { p.series = CONTRACT_SERIES }, p => { delete p.epoch }]) {
+    const p = good(); breakIt(p); assert.equal(historyPageErrors(p).length, 1, breakIt.toString())
+  }
+  const already = compactHistory(good())
+  assert.deepEqual(already, good(), 'encoding an encoded page keeps its evidence')
+})
+
+test('meta payload advertises the exact producer instruments and both series', () => {
+  const producer = JSON.parse(fs.readFileSync(new URL('./fixtures/usdc-producer-instruments.json', import.meta.url), 'utf8'))
+  const m = metaPayload(['spot', 'usdm'])
+  assert.equal(m.spot_series, SERIES); assert.equal(m.contract_series, CONTRACT_SERIES)
+  assert.deepEqual(m.exchanges, [{ exchange: 'binance', markets: ['spot', 'usdm'], symbols: ['BTC'] }])
+  assert.deepEqual(m.instruments, producer.filter(i => i.exchange === 'binance' && i.symbol === 'BTC' && ['spot', 'usdm'].includes(i.market)))
+  assert.deepEqual(metaPayload(['spot']).instruments.map(i => i.market), ['spot'])
+})
+
+test('wireViolations: retired opt-ins and missing or wrong series are caught, current requests are not', () => {
+  const ok = ['/history?market=spot&series=spot-v1&limit=5', '/ws?market=spot&series=spot-v1', 'ws://127.0.0.1:1/ws?market=usdm&series=contracts-drb-v1', '/book?market=spot&symbol=BTC', '/js/app.js?v=1']
+  const bad = ['/history?market=spot&limit=5', '/history?market=spot&series=spot-v1&quality=compact-v1', '/ws?market=spot', '/ws?market=spot&series=spot-v1&heartbeat=1', '/history?market=usdm&series=spot-v1', '/book?market=spot&delta=1']
+  assert.deepEqual(wireViolations([...ok, ...bad]), bad)
+})
+
 test('book frame is live, sorted, inside coverage', () => {
   const f = bookFrame(7, 30000)
   assert.equal(f.type, 'book'); assert.equal(f.status, 'live'); assert.equal(f.seq, 7)
   assert.ok(f.bids.every((x, i) => !i || x[0] < f.bids[i - 1][0])); assert.ok(f.asks.every((x, i) => !i || x[0] > f.asks[i - 1][0]))
+  assert.ok(Number.isSafeInteger(f.rev) && f.rev > 0); assert.ok(bookFrame(8, 30000).rev > f.rev) // every snapshot carries a rising rev
   assert.ok(f.bids[0][0] < f.asks[0][0]); assert.equal(f.coverage.bid_floor, f.bids.at(-1)[0])
 })
 
@@ -104,21 +147,24 @@ test('diffCounters and cloneBytes', () => {
 })
 
 
-test('worker accounting: compute by op with UTF-8 body bytes; book op excluded from bar ops', () => {
+test('worker accounting: compute by op with UTF-8 body bytes; book and book_update ops stay distinct and out of bar ops', () => {
   assert.equal(postKey({ type: 'compute', op: 3, body: '{}' }), 'op3')
   assert.equal(postKey({ type: 'load', bytes: new Uint8Array(4) }), 'load')
   assert.equal(postKey({ cmd: 'x' }), 'x'); assert.equal(postKey('s'), 'string')
   assert.equal(bodyBytes({ type: 'compute', body: 'a\u00e9\u20ac\u{1F600}' }), 1 + 2 + 3 + 4)
   assert.equal(bodyBytes({ type: 'load' }), 0); assert.equal(bodyBytes({ body: new Uint8Array(9) }), 9)
-  const byType = { load: { n: 1, bytes: 100, body: 0 }, op1: { n: 2, bytes: 50, body: 20 }, op3: { n: 5, bytes: 30, body: 10 }, op4: { n: 8, bytes: 900, body: 400 } }
+  const byType = { load: { n: 1, bytes: 100, body: 0 }, op1: { n: 2, bytes: 50, body: 20 }, op3: { n: 5, bytes: 30, body: 10 }, op4: { n: 8, bytes: 900, body: 400 }, op5: { n: 3, bytes: 60, body: 25 } }
   assert.deepEqual(opTotals(byType), { posts: 7, bytes: 80, body: 30 })
   assert.deepEqual(opTotals(byType, [4]), { posts: 8, bytes: 900, body: 400 })
+  assert.deepEqual(opTotals(byType, [5]), { posts: 3, bytes: 60, body: 25 })
+  assert.deepEqual(opTotals(byType, BOOK_OPS), { posts: 11, bytes: 960, body: 425 })
   assert.deepEqual(opTotals({}), { posts: 0, bytes: 0, body: 0 })
-  assert.deepEqual(Object.keys(opBreakdown(byType)), ['history', 'live_update', 'book'])
-  assert.deepEqual(BAR_OPS, [1, 2, 3])
+  assert.deepEqual(Object.keys(opBreakdown(byType)), ['history', 'live_update', 'book', 'book_update'])
+  assert.deepEqual(opBreakdown(byType).book_update, { n: 3, bytes: 60, body: 25 }); assert.equal(opBreakdown(byType).book.n, 8)
+  assert.deepEqual(BAR_OPS, [1, 2, 3]); assert.deepEqual(BOOK_OPS, [4, 5])
   // Regression: book frames during a quality-only window are not bar work.
-  const q = diffCounters({ byType: { op4: { n: 1, bytes: 9, body: 4 } } }, { byType: { op4: { n: 9, bytes: 81, body: 36 } } })
-  assert.equal(opTotals(q.byType).posts, 0); assert.equal(opTotals(q.byType, [4]).posts, 8)
+  const q = diffCounters({ byType: { op4: { n: 1, bytes: 9, body: 4 } } }, { byType: { op4: { n: 9, bytes: 81, body: 36 }, op5: { n: 5, bytes: 40, body: 20 } } })
+  assert.equal(opTotals(q.byType).posts, 0); assert.equal(opTotals(q.byType, [4]).posts, 8); assert.equal(opTotals(q.byType, [5]).posts, 5)
 })
 
 test('history kinds: reconciliation/probe requests are not page loads; idle vs warm-up older pages', () => {
@@ -207,6 +253,6 @@ test('makeMarket: independent fresh fixture per session', () => {
 
 test('historyComputePosts counts op1 only', () => {
   assert.equal(historyComputePosts({ op1: { n: 2 }, op2: { n: 5 }, op3: { n: 7 } }), 2)
-  assert.equal(historyComputePosts({ op3: { n: 7 }, op4: { n: 1 } }), 0)
+  assert.equal(historyComputePosts({ op3: { n: 7 }, op4: { n: 1 }, op5: { n: 2 } }), 0)
   assert.equal(historyComputePosts(undefined), 0)
 })

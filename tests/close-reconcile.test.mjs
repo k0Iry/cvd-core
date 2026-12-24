@@ -20,6 +20,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { createLocalCompute, createCoordinator } from '../static/wasm-host/host-bridge.js'
+import { compactHistory } from './runtime-replay-lib.mjs'
 
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL('../static/wasm-host/cvd_browser_coordinator.wasm', import.meta.url))
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/plugin-web.json', import.meta.url)))
@@ -36,7 +37,7 @@ const T = HIST.at(-1).time                                   // forming bar that
 const forming = { ...HIST.at(-1), ad: 200 }                  // live forming frame: ad 200
 const next = clone(FX.live.append_bar.bar)                   // new forming bar (T+1)
 const closed = { ...forming, ad: 300 }                       // confirmed history: ONLY ad 200 -> 300
-const SERIES = FX.live.append_bar.series
+const { series: SERIES, epoch: EPOCH } = FX.live.append_bar
 
 // Flow per the fixture descriptor: per-bar, mode selects source/aggregate inputs.
 function flowOut(bars, mode) {
@@ -119,8 +120,8 @@ async function setup({ agg = false, hold = false } = {}) {
   const settle = async () => { for (let i = 0; i < 6; i++) { while (held.length) held.shift()(); await tick(); h.flushFrames() } }
   await settle()
   // Close: the forming bar's last live frame, then the next bar's append.
-  h.run(`applyRealtimeBase(${JSON.stringify({ bar: forming, rev: 1, series: SERIES })})`)
-  h.run(`applyRealtimeBase(${JSON.stringify({ bar: next, rev: 1, series: SERIES })})`)
+  h.run(`applyRealtimeBase(${JSON.stringify({ bar: forming, rev: 1, series: SERIES, epoch: EPOCH })})`)
+  h.run(`applyRealtimeBase(${JSON.stringify({ bar: next, rev: 1, series: SERIES, epoch: EPOCH })})`)
   h.flushFrames(); await settle()
   assert.equal(h.run('page.bars.length'), HIST.length + 1)
   assert.equal(h.run('page.bars.at(-2).ad'), 200)
@@ -134,8 +135,8 @@ async function catchUp(s, forming = next, rev = 1, row = closed) {
   await tick(5)
   const req = s.h.run('__fetchQ.at(-1)')
   assert.match(req.url, /\/history/)
-  const body = clone({ ...FX.history, bars: [row, forming], has_more_before: true, has_more_after: false, oldest_time: T, newest_time: forming.time,
-    validity: [{ time: T, rev: 1, valid: true }, { time: forming.time, rev, valid: true }] })   // producer row authority (>= cached live rev)
+  const body = clone(compactHistory({ ...FX.history, bars: [row, forming], has_more_before: true, has_more_after: false, oldest_time: T, newest_time: forming.time,
+    validity: [{ time: T, rev: 1, valid: true }, { time: forming.time, rev, valid: true }] }))   // producer row authority (>= cached live rev)
   req.resolve({ ok: true, status: 200, json: async () => body })
   assert.equal(await done, true)
 }
@@ -209,6 +210,61 @@ test('Agg on: the same reconcile updates only the corrected bar downstream (300)
   assert.equal(value(s, 'aggregate'), 300, 'aggregate output = 300'); assert.equal(rendered(s), 300, 'rendered Flow delta = 300')
 })
 
+// Adjacent double (one ULP away from zero): the smallest possible correction.
+function oneUlp(x) {
+  const f = new Float64Array([x]), bits = new BigInt64Array(f.buffer)
+  bits[0] += 1n
+  return f[0]
+}
+
+// Producer determinism contract, browser side: an identical canonical aggregate
+// row costs nothing downstream, while any real f64 change (no epsilon) does.
+test('Agg on: identical closed-bar reconciles do no compute/render work; a 1 ULP ac-only correction recomputes exactly once', async () => {
+  const s = await setup({ agg: true })
+  const points = () => s.h.series.map(x => [...x.data])
+  const columns = () => s.h.run('[...localValues].map(([k, col]) => [k, col, [...col]])')
+  const state = () => ({ ...snapshot(s), bars: s.h.run('page.bars'), rows: [...s.h.run('page.bars')], dataRevision: s.h.run('dataRevision'),
+    coord: s.c.stats().calls, fetches: s.h.run('__fetchQ.length'), points: points(), columns: columns() })
+  const before = state()
+  assert.ok(before.points.some(d => d.length) && before.columns.length, 'precondition: rendered points and computed values exist')
+
+  for (let round = 1; round <= 3; round++) {
+    const label = `identical reconcile ${round}`
+    await catchUp(s, next, 1, forming)                         // fresh JSON objects, same canonical values
+    assert.equal(s.h.frames.size, 0, `${label}: no frame queued`)
+    await s.settle()
+    const now = state()
+    assert.equal(now.fetches, before.fetches + round, `${label}: went through /history`)
+    assert.equal(now.bars, before.bars, `${label}: same canonical array`)
+    assert.ok(now.rows.length === before.rows.length && now.rows.every((b, i) => b === before.rows[i]), `${label}: same row objects`)
+    assert.equal(now.dataRevision, before.dataRevision, `${label}: no data revision`)
+    assert.equal(now.historyRevision, before.historyRevision, `${label}: no history revision`)
+    assert.equal(now.coord, before.coord, `${label}: Rust coordinator not entered`)
+    assert.equal(now.calls, before.calls, `${label}: no Worker compute`)
+    assert.equal(now.setBars, before.setBars, `${label}: no setBars`)
+    assert.deepEqual(s.h.writes.slice(before.writes), [], `${label}: no chart write`)
+    assert.ok(now.points.length === before.points.length && now.points.every((d, i) =>
+      d.length === before.points[i].length && d.every((p, j) => p === before.points[i][j])), `${label}: same rendered point objects`)
+    assert.ok(now.columns.length === before.columns.length && now.columns.every(([k, col, entries], i) => {
+      const [k0, col0, entries0] = before.columns[i]
+      return k === k0 && col === col0 && entries.length === entries0.length && entries.every(([t, v], j) => t === entries0[j][0] && Object.is(v, entries0[j][1]))
+    }), `${label}: same computed values`)
+  }
+
+  // Positive control on the same session and entry point.
+  const ac = oneUlp(forming.ac), corrected = { ...forming, ac }
+  assert.notEqual(ac, forming.ac)
+  assert.equal(oneUlp(-1), -1 - Number.EPSILON, 'oneUlp is the adjacent double')
+  await catchUp(s, next, 1, corrected); s.h.flushFrames(); await s.settle()
+  assertNoReset(s, before, '1 ULP reconcile')
+  assert.equal(s.h.run('dataRevision'), before.dataRevision + 1, '1 ULP: exactly one data revision')
+  assert.deepEqual(norm(s.h.run('page.bars.at(-2)')), norm(corrected), 'cache: only ac changed, exact')
+  const work = s.calls.slice(before.calls)
+  assert.deepEqual(work.map(c => [c.op, c.mode]), [[3, 'aggregate']], '1 ULP: exactly one incremental aggregate compute')
+  assert.deepEqual(work[0].body.ops, [{ op: 'replace', bar: norm(corrected) }], '1 ULP: Rust delivers only the exact corrected row')
+  assert.equal(value(s, 'aggregate'), 200, 'Flow does not read ac: value recomputed, not withdrawn'); assert.equal(rendered(s), 200)
+})
+
 // Matched in-flight + hidden run; `row` is what /history serves for the closed bar.
 // `atHidden` runs while still hidden. Returns per-phase deltas so the corrected
 // run is compared with an uncorrected control: resumeUpdates() queues a chart
@@ -216,7 +272,7 @@ test('Agg on: the same reconcile updates only the corrected bar downstream (300)
 async function hiddenInFlight(row, atHidden = () => {}) {
   const s = await setup({ agg: true, hold: true })
   const forming2 = { ...next, trades: next.trades + 1 }
-  s.h.run(`applyRealtimeBase(${JSON.stringify({ bar: forming2, rev: 2, series: SERIES })})`)
+  s.h.run(`applyRealtimeBase(${JSON.stringify({ bar: forming2, rev: 2, series: SERIES, epoch: EPOCH })})`)
   await tick(); assert.ok(s.held.length, 'a plugin compute is in flight')
   s.h.run('document.hidden = true'); s.h.emit('document', 'visibilitychange')
   const before = snapshot(s)

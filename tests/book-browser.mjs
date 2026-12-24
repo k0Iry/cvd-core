@@ -11,12 +11,10 @@
 // hub runs against public Binance USD-M depth (bounded live run).
 //
 //   CVD_SERVED_CHAIN_DIR / CVD_SERVED_STATIC_DIR  as tests/served-chain-browser.mjs
-//   CVD_BOOK_WASM     path to cvd_indicator_orderbook.wasm (candidate)
-//   CVD_LEGACY_WASM_DIR dir with caller-supplied bar plugins cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm
-//                       (any WASM v1 build; the env name is historical)
+//   CVD_BOOK_WASM     path to cvd_indicator_orderbook.wasm (candidate); replay
+//                     requires it to declare context.book_delta (op 5 chain)
+//   CVD_BAR_WASM_DIR  dir with caller-supplied bar plugins cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm
 //   CVD_BOOK_SHOTS    dir for screenshots
-//   CVD_EXPECT_BOOK_DELTA=1  additionally require incremental book input
-//                     (op 5) from an opted-in plugin; unset = legacy suite
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -26,9 +24,8 @@ import { teardown } from './harness-teardown.mjs'
 const DIR = process.env.CVD_SERVED_CHAIN_DIR
 const STATIC = process.env.CVD_SERVED_STATIC_DIR
 const BOOK = process.env.CVD_BOOK_WASM
-const LEGACY = process.env.CVD_LEGACY_WASM_DIR
+const BARS = process.env.CVD_BAR_WASM_DIR
 const SHOTS = process.env.CVD_BOOK_SHOTS
-const DELTA = process.env.CVD_EXPECT_BOOK_DELTA === '1'
 const CHROMIUM = process.env.CVD_CHROMIUM || '/usr/bin/chromium'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const checks = []
@@ -65,7 +62,7 @@ function expectedRows(mid, tick, levels, overrides) {
 }
 const q3 = v => v === '' ? '' : (v >= 1 ? fmt(v, 3) : fmt(v, 4))
 
-// CVD_EXPECT_BOOK_DELTA=1: observes the REAL Worker traffic (op 4 full book,
+// Observes the REAL Worker traffic (op 4 full book,
 // op 5 patch) and its replies. Installed before any page script. A subclass, so
 // its reply listener precedes the bridge's onmessage: the next compute may be
 // posted from a microtask of that handler. `basis` is the last book this Worker
@@ -109,6 +106,26 @@ const BOOK_CAPTURE = `(() => {
     terminate() { for (const e of this.__book.open.values()) e.state = 'cancelled'; this.__book.open.clear(); this.__book.basis = null; return super.terminate() }
   }
 })()`
+// Direct /book subscriber (no page): rebuilds full frames from the revisioned
+// wire independently of book-panel.js; `wire.bad` lists every broken chain.
+const wire = { deltas: 0, bad: [] }
+function bookPeer(query) {
+  const s = new WebSocket(`ws://127.0.0.1:${info.port}/book?${query}`), frames = []
+  let last = null
+  const apply = (side, changes, sign) => { const m = new Map(side); for (const [p, q] of changes) { if (q === 0) m.delete(p); else m.set(p, q) } return [...m].sort((a, b) => sign * (a[0] - b[0])) }
+  s.onmessage = e => {
+    const f = JSON.parse(e.data), bad = why => { wire.bad.push([query, why, f.type, f.rev, f.base_rev, last?.rev]) }
+    if (!Number.isSafeInteger(f.rev)) return bad('rev')
+    if (f.type === 'book') { last = f; frames.push(f); return }
+    if (f.type !== 'book_delta') return bad('type')
+    if (!last || f.base_rev !== last.rev || f.rev <= f.base_rev || f.generation !== last.generation) return bad('chain')
+    const { base_rev, levels, ...rest } = f, bids = apply(last.bids, f.bids, -1), asks = apply(last.asks, f.asks, 1)
+    if (bids.length !== levels[0] || asks.length !== levels[1]) return bad('levels')
+    wire.deltas++
+    last = { ...rest, type: 'book', bids, asks }; frames.push(last)
+  }
+  return { s, frames }
+}
 const bookLog = () => evaluate('window.__bookCap.log')
 const brief = es => JSON.stringify(es.map(e => e && [e.worker, e.op, e.source, e.generation, e.base, e.seq, e.bytes, e.levels, e.state, e.hidden, e.patch]))
 // First book compute matching `pred` is a completed, visible full input.
@@ -160,7 +177,7 @@ try {
     if (m.method === 'Network.webSocketCreated') sockets.push(m.params.url) })
   await call('Runtime.enable'); await call('Network.enable'); await call('DOM.enable'); await call('Page.enable')
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-  if (DELTA) await call('Page.addScriptToEvaluateOnNewDocument', { source: BOOK_CAPTURE })
+  await call('Page.addScriptToEvaluateOnNewDocument', { source: BOOK_CAPTURE })
   await call('Page.navigate', { url: `${BASE}/?exchange=binance&market=usdm&symbol=BTC&tf=1m` })
   await waitFor(`!!window.__cvdLocal && !!window.__cvdLocal.host() && !!window.__cvdLocal.book()`, 30000)
   const L = 'window.__cvdLocal'
@@ -286,20 +303,22 @@ try {
   check('no_book_socket_without_demand', !sockets.some(u => u.includes('/book')), sockets.join(','))
 
   // Caller-supplied CVD/Flow bar plugins coexist with the book plugin: import and compute.
-  if (LEGACY) {
-    for (const f of ['cvd_indicator_cvd.wasm', 'cvd_indicator_flow.wasm']) check(`legacy_import_${f}`, await importFile(path.join(LEGACY, f)))
+  if (BARS) {
+    for (const f of ['cvd_indicator_cvd.wasm', 'cvd_indicator_flow.wasm']) check(`bar_import_${f}`, await importFile(path.join(BARS, f)))
     for (const pid of ['cvd', 'flow']) await toggle(pid, true)
     try { await waitFor(`[...${L}.values().keys()].some(k => k.startsWith('cvd/')) && [...${L}.values().keys()].some(k => k.startsWith('delta/') || k.startsWith('flow/'))`, 60000) }
     catch (e) { await shot('diag.png'); console.log('EXC', exceptions.join('\n')); console.log('DIAG', JSON.stringify(await evaluate(`(async () => ({ keys: [...${L}.values().keys()], recs: [...${L}.records().values()].map(r => [r.id, r.enabled]), running: ${L}.compute().running(), rev: ${L}.revision(), stats: ${L}.compute().stats(), rt: ${L}.compute().runtime('cvd'), idle: ${L}.compute().idle(), hist: await (await fetch('/history?exchange=binance&market=usdm&symbol=BTC&tf=1m&series=contracts-drb-v1&limit=5')).text().then(t => t.slice(0, 300)), status: document.getElementById('status').textContent, bars: document.getElementById('plugin-state').title }))()`))); throw e }
     const keys = await evaluate(`[...${L}.values().keys()]`)
     const n = await evaluate(`(${L}.values().get(${JSON.stringify((await evaluate(`[...${L}.values().keys()].find(k => k.startsWith('cvd/'))`)))}) ?? new Map()).size`)
-    check('legacy_cvd_flow_compute_values', n >= 300, `n=${n} keys=${keys}`)
+    check('bar_cvd_flow_compute_values', n >= 300, `n=${n} keys=${keys}`)
   }
 
   check('import_orderbook_plugin', await importFile(BOOK))
   const desc = await evaluate(`${L}.records().get('orderbook')?.descriptor`)
   check('orderbook_descriptor_book_input', desc?.inputs?.[0] === 'order_book' && desc?.outputs?.[0]?.type === 'price_levels', JSON.stringify(desc))
-  if (DELTA) check('delta_descriptor_opt_in', desc?.context?.book_delta === true, JSON.stringify(desc?.context))
+  // Optional per plugin (snapshot-only is valid); the replay chain needs it.
+  const incremental = desc?.context?.book_delta === true
+  if (!real) check('delta_descriptor_opt_in', incremental, JSON.stringify(desc?.context))
   check('orderbook_not_a_bar_series_plugin', !(await evaluate(`${L}.compute().running?.() ?? []`)).includes('orderbook'))
 
   if (!real) {
@@ -408,11 +427,11 @@ try {
       check('lifecycle_book_no_late_fault_keeps_advancing', late.bs.plugins[0].fault === null && late.bs.status.state === 'live' && late.bs.plugins[0].seq === btcU && JSON.stringify(d.rows) === JSON.stringify(want) && late.workers === 1, JSON.stringify({ st: late.bs.status, f: late.bs.plugins[0].fault, seq: late.bs.plugins[0].seq, btcU, w: late.workers }))
       const st1 = await mailbox({ op: 'state' })
       check('lifecycle_book_one_socket_one_upstream', sockets.filter(u => u.includes('/book')).length === sockets0 && st1.connects.BTCUSDT === c0 && JSON.stringify(st1.active) === JSON.stringify([['binance/usdm/BTC', 1]]), JSON.stringify([sockets0, st1.connects, st1.active]))
-      check('lifecycle_bars_driver_resumed_healthy', late.bars === false && (!LEGACY || await evaluate(valuesReady)), String(late.bars))
+      check('lifecycle_bars_driver_resumed_healthy', late.bars === false && (!BARS || await evaluate(valuesReady)), String(late.bars))
       await evaluate(`(delete ${H}.compute, true)`)
     }
     // V. Incremental book input over the scripted feed (same Worker as U's return).
-    if (DELTA) {
+    {
       let log = await bookLog()
       const cut = log.findLastIndex(e => e.state === 'cancelled'), back = log[cut + 1]
       check('delta_hidden_return_new_worker_full', cut >= 0 && back?.op === 4 && back.state === 'ok' && !back.hidden && back.worker !== log[cut].worker, brief([log[cut], back]))
@@ -467,7 +486,7 @@ try {
     d = await dom()
     want = expectedRows(30010, 0.1, 200, []).map(r => [q3(r[0]), r[1], q3(r[2])])
     check('resync_new_generation_exact_rows', JSON.stringify(d.rows) === JSON.stringify(want), JSON.stringify(d.rows.slice(0, 3)))
-    if (DELTA) { const g = (await bookState()).generation; await checkFirstFull('delta_new_generation_full', e => e.source === 'binance/usdm/BTC' && e.generation === g) }
+    { const g = (await bookState()).generation; await checkFirstFull('delta_new_generation_full', e => e.source === 'binance/usdm/BTC' && e.generation === g) }
     // D. silent exchange feed => stale (server timer), withdrawn.
     await waitFor(`/stale \\(stale_feed\\)/.test(document.querySelector('#book-panel .book-status')?.textContent ?? '')`, 12000)
     check('silent_feed_stale_withdrawn', (await dom()).rows.length === 0)
@@ -508,7 +527,7 @@ try {
     d = await dom()
     want = expectedRows(2000, 0.01, 1000, []).map(r => [q3(r[0]), r[1], q3(r[2])])
     check('eth_rows_exact_and_distinct', JSON.stringify(d.rows) === JSON.stringify(want) && /ETHUSDT/.test(d.venue) && /qty ETH/.test(d.title), JSON.stringify(d.rows.slice(0, 3)))
-    if (DELTA) await checkFirstFull('delta_new_source_full', e => e.source === 'binance/usdm/ETH')
+    await checkFirstFull('delta_new_source_full', e => e.source === 'binance/usdm/ETH')
     // Keep the scripted ETH feed alive (empty diffs continue the pu chain) while
     // parameters/layout are exercised; results must stay admitted, not aged out.
     let ethU = 501, pumping = true
@@ -813,7 +832,7 @@ try {
     {
       const CK = [['spot', 'spot:BTCUSDT', 31000], ['usdm', 'BTCUSDT', 33000], ['spot_usdc', 'spot:BTCUSDC', 32000], ['usdm_usdc', 'BTCUSDC', 34000]]
       const c0 = (await mailbox({ op: 'state' })).connects
-      const subs = CK.map(([m]) => { const s = new WebSocket(`ws://127.0.0.1:${info.port}/book?exchange=binance&market=${m}&symbol=BTC`); const frames = []; s.onmessage = e => frames.push(JSON.parse(e.data)); return { m, s, frames } })
+      const subs = CK.map(([m]) => ({ m, ...bookPeer(`exchange=binance&market=${m}&symbol=BTC`) }))
       for (let i = 0; i < 200; i++) { st = await mailbox({ op: 'state' }); if (CK.every(([, sk]) => (st.connects[sk] ?? 0) > (c0[sk] ?? 0))) break; await sleep(50) }
       const act = Object.fromEntries(st.active)
       check('concurrent_four_independent_producers', CK.every(([m, sk]) => (act[`binance/${m}/BTC`] ?? 0) >= 1 && st.connects[sk] === (c0[sk] ?? 0) + 1), JSON.stringify([st.active, st.connects]))
@@ -912,7 +931,7 @@ try {
       await mailbox({ op: 'snapshot', sym: 'spot:BTCUSDT', id: 90000, mid: 31000, tick: 0.1, levels: 300 })
       const XS = [['binance', 'spot:BTCUSDT'], ['coinbase', 'coinbase:BTC-USD']]
       const c0 = (await mailbox({ op: 'state' })).connects
-      const subs = XS.map(([ex]) => { const s = new WebSocket(`ws://127.0.0.1:${info.port}/book?exchange=${ex}&market=spot&symbol=BTC`); const frames = []; s.onmessage = e => frames.push(JSON.parse(e.data)); return { ex, s, frames } })
+      const subs = XS.map(([ex]) => ({ ex, ...bookPeer(`exchange=${ex}&market=spot&symbol=BTC`) }))
       for (let i = 0; i < 200; i++) { st = await mailbox({ op: 'state' }); if (XS.every(([, sk]) => (st.connects[sk] ?? 0) > (c0[sk] ?? 0))) break; await sleep(50) }
       const act = Object.fromEntries(st.active)
       check('xex_two_producers_same_market_symbol', (act['binance/spot/BTC'] ?? 0) >= 1 && (act['coinbase/spot/BTC'] ?? 0) >= 1 && XS.every(([, sk]) => st.connects[sk] === (c0[sk] ?? 0) + 1), JSON.stringify([st.active, st.connects]))
@@ -1038,7 +1057,7 @@ try {
       // same exchange+symbol, different market/native/quote/seq kind.
       const XS = [['spot', 'coinbase:BTC-USD'], ['usdc', 'coinbase:BTC_USDC-PERPETUAL']]
       const c0 = (await mailbox({ op: 'state' })).connects
-      const subs = XS.map(([mk]) => { const s = new WebSocket(`ws://127.0.0.1:${info.port}/book?exchange=coinbase&market=${mk}&symbol=BTC`); const frames = []; s.onmessage = e => frames.push(JSON.parse(e.data)); return { mk, s, frames } })
+      const subs = XS.map(([mk]) => ({ mk, ...bookPeer(`exchange=coinbase&market=${mk}&symbol=BTC`) }))
       for (let i = 0; i < 200; i++) { st = await mailbox({ op: 'state' }); if (XS.every(([, sk]) => (st.connects[sk] ?? 0) > (c0[sk] ?? 0))) break; await sleep(50) }
       const act = Object.fromEntries(st.active)
       check('cbx_spot_vs_drb_two_producers', (act['coinbase/spot/BTC'] ?? 0) >= 1 && (act['coinbase/usdc/BTC'] ?? 0) >= 1 && XS.every(([, sk]) => st.connects[sk] === (c0[sk] ?? 0) + 1), JSON.stringify([st.active, st.connects]))
@@ -1116,7 +1135,8 @@ try {
     await waitFor(`${B}.state().status.state === 'live' && ${B}.state().plugins[0]?.rows === 14`, 15000)
     const clicksBefore = toggleClicks
     await mailbox({ op: 'snapshot', sym: 'BTCUSDT', id: 4000, mid: 30030, tick: 0.1, levels: 200 })
-    if (DELTA) await auditDelta('delta_replay_chain')
+    check('direct_subscribers_revisioned_chain', wire.deltas > 0 && wire.bad.length === 0, JSON.stringify({ deltas: wire.deltas, bad: wire.bad.slice(0, 5) }))
+    await auditDelta('delta_replay_chain')
     const sockR1 = sockets.length
     await reopen()
     const rec1 = await evaluate(`(() => { const r = ${L}.records().get('orderbook'); return { enabled: r?.enabled, params: r?.params } })()`)
@@ -1124,7 +1144,7 @@ try {
     await waitFor(`${B}.state().status.state === 'live' && ${B}.state().plugins[0]?.rows === 14 && ${B}.state().plugins[0].state === 'ready'`, 20000)
     d = await dom()
     check('reload_enabled_restores_params_and_computes_without_reenable', toggleClicks === clicksBefore && rec1.enabled === true && rec1.params?.rows === 7 && d.rows.length === 14 && /30,030\.1|30,029\.9/.test(JSON.stringify(d.rows)) && sockets.slice(sockR1).some(u => u.includes('/book')), JSON.stringify({ rec1, n: d.rows.length }))
-    if (DELTA) await checkFirstFull('delta_reload_full', () => true)
+    await checkFirstFull('delta_reload_full', () => true)
     // R2. disabled, then reload: stays disabled, no book socket/Worker/demand.
     await toggle('orderbook', false); await closeMenu(); await sleep(500)
     const sockR2 = sockets.length
@@ -1167,7 +1187,7 @@ try {
     console.log(`NOTE real spot input=${JSON.stringify(sli)}`)
     check('real_spot_btc_live_deep_input', /Binance spot BTCUSDT/.test(d.venue) && sli?.bids === 5000 && sli?.asks === 5000, JSON.stringify([d.venue, sli]))
     await shot('book-real-spot-btc.png')
-    if (DELTA) await auditDelta('delta_real_chain')
+    if (incremental) await auditDelta('delta_real_chain')
     await toggle('orderbook', false)
     await sleep(500)
     const st = await mailbox({ op: 'state' })
@@ -1176,7 +1196,7 @@ try {
   }
   const barsStatus1 = await evaluate(`document.getElementById('status').textContent`)
   console.log(`NOTE bars status before=${JSON.stringify(barsStatus0)} after=${JSON.stringify(barsStatus1)}`)
-  if (LEGACY) check('legacy_plugins_still_running', (await evaluate(`${L}.compute().running()`)).includes('cvd'))
+  if (BARS) check('bar_plugins_still_running', (await evaluate(`${L}.compute().running()`)).includes('cvd'))
   check('no_page_exceptions', exceptions.length === 0, exceptions.join('\n'))
   const allowed = e => e.method === 'GET' && ((e.url.startsWith('https://fonts.googleapis.com/css2?') && e.type === 'Stylesheet') || (e.url.startsWith('https://fonts.gstatic.com/') && e.type === 'Font'))
   check('no_browser_external_requests_outside_font_allowlist', external.filter(e => !allowed(e)).length === 0, JSON.stringify(external.filter(e => !allowed(e))))

@@ -10,7 +10,7 @@ const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(r => s
 const BTC = { exchange: "binance", market: "usdm", symbol: "BTC" }
 const plugin = { id: "a", name: "A", bytes: new ArrayBuffer(8), params: {}, loadKey: "a" }
 const BIDS = [[100, 1], [99, 2], [98, 3]], ASKS = [[101, 1], [102, 2], [103, 3]]
-const frame = (seq, bids = BIDS, asks = ASKS, extra = {}) => ({ type: "book", status: "live", source: BTC, base: "BTC", quote: "USDT", generation: 1, seq,
+const frame = (seq, bids = BIDS, asks = ASKS, extra = {}) => ({ type: "book", status: "live", source: BTC, base: "BTC", quote: "USDT", generation: 1, seq, rev: seq,
   exchange_time_ms: 1000 + seq, bids, asks, coverage: { bid_floor: 90, ask_ceiling: 110 }, ...extra })
 
 // One compute in flight per plugin, latest frame next, base_token = accepted.
@@ -124,7 +124,7 @@ test("first compute is a full snapshot, then exact ordered patches (change, dele
 
 test("patch spans every frame skipped while computing, not the latest wire delta", async () => {
   const h = await harness()
-  await h.send({ ...frame(1), rev: 1 })
+  await h.send(frame(1))
   h.manual = true
   const wire = (seq, rev, bids, asks) => h.raw({ ...frame(seq, bids, asks), type: "book_delta", rev, base_rev: rev - 1, levels: [3, 3] })
   wire(2, 2, [[100, 5]], [])
@@ -139,7 +139,7 @@ test("patch spans every frame skipped while computing, not the latest wire delta
   holds(h, frame(5, [[100, 5], [99, 6], [98, 8]]))
 })
 
-test("without the exact boolean opt-in every call is the unchanged legacy snapshot", async () => {
+test("without the exact boolean opt-in every call is the exact full snapshot", async () => {
   for (const delta of [null, false, "true", 1]) {
     const h = await harness({ delta })
     for (let s = 1; s <= 3; s++) await h.send(frame(s))
@@ -164,7 +164,7 @@ test("generation change and withdrawal reinitialize, then patch again", async ()
     await h.send(frame(1)); await h.send(frame(2))
     await h.send(frame(3, BIDS, ASKS, { generation: 2 }))
     assert.deepEqual(h.ops(), [4, 5, 4])
-    h.raw({ type: "book", status: "stale", source: BTC, bids: [], asks: [] })
+    h.raw({ type: "book", status: "stale", source: BTC, rev: 3, bids: [], asks: [] })
     await h.send(frame(4, BIDS, ASKS, { generation: 2 }))
     assert.deepEqual(h.ops(), [4, 5, 4, 4])
   }

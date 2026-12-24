@@ -107,7 +107,7 @@ test('Agg off: aggregate-only interior change is canonical-only (no recompute) a
 test('live WS correction of an interior bar uses the sparse patch', () => {
     const h = setup([bar(60), bar(120), bar(180), bar(240)])
     const hist = h.run('historyRevision')
-    h.run(`applyRealtimeBase({ bar: ${JSON.stringify(bar(120, 90))}, rev: 1 })`)
+    h.run(`applyRealtimeBase({ series: 'spot-v1', epoch: 1, bar: ${JSON.stringify(bar(120, 90))}, rev: 1 })`)
     h.flushFrames()
     assert.equal(h.run('__full'), 0)
     assert.ok(!h.writes.includes('setData'))
@@ -128,7 +128,7 @@ test('late WS bar strictly inside the cached span (no poison) is inserted struct
     const h = setup([bar(60), bar(180), bar(240), bar(300)])
     const hist = h.run('historyRevision')
     h.run('chart.timeScale().setVisibleLogicalRange({ from: 2, to: 3 })')
-    h.run(`applyRealtimeBase({ bar: ${JSON.stringify(bar(120, 130))}, rev: 1 })`)
+    h.run(`applyRealtimeBase({ series: 'spot-v1', epoch: 1, bar: ${JSON.stringify(bar(120, 130))}, rev: 1 })`)
     h.flushFrames()
     assert.deepEqual([...h.run('page.bars.map(b => b.time)')], [60, 120, 180, 240, 300])
     assert.equal(h.run('page.bars[1].price_close'), 130)
@@ -141,7 +141,7 @@ test('late WS bar strictly inside the cached span (no poison) is inserted struct
 test('late WS bar older than the cached start (evicted) is not resurrected', () => {
     const h = setup([bar(120), bar(180), bar(240)])
     const hist = h.run('historyRevision')
-    h.run(`applyRealtimeBase({ bar: ${JSON.stringify(bar(60, 130))}, rev: 1 })`)
+    h.run(`applyRealtimeBase({ series: 'spot-v1', epoch: 1, bar: ${JSON.stringify(bar(60, 130))}, rev: 1 })`)
     h.flushFrames()
     assert.deepEqual([...h.run('page.bars.map(b => b.time)')], [120, 180, 240])
     assert.equal(h.run('__full'), 0)
@@ -369,7 +369,7 @@ test('older requested page origins are never advanced by trimming', () => {
 test('direct WS appends respect the cap (no origin-dependent plugins)', () => {
     const { g, all, cap } = originSetup(0, { plugin: false })
     let t = all.at(-1).time
-    for (let i = 0; i < 3; i++) { t += 60; g.run(`chart.timeScale().setVisibleLogicalRange({ from: page.bars.length - 100, to: page.bars.length - 1 }); applyRealtimePayload({ bar: ${JSON.stringify(bar(t, 101))} })`) }
+    for (let i = 0; i < 3; i++) { t += 60; g.run(`chart.timeScale().setVisibleLogicalRange({ from: page.bars.length - 100, to: page.bars.length - 1 }); applyRealtimePayload({ series: 'spot-v1', epoch: 1, rev: 0, bar: ${JSON.stringify(bar(t, 101))} })`) }
     g.flushFrames()
     const len = g.run('page.bars.length')
     assert.ok(len <= cap, `bounded: ${len}`)
@@ -381,7 +381,7 @@ test('direct WS appends respect the cap (no origin-dependent plugins)', () => {
 test('direct WS appends respect safe trim for origin-dependent plugins', () => {
     const { g, all } = originSetup(0)
     g.run(`chart.timeScale().setVisibleLogicalRange({ from: page.bars.length - 100, to: page.bars.length - 1 })`)
-    g.run(`applyRealtimePayload({ bar: ${JSON.stringify(bar(all.at(-1).time + 60, 101))} })`)
+    g.run(`applyRealtimePayload({ series: 'spot-v1', epoch: 1, rev: 0, bar: ${JSON.stringify(bar(all.at(-1).time + 60, 101))} })`)
     assert.equal(g.run('page.bars[0].time'), all[300].time)
     assert.equal(g.run('localRequestedFrom'), all[1000].time)
 })

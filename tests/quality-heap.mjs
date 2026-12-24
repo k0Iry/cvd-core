@@ -1,11 +1,13 @@
 // Opt-in benchmark, never run by CI or the gates (not a *.test.mjs file):
 //   node tests/quality-heap.mjs /tmp/p1/p1-legacy.json /tmp/p1/p1-compact.json
-// Both arguments are Rust-emitted history responses for the SAME 1600 bars.
+// Both arguments are Rust-emitted JSON for the SAME 1600 bars: the canonical
+// page with inline quality (a baseline, never served) and the /history response.
 // Generate them with CVD_P1_OUT, a directory that must not exist yet:
 //   CVD_P1_OUT=/tmp/p1 cargo test -p cvd-server write_p1_history_measurement -- --ignored
 // It receives p1-{legacy,compact}.json and p1-enriched-{legacy,compact}.json.
-// Real Chromium loads the shipped static/js/chart.js, and each wire form goes
-// through JSON.parse + decodeHistoryQuality(page, { owned: true }) as in the app.
+// Real Chromium loads the shipped static/js/chart.js. The response goes through
+// JSON.parse + decodeHistoryQuality(page, { owned: true }) as in the app; the
+// baseline is only parsed.
 // Env: CHROME_BIN, CVD_STATIC_ROOT, CVD_HEAP_REPS (5), CVD_CPU_ITERS (200).
 // Exits non-zero on field mismatch or missing evidence, never on slow numbers.
 import assert from 'node:assert/strict'
@@ -18,14 +20,14 @@ import { launchChromium } from './chromium-launch.mjs'
 import { terminateChild } from './harness-teardown.mjs'
 
 const BARS = 1600
-const FORMS = ['legacy', 'compact']
+const FORMS = ['canonical', 'compact']
 const count = (name, fallback) => {
   const n = Number(process.env[name] ?? fallback)
   assert.ok(Number.isSafeInteger(n) && n > 0, `${name} must be a positive integer`)
   return n
 }
 const REPS = count('CVD_HEAP_REPS', 5), ITERS = count('CVD_CPU_ITERS', 200)
-assert.equal(process.argv.length, 4, 'usage: node tests/quality-heap.mjs <legacy.json> <compact.json>')
+assert.equal(process.argv.length, 4, 'usage: node tests/quality-heap.mjs <canonical.json> <compact.json>')
 const wire = Object.fromEntries(FORMS.map((f, i) => [f, fs.readFileSync(process.argv[2 + i])]))
 const root = path.resolve(process.env.CVD_STATIC_ROOT ?? fileURLToPath(new URL('../static', import.meta.url)))
 
@@ -33,7 +35,7 @@ const root = path.resolve(process.env.CVD_STATIC_ROOT ?? fileURLToPath(new URL('
 async function setup() {
   const { decodeHistoryQuality } = await import('/js/chart.js')
   if (typeof decodeHistoryQuality !== 'function') throw Error('chart.js does not export decodeHistoryQuality')
-  const decode = page => decodeHistoryQuality(page, { owned: true }) // same call as fetchHistory
+  const decode = (form, page) => form === 'compact' ? decodeHistoryQuality(page, { owned: true }) : page // same call as fetchHistory
   const barsOf = page => Array.isArray(page) ? page : page.bars
   const load = async form => (await fetch(`/${form}.json`)).text()
   const evidence = page => {
@@ -46,32 +48,32 @@ async function setup() {
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b))
       return `${at}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`
     for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
-      if (!Object.hasOwn(a, k) || !Object.hasOwn(b, k)) return `${at}.${k}: only in ${Object.hasOwn(a, k) ? 'legacy' : 'compact'}`
+      if (!Object.hasOwn(a, k) || !Object.hasOwn(b, k)) return `${at}.${k}: only in ${Object.hasOwn(a, k) ? 'canonical' : 'compact'}`
       const d = diff(a[k], b[k], `${at}.${k}`)
       if (d) return d
     }
     return null
   }
   globalThis.bench = {
-    async retain(form) { this.kept = decode(JSON.parse(await load(form))) },
+    async retain(form) { this.kept = decode(form, JSON.parse(await load(form))) },
     keptEvidence() { return evidence(this.kept) },
     release() { this.kept = null },
     async parity() {
-      const [l, c] = await Promise.all(['legacy', 'compact'].map(load))
-      const legacy = decode(JSON.parse(l)), raw = JSON.parse(c), compact = decode(JSON.parse(c))
-      return { mismatch: diff(legacy, compact), raw_wire_differs: diff(JSON.parse(l), raw) !== null,
-        legacy: evidence(legacy), compact: evidence(compact) }
+      const [l, c] = await Promise.all(['canonical', 'compact'].map(load))
+      const canonical = JSON.parse(l), raw = JSON.parse(c), compact = decode('compact', JSON.parse(c))
+      return { mismatch: diff(canonical, compact), raw_wire_differs: diff(JSON.parse(l), raw) !== null,
+        canonical: evidence(canonical), compact: evidence(compact) }
     },
     async cpu(iters) {
-      const texts = { legacy: await load('legacy'), compact: await load('compact') }
-      const out = { legacy: [], compact: [] }
+      const texts = { canonical: await load('canonical'), compact: await load('compact') }
+      const out = { canonical: [], compact: [] }
       const warmup = 20
       for (let i = 0; i < warmup + iters; i++) {
-        for (const form of i % 2 ? ['compact', 'legacy'] : ['legacy', 'compact']) {
+        for (const form of i % 2 ? ['compact', 'canonical'] : ['canonical', 'compact']) {
           const t0 = performance.now()
           const page = JSON.parse(texts[form])
           const t1 = performance.now()
-          this.sink = decode(page)
+          this.sink = decode(form, page)
           const t2 = performance.now()
           if (i >= warmup) out[form].push([t2 - t0, t1 - t0, t2 - t1])
         }
@@ -81,7 +83,7 @@ async function setup() {
     },
   }
   // Compile and warm both paths so code and shapes land in the baseline.
-  for (const form of ['legacy', 'compact']) await bench.retain(form)
+  for (const form of ['canonical', 'compact']) await bench.retain(form)
   bench.release()
 }
 
@@ -167,12 +169,12 @@ try {
 
   const parity = await withPage(cdp, url, ({ run }) => run('bench.parity()'))
   assert.equal(parity.mismatch, null, `field parity: ${parity.mismatch}`)
-  assert.ok(parity.raw_wire_differs, 'fixtures are the same wire form; nothing was decoded')
-  assert.equal(parity.legacy.bars, BARS)
-  assert.ok(parity.legacy.quality_bars > 0 && parity.legacy.sources > 0, 'fixture carries no quality evidence')
-  assert.deepEqual(parity.compact, parity.legacy)
+  assert.ok(parity.raw_wire_differs, 'fixtures are the same form; nothing was decoded')
+  assert.equal(parity.canonical.bars, BARS)
+  assert.ok(parity.canonical.quality_bars > 0 && parity.canonical.sources > 0, 'fixture carries no quality evidence')
+  assert.deepEqual(parity.compact, parity.canonical)
 
-  const heap = { legacy: [], compact: [] }, residual = { legacy: [], compact: [] }
+  const heap = { canonical: [], compact: [] }, residual = { canonical: [], compact: [] }
   for (let rep = 0; rep < REPS; rep++) {
     for (const form of rep % 2 ? [...FORMS].reverse() : FORMS) {
       await withPage(cdp, url, async ({ run, heap: used }) => {
@@ -180,7 +182,7 @@ try {
         await run(`bench.retain('${form}')`)
         const after = await used()
         // Asked after measuring: the page really was still reachable, evidence intact.
-        assert.deepEqual(await run('bench.keptEvidence()'), parity.legacy)
+        assert.deepEqual(await run('bench.keptEvidence()'), parity.canonical)
         await run('bench.release()')
         heap[form].push(after - before)
         residual[form].push(await used() - before)
@@ -197,9 +199,9 @@ try {
     parse_ms: round(median(cpu[f].map(x => x[1]))),
     decode_ms: round(median(cpu[f].map(x => x[2]))),
   }]))
-  const ratio = k => round(summary.compact[k] / summary.legacy[k])
-  console.log(JSON.stringify({ browser, heap_reps: REPS, cpu_iters: ITERS, parity: 'exact', evidence: parity.legacy, ...summary,
-    compact_over_legacy: { wire: ratio('wire_bytes'), retained_heap: ratio('retained_heap_bytes'), parse_decode: ratio('parse_decode_ms') } }, null, 2))
+  const ratio = k => round(summary.compact[k] / summary.canonical[k])
+  console.log(JSON.stringify({ browser, heap_reps: REPS, cpu_iters: ITERS, parity: 'exact', evidence: parity.canonical, ...summary,
+    compact_over_canonical: { wire: ratio('wire_bytes'), retained_heap: ratio('retained_heap_bytes'), parse_decode: ratio('parse_decode_ms') } }, null, 2))
 } catch (e) { errors.push(e) }
 
 // Quit cleanly so nothing still writes to the profile when it is removed.

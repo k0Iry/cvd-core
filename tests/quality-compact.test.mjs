@@ -1,5 +1,6 @@
-// compact-v1 /history quality: the exported decoder, and the real app.js
-// fetchHistory path (vm harness) that opts in and decodes before admission.
+// /history quality (sparse quality_v1 rows, the only format): the exported
+// decoder, and the real app.js fetch paths (vm harness) that decode before
+// admission. In-memory and /ws bars keep inline `quality`.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -19,7 +20,7 @@ const quality = (time, status = MS + 5) => ({
         { exchange: 'coinbase', market: 'spot_usdc', bar_time: null, contribution: 'missing', recovery: 'unknown', last_trade_ms: null },
     ],
 })
-const legacy = () => ({ series: 'spot-v1', bars: [rawBar(60), { ...rawBar(120), quality: quality(120) }, rawBar(180), { ...rawBar(240), quality: quality(240, null) }],
+const canonical = () => ({ series: 'spot-v1', bars: [rawBar(60), { ...rawBar(120), quality: quality(120) }, rawBar(180), { ...rawBar(240), quality: quality(240, null) }],
     has_more_before: false, has_more_after: false, oldest_time: 60, newest_time: 240, realtime_enabled: true,
     invalid_times: [], coverage_from: 60, coverage_to: 240, epoch: 1, validity: [{ time: 120, rev: 2, valid: true }] })
 // Independent test encoder of the documented wire layout.
@@ -34,10 +35,10 @@ function compact(page) {
     return { ...page, bars, ...(rows.length ? { quality_v1: rows } : {}) }
 }
 
-test('compact page restores the exact legacy page, including nulls, without mutating its input', () => {
-    const page = clone(compact(legacy())), before = clone(page)
+test('compact page restores the exact canonical page, including nulls, without mutating its input', () => {
+    const page = clone(compact(canonical())), before = clone(page)
     const decoded = decode(page)
-    assert.deepStrictEqual(decoded, legacy())
+    assert.deepStrictEqual(decoded, canonical())
     assert.deepStrictEqual(page, before)
     assert.equal(Object.hasOwn(decoded.bars[0], 'quality'), false, 'no evidence stays absent, not null')
     assert.equal(decoded.bars[3].quality.status_observed_at_ms, null)
@@ -45,23 +46,35 @@ test('compact page restores the exact legacy page, including nulls, without muta
     // Owned input: same exact values, but the parsed rows are reused.
     const { bars } = page, rows = [...bars]
     const owned = chart.decodeHistoryQuality(page, { owned: true })
-    assert.deepStrictEqual(owned, legacy())
+    assert.deepStrictEqual(owned, canonical())
     assert.strictEqual(owned.bars, bars)
     rows.forEach((bar, i) => assert.strictEqual(owned.bars[i], bar))
 })
 
-test('legacy pages, null quality and compact pages without evidence pass through untouched', () => {
-    const withNull = legacy(); withNull.bars[0].quality = null
-    const odd = { bars: [{ time: 60, quality: { coverage: 'future' } }] }
-    for (const page of [legacy(), withNull, odd, { bars: [rawBar(60)] }, {}, null]) {
+test('pages without evidence pass through untouched', () => {
+    for (const page of [{ bars: [rawBar(60)] }, { bars: [] }, {}, null]) {
         const before = clone(page)
         assert.strictEqual(decode(page), page)
         assert.deepStrictEqual(page, before)
     }
 })
 
+// Per-bar `quality` without quality_v1: the retired /history format.
+const INLINE = {
+    'inline quality': () => canonical(),
+    'inline null quality': () => ({ ...canonical(), bars: [rawBar(60), { ...rawBar(120), quality: null }] }),
+    'inline unknown quality': () => ({ ...canonical(), bars: [{ ...rawBar(60), quality: { coverage: 'future' } }] }),
+}
+test('per-bar quality without quality_v1 is rejected, input untouched', () => {
+    for (const [name, make] of Object.entries(INLINE)) for (const owned of [false, true]) {
+        const page = make(), before = clone(page)
+        assert.throws(() => chart.decodeHistoryQuality(page, { owned }), /compact history quality/i, name)
+        assert.deepStrictEqual(page, before, name)
+    }
+})
+
 test('zero expected sources is valid evidence, not health', () => {
-    const page = compact(legacy())
+    const page = compact(canonical())
     page.quality_v1 = [[0, 60, MS, null, 'forming', 'unverified', 0, 0, []]]
     const [bar] = decode(page).bars
     assert.deepStrictEqual(bar.quality.sources, [])
@@ -118,7 +131,7 @@ const CORRUPT = {
 }
 test('mixed or corrupt compact evidence is rejected whole, input untouched', () => {
     for (const [name, corrupt] of Object.entries(CORRUPT)) {
-        const page = clone(compact(legacy())); corrupt(page)
+        const page = clone(compact(canonical())); corrupt(page)
         const before = clone(page)
         assert.throws(() => decode(page), /compact history quality/i, name)
         assert.deepStrictEqual(page, before, name)
@@ -141,31 +154,62 @@ async function load(h, page) {
     return pending
 }
 
-test('fetchHistory opts in with one request and yields the legacy shape from either format', async () => {
-    for (const page of [compact(legacy()), legacy()]) {
+test('fetchHistory sends no quality parameter and yields canonical bars in one request', async () => {
+    const bare = { ...canonical(), bars: canonical().bars.map(({ quality: _, ...bar }) => bar) }
+    for (const expected of [canonical(), bare]) {
+        const page = compact(expected)
+        assert.equal(Object.hasOwn(page, 'quality_v1'), expected !== bare)
         const h = app()
         const data = await load(h, page)
         h.run('__raw.bars').forEach((bar, i) => assert.ok(data.bars[i] === bar, 'parsed rows are reused, not copied'))
         assert.equal(h.run('__req.length'), 1)
-        assert.equal(new URL(h.run('__req[0].url')).searchParams.get('quality'), 'compact-v1')
-        assert.deepStrictEqual(h.json('page.bars'), clone(legacy().bars))
+        assert.equal(new URL(h.run('__req[0].url')).searchParams.has('quality'), false)
+        assert.deepStrictEqual(h.json('page.bars'), clone(expected.bars))
     }
 })
 
-test('single-reference lookup stays on the legacy format', async () => {
-    const h = app()
-    const pending = h.run(`fetchPeriodBar({ exchange: 'binance', symbol: 'BTC', market: 'spot', tf: '1m' }, 120)`)
-    assert.equal(new URL(h.run('__req[0].url')).searchParams.has('quality'), false)
-    h.respond(legacy()); await pending
+test('fetchHistory rejects per-bar quality before rows, epoch, authority or poison change', async () => {
+    for (const [name, make] of Object.entries(INLINE)) for (const seeded of [false, true]) {
+        const h = app()
+        if (seeded) await load(h, compact(canonical()))
+        const before = h.run('__state()')
+        const bad = { ...make(), validity: [{ time: 120, rev: 9, valid: true }, { time: 240, rev: 9, valid: false }], invalid_times: [60] }
+        await assert.rejects(load(h, bad), /compact history quality/i, name)
+        assert.equal(h.run('__state()'), before, `${name} seeded=${seeded}`)
+        assert.equal(h.run('__req.length'), seeded ? 2 : 1, 'no fallback request')
+    }
+})
+
+test('period lookup checks the same format, returns the plain row and stays read-only', async () => {
+    const one = q => ({ ...canonical(), bars: [{ ...rawBar(120), ...(q === undefined ? {} : { quality: q }) }] })
+    const malformed = { unavailable: 'malformed' }, admitted = { bars: [clone(rawBar(120))], invalid_times: [] }
+    const corrupt = compact(one(quality(120))); corrupt.quality_v1[0][7] = 3
+    for (const [name, page, expected] of [
+        ['compact evidence', compact(one(quality(120))), admitted],
+        ['no evidence', compact(one()), admitted],
+        ['corrupt evidence', corrupt, malformed],
+        ['null evidence', { ...one(), quality_v1: null }, malformed],
+        ['inline quality', one(quality(120)), malformed],
+        ['inline null quality', one(null), malformed],
+    ]) {
+        const h = app()
+        h.run('producerEpoch = 1')
+        const before = h.run('__state()')
+        const pending = h.run(`fetchPeriodBar({ exchange: 'binance', symbol: 'BTC', market: 'spot', tf: '1m' }, 120)`)
+        assert.equal(new URL(h.run('__req[0].url')).searchParams.has('quality'), false)
+        h.respond(page)
+        assert.deepStrictEqual(clone(await pending), expected, name)
+        assert.equal(h.run('__state()'), before, name)
+    }
 })
 
 test('corrupt page rejects before rows, epoch, authority or poison change', async () => {
     // Late row: earlier rows already carry decoded quality when it throws.
     for (const seeded of [false, true]) for (const late of [false, true]) {
         const h = app()
-        if (seeded) await load(h, compact(legacy()))
+        if (seeded) await load(h, compact(canonical()))
         const before = h.run('__state()')
-        const bad = compact(legacy())
+        const bad = compact(canonical())
         bad.quality_v1.at(late ? -1 : 0)[7] = 3
         bad.validity = [{ time: 120, rev: 9, valid: true }, { time: 240, rev: 9, valid: false }]
         bad.invalid_times = [60]
@@ -178,11 +222,11 @@ test('corrupt page rejects before rows, epoch, authority or poison change', asyn
 
 test('abort and epoch fences still win', async () => {
     const h = app()
-    await load(h, compact(legacy()))
+    await load(h, compact(canonical()))
     const before = h.run('__state()')
-    await assert.rejects(load(h, { ...compact(legacy()), epoch: 2 }), error => error.name === 'AbortError' && error.foreignEpoch === true)
+    await assert.rejects(load(h, { ...compact(canonical()), epoch: 2 }), error => error.name === 'AbortError' && error.foreignEpoch === true)
     assert.equal(h.run('__state()'), before)
-    const corrupt = compact(legacy()); corrupt.quality_v1 = null
+    const corrupt = compact(canonical()); corrupt.quality_v1 = null
     const pending = h.run('fetchHistory(10)')
     h.run('historyController.abort()')
     h.respond(corrupt)
@@ -191,8 +235,8 @@ test('abort and epoch fences still win', async () => {
     assert.equal(h.run('__state()'), before)
 })
 
-test('display and retention match legacy evidence; absent evidence retains, new evidence replaces', () => {
-    const [, bar] = decode(compact(legacy())).bars, [, old] = legacy().bars
+test('display and retention match canonical evidence; absent evidence retains, new evidence replaces', () => {
+    const [, bar] = decode(compact(canonical())).bars, [, old] = canonical().bars
     for (const aggregate of [true, false]) for (const now of [MS + 10, MS + 120_000]) for (const market of ['spot', 'usdm']) {
         const args = [aggregate, now, true, { exchange: 'binance', market }]
         assert.deepStrictEqual(chart.qualityDisplay(bar, ...args), chart.qualityDisplay(old, ...args))

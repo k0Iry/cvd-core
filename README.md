@@ -59,7 +59,7 @@ and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
 - **History:** `/history` pages come from PostgreSQL. For closed bars the
   database's recomputed cross-source aggregates are authoritative; live
   validity marks withdraw only bars whose inputs really differ, so paging
-  back in a long-running session no longer returns empty pages.
+  back in a long-running session does not return empty pages.
 - **Browser cache:** the chart keeps a soft cap of about 9,600 bars. Past it,
   the oldest side outside the visible range is trimmed and re-fetched when
   you scroll back.
@@ -71,4 +71,5 @@ and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
 - Write your own indicator: see the
   [authoring guide](https://github.com/k0Iry/cvd-indicators/blob/master/docs/authoring.md)
   and the [plugin format reference](docs/plugin-wasm-v1.md).
+- `/history`, `/ws` and `/book` formats: [base-data wire](docs/frontend-plugins.md#base-data-wire).
 - License: Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

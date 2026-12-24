@@ -1016,3 +1016,127 @@ fn live_hole_before_tail_repair_survives_newest_tick_during_history() {
         assert_eq!(v["a/x|source"][t.to_string()], json!(b[i]["price_close"].as_f64().unwrap() + (t - b[i - 1]["time"].as_i64().unwrap()) as f64), "value at {t}") } }
     assert_eq!(c.sched_values_json("a")["a/x|source"][(150 * 60).to_string()], json!(b[149]["price_close"].as_f64().unwrap() + 60.0), "correction not lost");
 }
+
+// ---- regression: the newest bar is live-owned on every history basis ----
+
+/// Phase-distinct plugin: History = `price_close`, live = `price_close + 0.5`,
+/// so the accepted value tells which phase produced it.
+fn drive_phase(c: &mut Coordinator) -> Vec<u64> {
+    let mut ops = Vec::new();
+    for _ in 0..64 {
+        let n = next(c);
+        match n["act"].as_str().unwrap() {
+            "idle" => return ops,
+            "again" => continue,
+            "compute" => { ops.push(n["op"].as_u64().unwrap()); done_phase(c, &n); }
+            a => panic!("unexpected act {a}: {n}"),
+        }
+    }
+    panic!("no quiescence: {ops:?}")
+}
+fn done_phase(c: &mut Coordinator, n: &Value) -> Value {
+    let op = n["op"].as_u64().unwrap();
+    let body: Value = serde_json::from_str(n["body"].as_str().unwrap()).unwrap();
+    let mut out = sim_px(op, &body);
+    if op > 1 { for v in out["series"]["x"]["values"].as_array_mut().unwrap() { *v = json!(v.as_f64().unwrap() + 0.5) } }
+    done_out(c, &n["token"], out)
+}
+fn enable(c: &mut Coordinator, ctx: usize) {
+    call(c, json!({ "cmd": "plugins", "list": [{ "id": "a", "load_key": "k" }] }));
+    let l = next(c);
+    assert_eq!(l["act"], "load");
+    done(c, &l["token"], None, Some(json!({ "live": true, "context": { "bars": ctx } })));
+}
+fn page_demand(c: &mut Coordinator, rev: u64, hrev: u64, b: &[Value], from: usize) {
+    let r = call(c, json!({ "cmd": "demand", "scope": scope(), "scope_key": "s", "revision": rev, "history_revision": hrev, "bars": b,
+        "want_from_index": from, "want_to_index": b.len() }));
+    assert_eq!(r["need_full"], false);
+}
+/// Settled values equal those of a disable + enable on the same cache, and the
+/// newest bar holds the live value.
+fn assert_same_after_reenable(c: &mut Coordinator, ctx: usize, b: &[Value]) {
+    let kept = c.sched_values_json("a");
+    call(c, json!({ "cmd": "plugins", "list": [] }));
+    enable(c, ctx);
+    assert_eq!(drive_phase(c), vec![1, 2]);
+    assert_eq!(kept, c.sched_values_json("a"), "context {ctx}: kept session == fresh enable");
+    let last = b.last().unwrap();
+    assert_eq!(kept["a/x|source"][last["time"].to_string()], json!(last["price_close"].as_f64().unwrap() + 0.5), "newest bar is live-owned");
+}
+
+#[test]
+fn warm_up_after_the_live_session_keeps_the_tail_of_a_fresh_enable() {
+    let b = bars(400);
+    // The first session window is already full (2) or shorter than the warmed one (250).
+    for ctx in [2, 250] {
+        let mut c = Coordinator::new();
+        page_demand(&mut c, 1, 1, &b[100..], 0);
+        enable(&mut c, ctx);
+        assert_eq!(drive_phase(&mut c), vec![1, 2]);
+        page_demand(&mut c, 2, 2, &b, 100);
+        assert_eq!(drive_phase(&mut c), vec![1, 2], "context {ctx}");
+        assert_eq!(drive_phase(&mut c), Vec::<u64>::new(), "quiescent");
+        assert_same_after_reenable(&mut c, ctx, &b);
+    }
+}
+
+#[test]
+fn live_result_discarded_by_a_new_history_basis_is_recomputed() {
+    let b = bars(400);
+    let mut c = Coordinator::new();
+    page_demand(&mut c, 1, 1, &b[100..], 0);
+    enable(&mut c, 2);
+    let h = next(&mut c);
+    done_phase(&mut c, &h);
+    let i = next(&mut c);
+    assert_eq!(i["op"], 2);
+    page_demand(&mut c, 2, 2, &b, 100);
+    assert!(evs(&done_phase(&mut c, &i), "result").is_empty(), "obsolete basis stays fenced");
+    assert_eq!(drive_phase(&mut c), vec![1, 2]);
+    assert_same_after_reenable(&mut c, 2, &b);
+}
+
+#[test]
+fn unchanged_invalidated_tail_is_live_again() {
+    let b = bars(300);
+    for t in [250 * 60, 300 * 60] {
+        let mut c = Coordinator::new();
+        page_demand(&mut c, 1, 1, &b, 0);
+        enable(&mut c, 2);
+        drive_phase(&mut c);
+        call(&mut c, json!({ "cmd": "invalidate", "times": [t] }));
+        page_demand(&mut c, 2, 1, &b, 0);
+        assert_eq!(drive_phase(&mut c).last(), Some(&2), "invalidated {t}");
+        assert_same_after_reenable(&mut c, 2, &b);
+    }
+}
+
+#[test]
+fn live_owned_tail_costs_no_extra_reinit() {
+    let mut b = bars(400);
+    let mut c = Coordinator::new();
+    page_demand(&mut c, 1, 1, &b[100..], 50);
+    enable(&mut c, 2);
+    assert_eq!(drive_phase(&mut c), vec![1, 2]);
+    // Same basis: unchanged data is free, a wider page is History only.
+    page_demand(&mut c, 2, 1, &b[100..], 50);
+    assert_eq!(drive_phase(&mut c), Vec::<u64>::new());
+    page_demand(&mut c, 3, 1, &b[100..], 0);
+    assert_eq!(drive_phase(&mut c), vec![1]);
+    assert_same_after_reenable(&mut c, 2, &b);
+    // New basis together with a new bar: the bounded update already owns the tail.
+    b.push(bar(401 * 60, 0.0));
+    page_demand(&mut c, 4, 2, &b, 100);
+    assert_eq!(drive_phase(&mut c), vec![1, 3]);
+    assert_same_after_reenable(&mut c, 2, &b);
+}
+
+#[test]
+fn live_plugin_without_outputs_settles_on_a_new_history_basis() {
+    let mut c = loaded(true);
+    finish_all(&mut c);
+    demand(&mut c, 2, 2, &bars(300));
+    let ops: Vec<Value> = finish_all(&mut c).iter().map(|a| a["op"].clone()).collect();
+    assert_eq!(ops, vec![json!(1), json!(2)]);
+    assert_eq!(next(&mut c)["act"], "idle");
+}

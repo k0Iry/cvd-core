@@ -14,7 +14,7 @@ See the [WASM contract](plugin-wasm-v1.md) for plugin authoring and ABI limits.
 | `crates/browser-host` | Module admission, ABI validation, limits and result fencing. |
 | `crates/browser-coordinator/src/sched.rs` | Bars: scheduling, history/live precedence, warm-up, readiness, scope/revision checks and accepted values. |
 | `crates/browser-coordinator/src/book.rs` | Book: one compute in flight per plugin, latest-frame planning, result fencing and staleness. |
-| `static/wasm-host/host-bridge.js` | Worker calls (op 1–3 bars, op 4 book), coordinator binding and IndexedDB storage; descriptor/parameter approval is delegated to Rust. |
+| `static/wasm-host/host-bridge.js` | Worker calls (op 1–3 bars, op 4/5 book), coordinator binding and IndexedDB storage; descriptor/parameter approval is delegated to Rust. |
 | `static/wasm-host/plugin-worker.js` | Validate before compile, instantiate and execute one request at a time. |
 | `static/js/app.js` | Controls, preferences, base-data transport and application of coordinator view diffs. |
 | `static/js/chart.js` | Generic bar rendering by output kind, panes, readouts and display-only time labels. |
@@ -37,12 +37,6 @@ CVD plugin projects the server's cumulative CVD; it does not re-accumulate it.
 - **Book data:** `/book` frames (exchange/market/symbol, no timeframe) are
   planned one at a time, newest first. Results are fenced on source switch,
   reconnect or resync; non-live, silent or expired books withdraw rows.
-- **Book wire:** the panel opts in with `delta=1`: a full frame with `rev`,
-  then `book_delta` frames (all fields except levels, `base_rev`, `levels`
-  counts, changed `[price, qty]`, qty 0 = removed). The panel rebuilds the
-  exact full depth before plugins see it; a gap or count mismatch sends
-  `{"type":"resync"}` (full frame reply, reconnect after 3 s). Servers
-  without delta support, and viewers without `delta=1`, use full frames only.
 - **Faults:** stop only the affected plugin and show its status. No server/native
   fallback or automatic restart hides failures.
 - **Bar lifecycle:** hidden pages cancel in-flight bar-plugin calls and pause
@@ -105,9 +99,38 @@ before a dataset reset. LWC 5.2.1 (PR #2110) fixed the old "Value is null"
 throw, but without the clear the 5.3 native crosshair stays painted over the
 empty chart while a new source/timeframe loads (`hover_reload_latest`).
 
+## Base-data wire
+
+Each endpoint has one format, with no version or option negotiation.
+
+`/history` and `/ws` requests must name the source's `series`: `spot-v1` for all
+spot markets, including Binance spot, or `contracts-drb-v1` for contracts.
+Missing or wrong is HTTP 409. Example:
+`/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1`.
+
+- **`/history`:** bars carry no `quality` field. Quality evidence is in the
+  top-level `quality_v1` array of positional tuples, in bar order. Bars without
+  evidence have no entry; the array is absent if no bar has any. The response
+  must carry the exact `series` and an integer producer `epoch`. Schema:
+  [`history_quality.rs`](../crates/cvd-server/src/history_quality.rs).
+- **`/ws`:** chart data and invalidation frames must carry `series`, `epoch` and
+  an explicit `rev` (nonnegative safe integer). `{"type":"heartbeat"}` is sent
+  every 15 s to every client, with no opt-in. It carries no market data and only
+  shows that the connection is alive.
+- **`/book`:** starts with a full `book` frame with `rev`, then sends `book_delta`
+  frames: all fields except levels, plus `rev`, `base_rev`, `levels` (full bid
+  and ask counts) and the changed `[price, qty]` (qty 0 = removed). A delta
+  applies only when `base_rev` is the last `rev` received. The server may send a
+  full frame at any time. On a gap or count mismatch the panel sends
+  `{"type":"resync"}` and gets a full frame, or reconnects after 3 s.
+
+The panel rebuilds the exact full depth from `/book`. Plugins get their own
+input: op 4 snapshots, plus op 5 updates if they declare `context.book_delta`
+([WASM contract §5a](plugin-wasm-v1.md#5a-live-order-book-plugins-op-4)).
+
 ## Base-data fencing
 
-Server indicator frames are ignored. Book frames are fenced by the Book
+Book frames are fenced by the Book
 coordinator (above). Base-bar `rev` values are fenced within a
 WebSocket connection epoch; reconnect starts a new epoch and reload clears the
 fence. These transport epochs are separate from plugin request revision/sequence
@@ -129,6 +152,18 @@ builds the host/coordinator and core-owned **TEST-ONLY** plugins, then exercises
 real app and Worker through the file input. It does not validate an author's own
 plugin; use the [authoring guide](https://github.com/k0Iry/cvd-indicators/blob/master/docs/authoring.md#4-test)
 for that.
+
+The order-book gate also needs PostgreSQL binaries and an order-book module:
+
+```sh
+CVD_BOOK_WASM=/path/to/orderbook.wasm CVD_PG_BIN=/path/to/postgres/bin \
+  bash scripts/book-gate.sh ../cvd-book-check replay
+```
+
+`replay` uses a synthetic feed and fails without evidence of op 5 updates, so the
+module must declare `context.book_delta`. `real` uses public Binance data instead.
+`CVD_BAR_WASM_DIR` optionally names a directory with `cvd_indicator_cvd.wasm` and
+`cvd_indicator_flow.wasm` to include in the run.
 
 Push/PR CI is browser-free. Real-browser checks remain available locally and on
 manual `workflow_dispatch`; these commands are not needed to deploy or use CVD.

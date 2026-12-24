@@ -102,6 +102,10 @@ struct Rt {
     periods: Vec<PeriodKind>,
     hist: Option<Hist>,
     live_basis: Option<(String, u64)>,
+    /// History basis on which the live session's value of the newest bar was
+    /// admitted; `None` once invalidated. On any other basis the bar holds a
+    /// History value (or none), although the session input may be unchanged.
+    live_tail: Option<u64>,
     /// Newest canonical time whose output was admitted on the current basis
     /// (History range end before any stale cutoff, or a live touched time).
     /// A live (re)init only outputs its newest bar, so bars after this time
@@ -642,6 +646,13 @@ impl Coordinator {
         let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &bars[n.saturating_sub(cap)..], &d.invalid_times);
         self.sched.bars = bars;
         let plan = plan?;
+        // Nothing to update, but this basis has no live value for the newest
+        // bar (dropped with the old basis, discarded in flight or withdrawn):
+        // reinit, so the tail never depends on when the session was started.
+        if plan.reason == "unchanged" && self.sched.runtimes[id].live_tail != Some(d.history_revision) {
+            self.reset(id);
+            return Ok(json!({ "act": "again", "events": ev }));
+        }
         // A bar backfilled strictly inside the session span (or touched where
         // the session lacks its context) changes the inputs of itself and
         // every later output, but the reinit only emits
@@ -803,7 +814,7 @@ impl Coordinator {
             }
             s.pcache.retain(|k, _| !times.contains(&(k.3 - 1)));
             s.pfail.retain(|k, _| !times.contains(&(k.3 - 1)));
-            for rt in s.runtimes.values_mut() { rt.forget_older_from(from) }
+            for rt in s.runtimes.values_mut() { rt.forget_older_from(from); rt.live_tail = None }
         }
         let enabled: Vec<String> = self.sched.runtimes.keys().map(|id| format!("{id}/")).collect();
         for (k, col) in self.sched.vals.iter_mut() {
@@ -1054,6 +1065,8 @@ impl Coordinator {
                 rt.ops[(op - 2) as usize] += 1;
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
                 rt.live_basis = Some((tok.scope_key.clone(), tok.revision));
+                // Every live output includes the newest bar of its input.
+                rt.live_tail = stale_from.is_none().then_some(tok.history_revision);
                 if let (Some(h), Some(&t)) = (rt.hole, touched.iter().min()) {
                     if t <= h && stale_from.map_or(true, |s| s > h) { rt.hole = None }
                 }

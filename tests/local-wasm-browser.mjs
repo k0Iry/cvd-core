@@ -23,6 +23,7 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { teardown } from './harness-teardown.mjs'
+import { compactHistory, historyPageErrors, metaPayload, wireViolations } from './runtime-replay-lib.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SRC = path.resolve(path.join(HERE, '../static'))
@@ -52,7 +53,7 @@ function makeBar(i) {
     bvb: buy / price, svb: sell / price, abvb: 2 * buy / price, asvb: 2 * sell / price, trades: 10 }
 }
 let dataset = Array.from({ length: TOTAL }, (_, i) => makeBar(i))
-const control = { history: [], other: [], wsUpgrades: 0, uploads: [] }
+const control = { wire: [], pageErrors: [], history: [], other: [], wsUpgrades: 0, uploads: [] }
 const BOGUS = 999999
 function historyPage(params) {
   const limit = Math.min(control.pageCap || 5000, Number(params.get('limit') || 1600))
@@ -77,8 +78,8 @@ function historyPage(params) {
   const invalidTimes = lastInvalid.filter(inCov)
   const validity = [...(control.marks ?? new Map())].filter(([t]) => inCov(t)).map(([time, m]) => ({ time, rev: m.rev, valid: m.valid }))
   const times = rows.map(b => b.time)
-  return { series: 'spot-v1', bars: rows, invalid_times: invalidTimes, coverage_from: coverageFrom, coverage_to: coverageTo, has_more_after: hasMoreAfter, epoch: control.epoch ?? 7, validity, oldest_time: times[0] ?? null, newest_time: times.at(-1) ?? null, realtime_enabled: true, has_more_before: hasMoreBefore,
-    indicator_api_version: 1, indicators: { cvd: { version: '9', modes: { source: { status: 'ok', output: { times, series: { cvd: { type: 'line', values: times.map(() => BOGUS) } } } } } } } }
+  return compactHistory({ series: 'spot-v1', bars: rows, invalid_times: invalidTimes, coverage_from: coverageFrom, coverage_to: coverageTo, has_more_after: hasMoreAfter, epoch: control.epoch ?? 7, validity, oldest_time: times[0] ?? null, newest_time: times.at(-1) ?? null, realtime_enabled: true, has_more_before: hasMoreBefore,
+    indicator_api_version: 1, indicators: { cvd: { version: '9', modes: { source: { status: 'ok', output: { times, series: { cvd: { type: 'line', values: times.map(() => BOGUS) } } } } } } } })
 }
 const sockets = new Set()
 function wsSend(socket, text) {
@@ -100,6 +101,7 @@ function pushLive(bar) {
 }
 // Raw producer frame (validity suite): sent verbatim on every open socket.
 function pushRaw(frame) { const text = JSON.stringify(frame); for (const s of sockets) wsSend(s, text) }
+setInterval(() => pushRaw({ type: 'heartbeat' }), 15000).unref()
 function nextRev() { return ++baseRev }
 function dropSockets() { for (const s of sockets) s.destroy(); sockets.clear() }
 function releaseHeld() { const h = control.held ?? []; control.held = []; for (const x of h) x.send(); return h.map(x => x.search) }
@@ -109,12 +111,13 @@ const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   if (req.method !== 'GET' && req.method !== 'HEAD') control.uploads.push(`${req.method} ${url.pathname}`)
-  if (url.pathname === '/meta') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ contract_series: 'contracts-drb-v1', exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: ['BTC'] }] })) }
+  if (url.pathname === '/meta') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(metaPayload(['spot']))) }
   if (url.pathname === '/history') {
-    control.history.push(url.search)
+    control.history.push(url.search); control.wire.push(req.url)
     // Validity suite: scripted verbatim bodies (real producer pages) or a
     // request-time snapshot HELD to model a delayed/overlapping observation.
     const body = control.script?.length ? control.script.shift() : historyPage(url.searchParams)
+    control.pageErrors.push(...historyPageErrors(body))
     const send = () => { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)) }
     if (control.holdNext) { control.holdNext--; (control.held ??= []).push({ search: url.search, send }); return }
     return send()
@@ -133,7 +136,7 @@ const server = http.createServer((req, res) => {
 })
 server.on('upgrade', (req, socket) => {
   const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
-  control.wsUpgrades++
+  control.wsUpgrades++; control.wire.push(req.url)
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
   sockets.add(socket); socket.on('data', () => {}); socket.on('close', () => sockets.delete(socket)); socket.on('error', () => sockets.delete(socket))
 })
@@ -491,6 +494,9 @@ try {
   check('no_external_network', external.length === 0, external.join(','))
   check('no_page_exceptions', consoleErrors.length === 0, consoleErrors.join('\n'))
   }
+  const legacyWire = wireViolations(control.wire)
+  check('requests_use_current_wire', ['/history?', '/ws?'].every(p => control.wire.some(u => u.startsWith(p))) && legacyWire.length === 0, legacyWire.slice(0, 3).join(' '))
+  check('history_fixtures_use_current_wire', control.pageErrors.length === 0, control.pageErrors.slice(0, 3).join(' '))
   exitCode = checks.every(c => c.ok) ? 0 : 1
 } catch (error) {
   check('harness_completed', false, error.stack)

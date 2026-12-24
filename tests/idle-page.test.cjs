@@ -18,7 +18,7 @@ function setup() {
         globalThis.__vp = { width: 900, barSpacing: 6 }
         { const ts = chart.timeScale(); ts.width = () => __vp.width; ts.options = () => ({ barSpacing: __vp.barSpacing }) }
     `)
-    const respond = (bars, extra = {}) => h.run(`__hist().at(-1).resolve({ ok: true, status: 200, json: async () => (${JSON.stringify({ bars, realtime_enabled: true, has_more_before: true, has_more_after: false, ...extra })}) })`)
+    const respond = (bars, extra = {}) => h.run(`__hist().at(-1).resolve({ ok: true, status: 200, json: async () => (${JSON.stringify({ series: 'spot-v1', epoch: 1, bars, realtime_enabled: true, has_more_before: true, has_more_after: false, ...extra })}) })`)
     const requests = () => h.run('__hist().length')
     const older = () => h.run(`__hist().filter(r => new URL(r.url).searchParams.has('before')).length`)
     const range = r => h.emit('chart', 'range', r)

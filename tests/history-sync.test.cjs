@@ -19,7 +19,7 @@ function setup() {
     `)
     const timersWith = delay => [...h.timers.keys()].filter(id => h.delays.get(id) === delay)
     const fire = delay => { const ids = timersWith(delay); assert.ok(ids.length, 'timer with delay ' + delay); for (const id of ids) { const cb = h.timers.get(id); if (h.kinds.get(id) === 'timeout') h.timers.delete(id); cb() } }
-    const respond = (bars, extra = {}) => h.run(`__hist().at(-1).resolve({ ok: true, status: 200, json: async () => (${JSON.stringify({ bars, realtime_enabled: true, has_more_before: false, has_more_after: false, ...extra })}) })`)
+    const respond = (bars, extra = {}) => h.run(`__hist().at(-1).resolve({ ok: true, status: 200, json: async () => (${JSON.stringify({ series: 'spot-v1', epoch: 1, bars, realtime_enabled: true, has_more_before: false, has_more_after: false, ...extra })}) })`)
     return { ...h, timersWith, fire, respond, requests: () => h.run('__hist().length') }
 }
 const C = (h, key) => h.run('CONFIG.' + key)
@@ -95,7 +95,7 @@ test('live reconcile timer is installed after a foreign-epoch (server restart) c
     h.respond([bar(60)], { epoch: 2 })
     await opened; await tick()
     assert.equal(h.run('statusEl.textContent'), 'resyncing')
-    h.run(socket + '.onmessage({ data: JSON.stringify({ epoch: 2, bar: { time: 120, price_close: 1 } }) })')
+    h.run(socket + '.onmessage({ data: JSON.stringify({ series: "spot-v1", epoch: 2, rev: 0, bar: { time: 120, price_close: 1 } }) })')
     const reconcile = C(h, 'LIVE_RECONCILE_MS')
     // A reconcile tick while still resyncing does not start a second request.
     for (const id of h.timersWith(reconcile)) h.timers.get(id)()
@@ -160,7 +160,7 @@ test('a socket that delivers one bar then goes silent before any heartbeat is dr
     h.respond([bar(60)])
     await opened; await tick()
     // A lone data frame, then the connection goes half-open before the first heartbeat.
-    h.run('WebSocket.all[0].onmessage({ data: JSON.stringify({ bar: { time: 60, price_close: 1 } }) })')
+    h.run('WebSocket.all[0].onmessage({ data: JSON.stringify({ series: "spot-v1", epoch: 1, rev: 0, bar: { time: 60, price_close: 1 } }) })')
     const check = C(h, 'WS_LIVENESS_CHECK_MS')
     h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS - 1'); h.fire(check)
     assert.equal(h.run('WebSocket.all[0].closed === true'), false, 'not dropped inside the stale window')
@@ -174,43 +174,39 @@ test('a socket that delivers one bar then goes silent before any heartbeat is dr
     assert.equal(h.run('WebSocket.all.length'), 2, 'late close of the dropped socket is fenced')
 })
 
-test('quiet legacy server (no heartbeat ever) is still recycled by the silent watchdog, but logged quietly', async () => {
+test('a silent socket warns when recycled, whether or not a heartbeat was seen', async () => {
     const h = setup()
     h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
-    const opened = h.run('WebSocket.all[0].onopen()')
-    h.respond([bar(60)])
-    await opened; await tick()
-    h.run('globalThis.__warns = 0; globalThis.__debugs = 0; console = { ...console, warn: () => { __warns++ }, debug: () => { __debugs++ } }')
-    h.run('WebSocket.all[0].onmessage({ data: JSON.stringify({ bar: { time: 60, price_close: 1 } }) })')
     const check = C(h, 'WS_LIVENESS_CHECK_MS')
-    h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS + 1'); h.fire(check)
-    assert.equal(h.run('WebSocket.all[0].closed'), true, 'watchdog kept')
-    assert.equal(h.run('__warns'), 0, 'no warning for an unproven (legacy) server')
-    assert.equal(h.run('__debugs'), 1)
-    h.fire(3000)
-    const second = h.run('WebSocket.all[1].onopen()')
-    h.respond([bar(60)])
-    await second; await tick()
-    h.run('WebSocket.all[1].onmessage({ data: JSON.stringify({ type: \"heartbeat\" }) })')
-    h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS + 1'); h.fire(check)
-    assert.equal(h.run('WebSocket.all[1].closed'), true)
-    assert.equal(h.run('__warns'), 1, 'a heartbeat-proven socket going silent warns')
+    h.run('globalThis.__warns = 0; console = { ...console, warn: () => { __warns++ } }')
+    const frames = [{ series: "spot-v1", epoch: 1, rev: 0, bar: { time: 60, price_close: 1 } }, { type: 'heartbeat' }]
+    for (const [i, frame] of frames.entries()) {
+        const opened = h.run(`WebSocket.all[${i}].onopen()`)
+        h.respond([bar(60)])
+        await opened; await tick()
+        h.run(`WebSocket.all[${i}].onmessage({ data: ${JSON.stringify(JSON.stringify(frame))} })`)
+        assert.equal(h.run('__warns'), i)
+        h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS + 1'); h.fire(check)
+        assert.equal(h.run(`WebSocket.all[${i}].closed`), true)
+        assert.equal(h.run('__warns'), i + 1)
+        h.fire(3000)
+    }
 })
 
-test('live socket URL opts in to server heartbeats and keeps the series contract', () => {
+test('live socket URL has no heartbeat option and keeps the series contract', () => {
     const h = setup()
     h.run('modeConnectionsReady = true; marketSel.value = "usdm"; connectWs()')
     const url = new URL(h.run('WebSocket.all[0].url'))
     assert.equal(url.pathname, '/ws')
-    assert.equal(url.searchParams.get('heartbeat'), '1')
+    assert.equal(url.searchParams.has('heartbeat'), false)
     assert.equal(url.searchParams.get('market'), 'usdm')
     assert.equal(url.searchParams.get('series'), h.run('sourceSeries("usdm")'))
     for (const key of ['exchange', 'symbol', 'tf']) assert.ok(url.searchParams.get(key), key)
     const h2 = setup()
     h2.run('modeConnectionsReady = true; marketSel.value = "spot"; connectWs()')
     const spot = new URL(h2.run('WebSocket.all[0].url'))
-    assert.equal(spot.searchParams.get('heartbeat'), '1')
-    assert.equal(spot.searchParams.has('series'), false, 'spot still sends no series')
+    assert.equal(spot.searchParams.has('heartbeat'), false)
+    assert.equal(spot.searchParams.get('series'), 'spot-v1')
 })
 
 test('a socket that never opens is dropped after a finite connect timeout and reconnects', async () => {

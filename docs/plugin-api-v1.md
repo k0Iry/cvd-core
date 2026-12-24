@@ -38,7 +38,7 @@ The SDK enables `serde_json/float_roundtrip` for bit-exact finite `f64` values.
   `segmented_lines` (`layers` 1..=32 independent horizontal step lines; `null`
   breaks a segment; `tail_marker` asks the renderer to label the last value).
   Renderers dispatch on kind, never on indicator id.
-* Optional presentation metadata (v1, backward compatible; omitted = default):
+* Optional presentation metadata (omitted = default):
   * `widths: [u8]` — line widths in px, each 1..=16. `[]` = renderer default,
     one value = whole series, for `segmented_lines` exactly `layers` values =
     per-layer widths.
@@ -123,15 +123,10 @@ there is no native C ABI. Native tests drive `author::Instance` or
 (a `Book` descriptor declares `order_book`; a `Bars` one must not): both
 `cvd_describe` and `cvd_create` reject a mismatch as `incompatible`.
 
-Source written against an earlier SDK (the former `BookIndicator` trait and
-legacy macros) must migrate to this trait and rebuild to use the current SDK.
-The WASM v1 binary ABI is unchanged, so the host does not deliberately reject
-previously built modules; they are simply not a supported or tested target.
-
 ### Book indicators
 
-A `Book` indicator needs only `compute`, which receives the full book on every
-call. This remains fully supported:
+A snapshot-only `Book` indicator needs only `compute`, which receives the full
+book on every call:
 
 ```rust
 use cvd_indicator_sdk::*;
@@ -208,7 +203,5 @@ export_indicator!(Book: TopBook);
 * Opt in only if it saves work. An indicator that rescans the whole book on
   every call gains nothing over plain `compute`.
 
-Upgrading is optional. Built modules keep working unchanged. When rebuilding
-against the newer SDK, `ContextSpec` literals that list every field need
-`book_delta: false` or `..Default::default()`. Exact wire, validation and error
+Exact wire, validation and error
 rules: [WASM contract §5a](plugin-wasm-v1.md#incremental-book-updates-op-5-optional).

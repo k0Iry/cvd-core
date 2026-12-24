@@ -201,21 +201,31 @@ async fn evicted_basis_is_bounded() {
     assert_eq!(sh.validity_marks.lock().unwrap()[&Tf::M1].len(), VALIDITY_MARKS_CAP);
 }
 
-/// Regression: canonical closed bars without recorded source observations are
-/// covered by any recompute, so an empty coverage map still takes DB aggregates.
+/// DB aggregates replace a closed bar's own only when the page coverage reaches
+/// every source it observed. A row missing from the coverage proves nothing; a
+/// bar without observations (rehydrated) is covered by any recompute.
 #[tokio::test]
-async fn empty_coverage_still_applies_db_aggregates_without_observations() {
+async fn closed_bar_takes_db_aggregates_only_with_row_coverage() {
     let state = state().await;
     let sh = pick_shard(&state, EX, MK, SY);
-    publish_n(&state, 2).await;
-    let mem: Vec<Bar> = sh.hist_1m.read().await.iter().cloned().collect();
-    if mem.iter().any(|b| b.quality.as_ref().is_some_and(|q| q.sources.iter().any(|s| s.bar_time.is_some()))) {
-        return; // fixture records observations; covered by the full-coverage test
+    publish_n(&state, 1).await;
+    let observed = quality::BarQuality::observe(SY, MarketCategory::Spot, t(0), vec![(EX, MK, Some(t(0)))], 200_000);
+    let row_coverage = |time: i64| HashMap::from([(t(0), SourceCoverage::from([((EX, MK), time)]))]);
+    for (label, quality, coverage, takes_db) in [
+        ("no observations, no coverage", None, HashMap::new(), true),
+        ("observed, row not covered", Some(observed.clone()), HashMap::new(), false),
+        ("observed, source committed only earlier", Some(observed.clone()), row_coverage(t(0) - 60), false),
+        ("observed, source committed", Some(observed), row_coverage(t(0)), true),
+    ] {
+        sh.hist_1m.write().await[0].quality = quality;
+        let own = sh.hist_1m.read().await[0].aggregate_cvd_usdt;
+        assert_ne!(own, 4321.0);
+        let mut page = db_page(vec![db_row(t(0), 0.0, 4321.0)], None, None);
+        overlay_shard_validity(sh, Tf::M1, &mut page, &coverage).await;
+        assert_eq!(page.bars.len(), 1, "{label}");
+        assert_eq!(page.bars[0].aggregate_cvd_usdt, if takes_db { 4321.0 } else { own }, "{label}");
+        assert_eq!(page.validity.len(), 1, "{label}");
     }
-    let mut page = db_page(vec![db_row(t(0), 0.0, 4321.0), db_row(t(1), 1.0, 1234.0)], None, None);
-    overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
-    assert_eq!(page.bars.len(), 2);
-    assert_eq!((page.bars[0].aggregate_cvd_usdt, page.bars[1].aggregate_cvd_usdt), (4321.0, 1234.0));
 }
 
 /// Verbatim pre-bounding snapshot (5bbedc0): full copies of every mark, the
@@ -237,7 +247,7 @@ async fn overlay_shard_validity_full_snapshot(
         let live = sh.live_bar_for_tf(tf).read().await.clone();
         (marks, evicted, sh.for_tf(tf).0.read().await.clone(), live)
     };
-    overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), Some(coverage));
+    overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), coverage);
 }
 
 struct Rng(u64);

@@ -1,7 +1,7 @@
 // Generic plugin UI behaviour on the real app.js. tests/fixtures/plugin-web.json
 // holds small hand-made fixtures (approved local plugin descriptors, /history
-// base bars, one live append, one legacy server indicator frame that must be
-// ignored); its values are synthetic, not an independent numerical oracle.
+// base bars, one live append, one unsupported indicator frame that gets no
+// special treatment); its values are synthetic, not an independent numerical oracle.
 // Scope-change clearing of local results is covered in tests/local-compute.test.mjs.
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
@@ -16,8 +16,10 @@ const respond = body => `async () => ({ ok: true, json: async () => (${JSON.stri
 
 async function realHarness(options = {}) {
     const h = harness({}, { descriptors: options.descriptors ?? FIXTURE.descriptors, projection: false })
-    h.run(`modeConnectionsReady = true; fetch = ${respond(options.history ?? FIXTURE.history)}`)
+    const history = options.history ?? FIXTURE.history
+    h.run(`modeConnectionsReady = true; fetch = ${respond(history)}`)
     await h.run('loadInitial()')
+    assert.equal(h.run('page.bars.length'), history.bars.length, 'precondition: /history page admitted')
     h.flushFrames(); h.writes.length = 0
     return h
 }
@@ -33,7 +35,7 @@ test('production app source labels and pane readouts use actual quote units, agg
         ['binance','coinm','USD','USD inverse perpetual'], ['coinbase','spot','USD','USD spot'], ['coinbase','usdc','USDC','USDC DRB perpetual'],
     ]) {
         h.run(`exchangeSel.value=${JSON.stringify(exchange)};marketSel.value=${JSON.stringify(market)};updateSourceSeriesLabel();updateFlowReadout()`)
-        assert.match(h.run('sourceSeriesEl.textContent'),new RegExp(label))
+        assert.equal(h.run('sourceSeriesEl.textContent'),label + (exchange === 'coinbase' && market === 'usdc' ? ' · independent series' : ''))
         assert.match(h.run('flowSummaryEl.textContent'),new RegExp(`${unit} quote turnover$`))
     }
     h.run('aggToggle.checked=true;refreshModeData()'); h.flushFrames()
@@ -83,6 +85,18 @@ test('plugin preferences persist generically and invalid entries are dropped', (
     assert.deepEqual(plain(h.run('sanitizePluginPrefs({ enabled: { a: true, b: "x" }, modes: { g: "k", h: 3 } })')), { enabled: { a: true }, modes: { g: 'k' } })
     h.run('pluginPrefs.modes["flow:flow"] = "flow/gone"; applyPluginVisibility()')
     assert.equal(h.run('deltaPaneSeries.options.visible'), true)
+})
+
+test('saved plugin modes drive the renderers; pre-plugin fields have no effect', () => {
+    const h = harness(); seed(h)
+    const apply = prefs => h.run(`applyPrefs(${JSON.stringify({ exchange: 'binance', market: 'spot', symbol: 'BTC', tf: '1m', ...prefs })}); applyPluginVisibility()`)
+    const visible = () => [h.run('deltaPaneSeries.options.visible'), h.run('buySellSeries.options.visible')]
+    apply({ showLevels: false, flowMode: 'buy-sell' })
+    assert.deepEqual(plain(h.run('pluginPrefs')), { enabled: {}, modes: {} })
+    assert.deepEqual(visible(), [true, false])
+    apply({ plugins: { enabled: { bands: true }, modes: { 'flow:flow': 'flow/buy_sell' } } })
+    assert.deepEqual(plain(h.run('pluginPrefs')), { enabled: { bands: true }, modes: { 'flow:flow': 'flow/buy_sell' } })
+    assert.deepEqual(visible(), [false, true])
 })
 
 test('renderer object count stays bounded under heavy fragmentation', () => {
@@ -143,7 +157,7 @@ test('base rev fence: same-epoch lower rev ignored, rev 0 kept, reconnect accept
     assert.equal(h.run(`baseSuperseded(${t}, 1)`), false)
 })
 
-test('valid and malformed indicator* WS frames are ignored; base and non-indicator frames still reach source checks', async () => {
+test('indicator* WS frames get no special treatment: every non-heartbeat frame reaches the source check', async () => {
     const h = await realHarness()
     h.run('globalThis.WebSocket = class { constructor() { WebSocket.last = this; this.readyState = 1 } send() {} close() { this.closed = true } }; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3; connectWs()')
     h.run('globalThis.__checks = 0; const real = assertSourceSeries; assertSourceSeries = (...a) => { __checks++; return real(...a) }')
@@ -151,9 +165,9 @@ test('valid and malformed indicator* WS frames are ignored; base and non-indicat
     const before = plain(h.run('page.bars'))
     for (const m of [FIXTURE.live.indicator_frames[0], { type: 'indicator', id: 'cvd', mode: 'source', generation: 1, seq: 'x', output: {} },
         { type: 'indicator_status' }, { type: 'indicator_reset', api_version: 99 }, { type: 'indicator', market: 'other', bar: { time: 1 } }]) send(m)
-    assert.equal(h.run('__checks'), 0, 'indicator* frames never reach base handling')
+    assert.equal(h.run('__checks'), 5, 'indicator* frames take the source check like any unknown frame')
     assert.deepEqual(plain(h.run('page.bars')), before)
-    assert.notEqual(h.run('WebSocket.last.closed === true'), true, 'base feed stays open')
+    assert.equal(h.run('WebSocket.last.closed'), true, 'a wrong-source frame closes the socket whatever its type')
     send(FIXTURE.live.append_bar); send({ type: 'bar', ...FIXTURE.live.append_bar }); send(null); send({ ...FIXTURE.live.append_bar, market: 'not-this-market' })
-    assert.equal(h.run('__checks'), 4, 'base, non-indicator typed, null and wrong-source frames all take the source check')
+    assert.equal(h.run('__checks'), 9, 'base, typed, null and wrong-source frames all take the source check')
 })

@@ -30,7 +30,8 @@ const LOAD_SCOPE = "__load"
 // (`err.diag`); it never changes fault codes, timeouts or recovery. Only exact
 // enums / the fixed build-ID scheme survive; no error text, file, parameter or
 // market content. Untrusted (Worker-reported) fields are re-validated here.
-const BUILD_RE = /^local-wasm-(?:\d{1,6}|\d{64})$/
+// Build IDs: the source placeholder or an assembled 64-digit fingerprint.
+const BUILD_RE = /^local-wasm-(?:27|\d{64})$/
 const DIAG_ORIGINS = ["worker", "worker_error", "message_error", "deadline", "post_failed"]
 const DIAG_BUCKETS = ["wasm_runtime", "wasm_compile", "wasm_link", "js"]
 const DIAG_PHASES = ["load", "compute"]

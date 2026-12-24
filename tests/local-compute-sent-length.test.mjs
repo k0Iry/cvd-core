@@ -221,7 +221,7 @@ test('app cases 1-3,5,6,9 (+removal): real app mutation paths keep the Rust mirr
   assert.equal(s.bodies.filter(x => x.op === 1 && x.rev === noop).length, 0, 'unchanged data: no History recomputation')
   h.run(`applyTailBars([${JSON.stringify(appBar(124 * 60, 777))}])`); await check()                 // actual numeric change, same basis
   // 9: older in-place correction via the real live path (sparse patch; beyond the live replace depth it bumps the history basis)
-  h.run(`applyRealtimeBase({ bar: ${JSON.stringify(appBar(50 * 60, 555))}, rev: 1 })`); await check()
+  h.run(`applyRealtimeBase({ series: 'spot-v1', epoch: 1, bar: ${JSON.stringify(appBar(50 * 60, 555))}, rev: 1 })`); await check()
   h.run(`setMergedBars([${JSON.stringify(appBar(10, 1))}, ...page.bars])`); await check()          // 9 prepend
   h.run(`removeCacheTimes([${70 * 60}])`); await check()                                              // removal
   h.run(`applyTailBars([${JSON.stringify(appBar(125 * 60))}])`); await check()

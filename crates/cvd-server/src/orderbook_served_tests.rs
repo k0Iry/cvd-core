@@ -336,6 +336,98 @@ async fn postgres_served_book_chain() {
     server.abort();
 }
 
+type BookSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Reads frames until `done`, checking that every delta chains from the rev
+/// this viewer last received.
+async fn book_frame_until(
+    ws: &mut BookSocket,
+    last: &mut Option<u64>,
+    done: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let msg = ws.next().await.expect("socket open").expect("clean frame");
+            let tokio_tungstenite::tungstenite::Message::Text(text) = msg else { continue };
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if v["type"] == "book_delta" {
+                assert!(last.is_some() && v["base_rev"].as_u64() == *last, "unchained delta after {last:?}: {v}");
+            } else {
+                assert_eq!(v["type"], "book");
+            }
+            *last = Some(v["rev"].as_u64().expect("every frame carries rev"));
+            if done(&v) {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("expected book frame")
+}
+
+/// Production `/book` route over a SYNTHETIC feed: deltas and resync need no
+/// opt-in, and a retired `delta` query is inert.
+#[tokio::test]
+async fn book_socket_always_serves_deltas_and_answers_resync() {
+    use futures::SinkExt;
+    use std::future::IntoFuture;
+    let script = Arc::new(ScriptFeed::default());
+    script.snapshots.lock().unwrap().insert("BTCUSDT".into(), snapshot_json(100, 100.0, 0.01, 200));
+    let mut state = tests::state().await;
+    state.books = BookHub::new(script.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, app_router(Arc::new(state))).into_future());
+
+    let mut viewers: Vec<(BookSocket, Option<u64>)> = Vec::new();
+    for legacy in ["", "&delta=0"] {
+        let url = format!("ws://{addr}/book?exchange=binance&market=usdm&symbol=BTC{legacy}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let mut last = None;
+        let first = book_frame_until(&mut ws, &mut last, |_| true).await;
+        assert_eq!(first["type"], "book", "a new viewer starts from a snapshot");
+        viewers.push((ws, last));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !script.current.lock().unwrap().contains_key("BTCUSDT") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("feed connected");
+    let event = |first: u64, last: u64, prev: u64, qty: &str| {
+        let e = serde_json::json!({"e": "depthUpdate", "E": 1_700_000_000_000u64 + last, "T": 0, "s": "BTCUSDT",
+            "U": first, "u": last, "pu": prev, "b": [["99.99", qty]], "a": []});
+        script.current.lock().unwrap()["BTCUSDT"].send(Ok(e.to_string())).unwrap();
+    };
+
+    event(99, 101, 98, "3");
+    for (ws, last) in &mut viewers {
+        let live = book_frame_until(ws, last, |v| v["seq"] == 101).await;
+        assert_eq!((live["type"].as_str(), live["status"].as_str()), (Some("book"), Some("live")));
+    }
+    event(102, 103, 101, "4");
+    for (ws, last) in &mut viewers {
+        let delta = book_frame_until(ws, last, |v| v["seq"] == 103).await;
+        assert_eq!(delta["type"], "book_delta");
+        assert_eq!(delta["bids"], serde_json::json!([[99.99, 4.0]]));
+
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(r#"{"type":"resync"}"#.into())).await.unwrap();
+        let full = book_frame_until(ws, last, |v| v["type"] == "book").await;
+        assert_eq!((full["status"].as_str(), full["seq"].as_u64()), (Some("live"), Some(103)));
+        assert_eq!(full["bids"].as_array().unwrap().len(), 200);
+        assert_eq!(full["bids"][0], serde_json::json!([99.99, 4.0]));
+    }
+    // The chain resumes from the resync snapshot.
+    event(104, 105, 103, "5");
+    for (ws, last) in &mut viewers {
+        let delta = book_frame_until(ws, last, |v| v["seq"] == 105).await;
+        assert_eq!(delta["type"], "book_delta");
+        assert_eq!(delta["bids"], serde_json::json!([[99.99, 5.0]]));
+    }
+    server.abort();
+}
+
 fn now_nanos() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 }

@@ -30,6 +30,7 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { WasmOracleClient, inputBar } from './wasm-oracle-client.mjs'
 import { teardown } from './harness-teardown.mjs'
+import { historyPageErrors, wireViolations } from './runtime-replay-lib.mjs'
 
 const DIR = process.env.CVD_SERVED_CHAIN_DIR
 const STATIC = process.env.CVD_SERVED_STATIC_DIR
@@ -109,11 +110,13 @@ try {
 
   oracle = await WasmOracleClient.spawn(path.join(W, 'cvd_indicator_cvd.wasm'))
   const ctx = oracle.descriptor.context?.bars ?? 0
+  const pageErrors = []; let pages = 0
   async function allBars(tf) {
     let bars = [], before = null
     for (let i = 0; i < 20; i++) {
-      const q = new URLSearchParams({ exchange: 'binance', market: 'spot', symbol: 'BTC', tf, limit: '5000', ...(before ? { before: String(before) } : {}) })
+      const q = new URLSearchParams({ exchange: 'binance', market: 'spot', symbol: 'BTC', tf, series: 'spot-v1', limit: '5000', ...(before ? { before: String(before) } : {}) })
       const h = await (await fetchT(`${BASE}/history?${q}`)).json()
+      pages++; pageErrors.push(...historyPageErrors(h))
       bars = [...h.bars, ...bars]
       if (!h.has_more_before || !h.bars.length) break
       before = h.bars[0].time
@@ -257,6 +260,9 @@ try {
   check('no_page_exceptions', exceptions.length === 0, exceptions.join('\n'))
   const keyed = seen.filter(u => { try { return new URL(u).searchParams.has('key') || u.includes(LEGACY) } catch { return true } })
   check('no_legacy_key_transmitted', keyed.length === 0 && seen.some(u => u.includes('/history?')) && seen.some(u => /^wss?:.*\/ws\?/.test(u)), JSON.stringify(keyed))
+  const legacyWire = wireViolations(seen)
+  check('requests_use_current_wire', legacyWire.length === 0, legacyWire.slice(0, 3).join(' '))
+  check('history_pages_use_current_wire', pages > 0 && pageErrors.length === 0, pageErrors.slice(0, 3).join(' '))
   // The assembled index names one content-derived token; every versioned request must use it.
   const indexVersions = (await evaluate(`[...new Set([...document.documentElement.outerHTML.matchAll(/[?]v=([^"'&<> ]+)/g)].map(m => m[1]))].join(',')`))
   const requested = seen.flatMap(u => { try { const x = new URL(u); return x.searchParams.has('v') ? [[x.pathname, x.searchParams.get('v')]] : [] } catch { return [] } })

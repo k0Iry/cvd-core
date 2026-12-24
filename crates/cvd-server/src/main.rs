@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod aggregate_determinism_tests;
+#[cfg(test)]
 mod validity_regression;
 mod aggregator;
 #[cfg(unix)]
@@ -156,26 +158,32 @@ ORDER BY b.time ASC, b.exchange ASC, b.market ASC
 "#;
 
 /// History aggregate flow per bar time over the exact active (exchange, market) pairs.
+/// Float addition is not associative: every SUM/AVG adds in storage-key byte order,
+/// the same order as `aggregate_shards`, independent of plan and database locale.
 const AGGREGATE_FLOW_SQL: &str = r#"
 SELECT
     b.time,
     COALESCE(
-        SUM(price_open * (buy_volume_base + sell_volume_base)) /
-            NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
-        AVG(price_open)
+        SUM(price_open * (buy_volume_base + sell_volume_base)
+            ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") /
+            NULLIF(SUM(buy_volume_base + sell_volume_base
+                ORDER BY b.exchange COLLATE "C", b.market COLLATE "C"), 0),
+        AVG(price_open ORDER BY b.exchange COLLATE "C", b.market COLLATE "C")
     ) AS price_open,
     MAX(price_high) AS price_high,
     MIN(price_low) AS price_low,
     COALESCE(
-        SUM(price_close * (buy_volume_base + sell_volume_base)) /
-            NULLIF(SUM(buy_volume_base + sell_volume_base), 0),
-        AVG(price_close)
+        SUM(price_close * (buy_volume_base + sell_volume_base)
+            ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") /
+            NULLIF(SUM(buy_volume_base + sell_volume_base
+                ORDER BY b.exchange COLLATE "C", b.market COLLATE "C"), 0),
+        AVG(price_close ORDER BY b.exchange COLLATE "C", b.market COLLATE "C")
     ) AS price_close,
-    SUM(delta_usdt) AS delta_usdt,
-    SUM(buy_volume_base) AS buy_volume_base,
-    SUM(sell_volume_base) AS sell_volume_base,
-    SUM(buy_volume_usdt) AS buy_volume_usdt,
-    SUM(sell_volume_usdt) AS sell_volume_usdt
+    SUM(delta_usdt ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS delta_usdt,
+    SUM(buy_volume_base ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS buy_volume_base,
+    SUM(sell_volume_base ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS sell_volume_base,
+    SUM(buy_volume_usdt ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS buy_volume_usdt,
+    SUM(sell_volume_usdt ORDER BY b.exchange COLLATE "C", b.market COLLATE "C") AS sell_volume_usdt
 FROM unnest($6::text[], $7::text[]) AS k(exchange, market)
 JOIN bars AS b ON b.exchange = k.exchange AND b.market = k.market
 WHERE k.market = ANY($3)
@@ -303,7 +311,7 @@ pub struct Shard {
     /// before filtering so indicator windows covering them fail closed.
     pub invalid_times: Arc<std::sync::Mutex<HashMap<Tf, std::collections::BTreeSet<i64>>>>,
     /// Latest live-published (rev, valid) per bucket time and tf, bounded by
-    /// VALIDITY_MARKS_CAP. Overlaid on DB history pages (overlay_live_validity_with_evicted).
+    /// VALIDITY_MARKS_CAP. Overlaid on DB history pages (overlay_live_validity_with_coverage).
     pub validity_marks: Arc<std::sync::Mutex<HashMap<Tf, std::collections::BTreeMap<i64, (u64, bool)>>>>,
     /// Per-source input basis of valid canonical bars evicted from the bounded
     /// in-memory history, keyed by time with the `rev` they were published at
@@ -576,23 +584,34 @@ struct MetaPayload {
 // DB init
 // ==============================
 
-/// Version marker table for one-time startup data migrations. Unqualified so
-/// it lives next to `bars` in the connection's `search_path` schema.
-const SCHEMA_MIGRATIONS_DDL: &str = r#"
-    CREATE TABLE IF NOT EXISTS cvd_schema_migrations (
-        name TEXT PRIMARY KEY,
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-"#;
-/// Marker for the legacy OHLC/base-volume backfill + NOT NULL tightening.
-const BARS_LEGACY_BACKFILL_V1: &str = "bars_legacy_backfill_v1";
+/// Columns of `bars` the server reads and writes; all must be NOT NULL.
+const BARS_COLUMNS: [(&str, &str); 16] = [
+    ("exchange", "text"),
+    ("market", "text"),
+    ("symbol", "text"),
+    ("tf", "text"),
+    ("time", "bigint"),
+    ("price_open", "double precision"),
+    ("price_high", "double precision"),
+    ("price_low", "double precision"),
+    ("price_close", "double precision"),
+    ("delta_usdt", "double precision"),
+    ("cvd_usdt", "double precision"),
+    ("buy_volume_base", "double precision"),
+    ("sell_volume_base", "double precision"),
+    ("buy_volume_usdt", "double precision"),
+    ("sell_volume_usdt", "double precision"),
+    ("trades", "bigint"),
+];
+/// Conflict target of every bar upsert.
+const BARS_PRIMARY_KEY: [&str; 5] = ["exchange", "market", "symbol", "tf", "time"];
 /// Serializes concurrent startups (all replicas / processes) during DDL.
 const INIT_DB_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtext('cvd.init_db.v1')::bigint)";
 
 async fn init_db(db: &PgPool) -> Result<()> {
     // One transaction guarded by a transaction-scoped advisory lock: concurrent
-    // starts serialize, DDL + backfill + marker commit atomically (a crash rolls
-    // everything back and the next boot retries).
+    // starts serialize and the DDL commits atomically (a crash or a refused
+    // schema rolls everything back and the next boot retries).
     let mut tx = db.begin().await?;
     sqlx::query(INIT_DB_LOCK_SQL).execute(&mut *tx).await?;
 
@@ -622,19 +641,7 @@ async fn init_db(db: &PgPool) -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
-    sqlx::query(SCHEMA_MIGRATIONS_DDL).execute(&mut *tx).await?;
-
-    let backfilled: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cvd_schema_migrations WHERE name = $1)")
-        .bind(BARS_LEGACY_BACKFILL_V1)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !backfilled {
-        migrate_bars_legacy_v1(&mut *tx).await?;
-        sqlx::query("INSERT INTO cvd_schema_migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
-            .bind(BARS_LEGACY_BACKFILL_V1)
-            .execute(&mut *tx)
-            .await?;
-    }
+    verify_bars_schema(&mut tx).await?;
 
     sqlx::query(
         r#"
@@ -649,55 +656,86 @@ async fn init_db(db: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// Legacy schema upgrade: add OHLC/base-volume columns, backfill NULLs from
-/// `price_close` / USDT volumes, then tighten to NOT NULL. Full-table work; runs
-/// once per schema, guarded by `BARS_LEGACY_BACKFILL_V1`.
-async fn migrate_bars_legacy_v1(tx: &mut sqlx::PgConnection) -> Result<()> {
-    for ddl in [
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_open DOUBLE PRECISION"#,
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_high DOUBLE PRECISION"#,
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS price_low DOUBLE PRECISION"#,
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS buy_volume_base DOUBLE PRECISION"#,
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS sell_volume_base DOUBLE PRECISION"#,
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS buy_volume_usdt DOUBLE PRECISION NOT NULL DEFAULT 0"#,
-        r#"ALTER TABLE bars ADD COLUMN IF NOT EXISTS sell_volume_usdt DOUBLE PRECISION NOT NULL DEFAULT 0"#,
-    ] {
-        sqlx::query(ddl).execute(&mut *tx).await?;
-    }
-    sqlx::query(
+#[derive(Clone, sqlx::FromRow)]
+struct BarsColumn {
+    name: String,
+    data_type: String,
+    not_null: bool,
+    /// Accepts explicit values: neither generated nor GENERATED ALWAYS AS IDENTITY.
+    writable: bool,
+    /// Filled in when an insert omits it: default, identity or generated.
+    has_default: bool,
+}
+
+/// `CREATE TABLE IF NOT EXISTS` accepts any existing `bars`, so check the one
+/// this connection resolves before serving from it.
+async fn verify_bars_schema(connection: &mut sqlx::PgConnection) -> Result<()> {
+    // A domain type can also supply the NOT NULL or the default.
+    let columns: Vec<BarsColumn> = sqlx::query_as(
         r#"
-        UPDATE bars SET
-            price_open = COALESCE(price_open, price_close),
-            price_high = COALESCE(price_high, price_close),
-            price_low = COALESCE(price_low, price_close),
-            buy_volume_base = COALESCE(
-                buy_volume_base,
-                CASE WHEN price_close > 0 THEN buy_volume_usdt / price_close ELSE 0 END
-            ),
-            sell_volume_base = COALESCE(
-                sell_volume_base,
-                CASE WHEN price_close > 0 THEN sell_volume_usdt / price_close ELSE 0 END
-            )
-        WHERE price_open IS NULL
-           OR price_high IS NULL
-           OR price_low IS NULL
-           OR buy_volume_base IS NULL
-           OR sell_volume_base IS NULL
+        SELECT a.attname::text AS name,
+            format_type(a.atttypid, a.atttypmod) AS data_type,
+            a.attnotnull OR t.typnotnull AS not_null,
+            a.attgenerated = '' AND a.attidentity <> 'a' AS writable,
+            a.atthasdef OR a.attidentity <> '' OR t.typdefault IS NOT NULL AS has_default
+        FROM pg_attribute a
+        JOIN pg_type t ON t.oid = a.atttypid
+        WHERE a.attrelid = to_regclass('bars') AND a.attnum > 0 AND NOT a.attisdropped
         "#,
     )
-    .execute(&mut *tx)
+    .fetch_all(&mut *connection)
     .await?;
-    for ddl in [
-        r#"ALTER TABLE bars ALTER COLUMN price_open SET NOT NULL"#,
-        r#"ALTER TABLE bars ALTER COLUMN price_high SET NOT NULL"#,
-        r#"ALTER TABLE bars ALTER COLUMN price_low SET NOT NULL"#,
-        r#"ALTER TABLE bars ALTER COLUMN buy_volume_base SET NOT NULL"#,
-        r#"ALTER TABLE bars ALTER COLUMN sell_volume_base SET NOT NULL"#,
-        r#"ALTER TABLE bars ALTER COLUMN buy_volume_base SET DEFAULT 0"#,
-        r#"ALTER TABLE bars ALTER COLUMN sell_volume_base SET DEFAULT 0"#,
-    ] {
-        sqlx::query(ddl).execute(&mut *tx).await?;
+    // Only a key that ON CONFLICT can use; indkey also lists INCLUDE columns after the key columns.
+    let primary_key: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT a.attname::text
+        FROM pg_index i
+        CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, position)
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+        WHERE i.indrelid = to_regclass('bars') AND i.indisprimary
+            AND i.indisvalid AND i.indimmediate AND k.position <= i.indnkeyatts
+        ORDER BY k.position
+        "#,
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    check_bars_schema(&columns, &primary_key)
+}
+
+/// Column order is ignored, as are extra columns that inserts can omit.
+fn check_bars_schema(columns: &[BarsColumn], primary_key: &[String]) -> Result<()> {
+    let mut problems = Vec::new();
+    for (name, expected) in BARS_COLUMNS {
+        let Some(column) = columns.iter().find(|column| column.name == name) else {
+            problems.push(format!("missing column {name}"));
+            continue;
+        };
+        if column.data_type != expected {
+            problems.push(format!("column {name} is {}, expected {expected}", column.data_type));
+        }
+        if !column.not_null {
+            problems.push(format!("column {name} is nullable"));
+        }
+        if !column.writable {
+            problems.push(format!("column {name} is generated and cannot be written"));
+        }
     }
+    for column in columns {
+        let extra = BARS_COLUMNS.iter().all(|(name, _)| column.name != *name);
+        if extra && column.not_null && !column.has_default {
+            problems.push(format!("extra column {} is NOT NULL without a default", column.name));
+        }
+    }
+    if primary_key != BARS_PRIMARY_KEY {
+        let (actual, expected) = (primary_key.join(", "), BARS_PRIMARY_KEY.join(", "));
+        problems.push(format!("valid, non-deferrable primary key is ({actual}), expected ({expected})"));
+    }
+    anyhow::ensure!(
+        problems.is_empty(),
+        "incompatible bars table: {}. This version does not upgrade old schemas. No data was changed; \
+         upgrade the table separately or use an empty database",
+        problems.join("; ")
+    );
     Ok(())
 }
 
@@ -790,7 +828,8 @@ async fn apply_aggregate_cvd_cov_in(
         .fetch_all(&mut *conn)
         .await?;
 
-    let mut states: HashMap<(String, String), f64> =
+    // Byte-ordered by (exchange, market), like `aggregate_shards`.
+    let mut states: BTreeMap<(String, String), f64> =
         seed_rows.into_iter().map(|row| ((row.exchange, row.market), row.cvd_usdt)).collect();
 
     let mut covered: SourceCoverage = BTreeMap::new();
@@ -833,7 +872,7 @@ async fn apply_aggregate_cvd_cov_in(
             }
             next_row += 1;
         }
-        bar.aggregate_cvd_usdt = states.values().copied().sum::<f64>();
+        bar.aggregate_cvd_usdt = states.values().fold(0.0, |total, cvd| total + cvd);
         if let Some(out) = coverage.as_deref_mut() {
             out.insert(bar.time, covered.clone());
         }
@@ -922,6 +961,26 @@ async fn apply_aggregate_flow_in(
     Ok(())
 }
 
+/// Every market in byte order of its storage string (not enum declaration order).
+const STORAGE_ORDERED_MARKETS: [Market; 6] =
+    [Market::Coinm, Market::Spot, Market::SpotUsdc, Market::Usdc, Market::Usdm, Market::UsdmUsdc];
+
+/// Shards contributing to a live aggregate, in byte order of their (exchange, market)
+/// storage strings: the summation order of the history SQL and CVD recompute.
+fn aggregate_shards(
+    state: &AppState,
+    symbol: Symbol,
+    category: MarketCategory,
+) -> impl Iterator<Item = (Exchange, Market, &Shard)> {
+    Exchange::ALL
+        .into_iter()
+        .flat_map(|exchange| STORAGE_ORDERED_MARKETS.into_iter().map(move |market| (exchange, market)))
+        .filter(move |&(_, market)| category.matches_market(market))
+        .filter_map(move |(exchange, market)| {
+            state.shards.get(&(exchange, market, symbol)).map(|shard| (exchange, market, shard))
+        })
+}
+
 async fn apply_live_aggregates(
     state: &AppState,
     exchange: Exchange,
@@ -937,6 +996,9 @@ async fn apply_live_aggregates(
     let mut weighted_open = 0.0;
     let mut weighted_close = 0.0;
     let mut total_base = 0.0;
+    let mut unweighted_open = 0.0;
+    let mut unweighted_close = 0.0;
+    let mut same_time = 0.0;
     let mut high = f64::NEG_INFINITY;
     let mut low = f64::INFINITY;
     let mut observe = |bar: &Bar| {
@@ -955,16 +1017,16 @@ async fn apply_live_aggregates(
             weighted_close += bar.price_close * base;
             total_base += base;
         }
+        unweighted_open += bar.price_open;
+        unweighted_close += bar.price_close;
+        same_time += 1.0;
         high = high.max(bar.price_high);
         low = low.min(bar.price_low);
     };
-    for ((source, source_market, source_symbol), shard) in state.shards.iter() {
-        if *source_symbol != symbol || !category.matches_market(*source_market) {
-            continue;
-        }
-        if *source == exchange && *source_market == market {
+    for (source, source_market, shard) in aggregate_shards(state, symbol, category) {
+        if source == exchange && source_market == market {
             observe(current);
-            observations.push((*source, *source_market, Some(current.time)));
+            observations.push((source, source_market, Some(current.time)));
             continue;
         }
         let (history, _) = shard.for_tf(tf);
@@ -973,7 +1035,7 @@ async fn apply_live_aggregates(
         let closed = history.iter().rev().find(|bar| bar.time <= current.time);
         let live = live.as_ref().filter(|bar| bar.time <= current.time);
         let observed = closed.into_iter().chain(live).max_by_key(|bar| bar.time);
-        observations.push((*source, *source_market, observed.map(|bar| bar.time)));
+        observations.push((source, source_market, observed.map(|bar| bar.time)));
         if let Some(bar) = observed {
             observe(bar);
         }
@@ -986,8 +1048,18 @@ async fn apply_live_aggregates(
     current.aggregate_sell_volume_base = flow.2;
     current.aggregate_buy_volume_usdt = flow.3;
     current.aggregate_sell_volume_usdt = flow.4;
-    current.aggregate_price_open = if total_base > 0.0 { weighted_open / total_base } else { current.price_open };
-    current.aggregate_price_close = if total_base > 0.0 { weighted_close / total_base } else { current.price_close };
+    // Zero total volume falls back to the same-time mean, like the SQL's AVG;
+    // without any matched shard there is only the current bar.
+    let (open, close, weight) = if total_base > 0.0 {
+        (weighted_open, weighted_close, total_base)
+    } else if same_time == 0.0 {
+        (high, low) = (current.price_high, current.price_low);
+        (current.price_open, current.price_close, 1.0)
+    } else {
+        (unweighted_open, unweighted_close, same_time)
+    };
+    current.aggregate_price_open = open / weight;
+    current.aggregate_price_close = close / weight;
     current.aggregate_price_high = high;
     current.aggregate_price_low = low;
 }
@@ -1004,12 +1076,8 @@ async fn aggregate_live_cvd(
     let category = MarketCategory::from_market(market.as_str());
 
     let mut total = 0.0;
-    for ((src_exchange, src_market, src_symbol), shard) in state.shards.iter() {
-        if *src_symbol != symbol || !category.matches_market(*src_market) {
-            continue;
-        }
-
-        if *src_exchange == exchange && *src_market == market {
+    for (src_exchange, src_market, shard) in aggregate_shards(state, symbol, category) {
+        if src_exchange == exchange && src_market == market {
             total += current_bar.cvd_usdt;
             continue;
         }
@@ -1044,12 +1112,8 @@ async fn aggregate_live_flow(
     let mut buy_total = 0.0;
     let mut sell_total = 0.0;
 
-    for ((src_exchange, src_market, src_symbol), shard) in state.shards.iter() {
-        if *src_symbol != symbol || !category.matches_market(*src_market) {
-            continue;
-        }
-
-        let bar_opt = if *src_exchange == exchange && *src_market == market {
+    for (src_exchange, src_market, shard) in aggregate_shards(state, symbol, category) {
+        let bar_opt = if src_exchange == exchange && src_market == market {
             Some(current_bar.clone())
         } else {
             let live = shard.live_bar_for_tf(tf).read().await;
@@ -1094,12 +1158,8 @@ async fn aggregate_live_ohlc(
     let category = MarketCategory::from_market(market.as_str());
 
     let mut bars = Vec::new();
-    for ((src_exchange, src_market, src_symbol), shard) in state.shards.iter() {
-        if *src_symbol != symbol || !category.matches_market(*src_market) {
-            continue;
-        }
-
-        let bar_opt = if *src_exchange == exchange && *src_market == market {
+    for (src_exchange, src_market, shard) in aggregate_shards(state, symbol, category) {
+        let bar_opt = if src_exchange == exchange && src_market == market {
             Some(current_bar.clone())
         } else {
             let live = shard.live_bar_for_tf(tf).read().await;
@@ -1143,8 +1203,9 @@ async fn aggregate_live_ohlc(
 
     let high = bars.iter().map(|bar| bar.price_high).fold(f64::NEG_INFINITY, f64::max);
     let low = bars.iter().map(|bar| bar.price_low).fold(f64::INFINITY, f64::min);
-    let open = if total_base > 0.0 { weighted_open / total_base } else { bars.first()?.price_open };
-    let close = if total_base > 0.0 { weighted_close / total_base } else { bars.last()?.price_close };
+    let mean = |price: fn(&Bar) -> f64| bars.iter().map(price).sum::<f64>() / bars.len() as f64;
+    let open = if total_base > 0.0 { weighted_open / total_base } else { mean(|bar| bar.price_open) };
+    let close = if total_base > 0.0 { weighted_close / total_base } else { mean(|bar| bar.price_close) };
 
     Some((open, high, low, close))
 }
@@ -1376,33 +1437,6 @@ pub fn producer_epoch() -> u64 {
     })
 }
 
-/// Overlay the live producer's revision-bound validity marks on a DB page.
-/// The DB/outbox can lag live publication: a bucket invalidated live is
-/// removed even if the DB still holds an older valid row, and a bucket
-/// repaired live replaces a stale/invalid DB row with the in-memory canonical
-/// bar. Every mark inside the page coverage is reported with its `rev` so the
-/// browser orders HTTP observations against WS frames by data revision.
-///
-/// - Closed canonical bar whose DB row has the same basis: the DB row's
-///   recomputed cross-source aggregates are authoritative (the live close
-///   snapshot can miss other sources' last flush, and a restart reloads the DB
-///   values). A revised basis keeps the canonical bar whole: no aggregates of
-///   one input revision are mixed into another.
-/// - Valid mark whose bar was evicted: the DB row is kept (with its mark) only
-///   when its basis equals the evicted bar published at that exact `rev`;
-///   otherwise (stale revision, unknown) it is withdrawn fail-closed.
-/// - Invalid marks always withdraw the bucket.
-#[cfg_attr(not(test), allow(dead_code))] // production uses the coverage-aware variant
-pub fn overlay_live_validity_with_evicted(
-    payload: &mut models::HistoryPayload,
-    marks: &std::collections::BTreeMap<i64, (u64, bool)>,
-    evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
-    hist: &VecDeque<Bar>,
-    live: Option<&Bar>,
-) {
-    overlay_live_validity_with_coverage(payload, marks, evicted, hist, live, None)
-}
-
 /// Whether a DB recompute with `db` source/time coverage includes at least
 /// every source input the live closed snapshot `bar` observed: each source
 /// the snapshot saw at time `t` must have a committed row at or after `t`
@@ -1421,19 +1455,32 @@ fn db_aggregate_covers_snapshot(bar: &Bar, db: Option<&SourceCoverage>) -> bool 
     })
 }
 
-/// `overlay_live_validity_with_evicted` with the page's per-row aggregate
-/// `SourceCoverage` (None = legacy: DB aggregates always authoritative). A
-/// closed canonical bar takes the DB recompute only when it covers every
-/// source the live snapshot observed; otherwise (another source seen live
-/// but not yet committed) the more complete snapshot aggregate is kept, and
-/// the late final is picked up as soon as it commits.
+/// Overlay the live producer's revision-bound validity marks on a DB page.
+/// The DB/outbox can lag live publication: a bucket invalidated live is
+/// removed even if the DB still holds an older valid row, and a bucket
+/// repaired live replaces a stale/invalid DB row with the in-memory canonical
+/// bar. Every mark inside the page coverage is reported with its `rev` so the
+/// browser orders HTTP observations against WS frames by data revision.
+///
+/// - Closed canonical bar whose DB row has the same basis: the DB row's
+///   recomputed cross-source aggregates are authoritative once the row's
+///   `coverage` includes every source the live snapshot observed (the snapshot
+///   can miss other sources' last flush, and a restart reloads the DB values).
+///   Otherwise (a source seen live but not yet committed, or a row without
+///   coverage) the more complete snapshot aggregate is kept, and the late final
+///   is picked up as soon as it commits. A revised basis keeps the canonical bar
+///   whole: no aggregates of one input revision are mixed into another.
+/// - Valid mark whose bar was evicted: the DB row is kept (with its mark) only
+///   when its basis equals the evicted bar published at that exact `rev`;
+///   otherwise (stale revision, unknown) it is withdrawn fail-closed.
+/// - Invalid marks always withdraw the bucket.
 pub fn overlay_live_validity_with_coverage(
     payload: &mut models::HistoryPayload,
     marks: &std::collections::BTreeMap<i64, (u64, bool)>,
     evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
     hist: &VecDeque<Bar>,
     live: Option<&Bar>,
-    coverage: Option<&HashMap<i64, SourceCoverage>>,
+    coverage: &HashMap<i64, SourceCoverage>,
 ) {
     let lo = payload.coverage_from.unwrap_or(i64::MIN);
     let hi = payload.coverage_to.unwrap_or(i64::MAX);
@@ -1455,11 +1502,7 @@ pub fn overlay_live_validity_with_coverage(
                     let mut out = bar.clone();
                     if closed.is_some() {
                         if let Some(db) = db_row.as_ref().filter(|db| BarBasis::of(db) == BarBasis::of(bar)) {
-                            let covers = match coverage {
-                                None => true,
-                                Some(all) => db_aggregate_covers_snapshot(bar, all.get(&time)),
-                            };
-                            if covers {
+                            if db_aggregate_covers_snapshot(bar, coverage.get(&time)) {
                                 copy_aggregates(&mut out, db);
                             }
                         }
@@ -1540,7 +1583,7 @@ async fn overlay_shard_validity(
         hist.extend(cached.iter().filter(|b| needed(b.time)).cloned());
         (marks, evicted, hist, live)
     };
-    overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), Some(coverage));
+    overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), coverage);
 }
 
 /// Scanned invalid bucket times inside the page coverage (inclusive; None = unbounded).
@@ -1880,7 +1923,7 @@ async fn main() -> Result<()> {
 
 fn app_router(state: Arc<AppState>) -> Router {
     let json_api =
-        Router::new().route("/meta", get(meta)).route("/health", get(health)).route("/history", get(history_route));
+        Router::new().route("/meta", get(meta)).route("/health", get(health)).route("/history", get(history));
     edge::gzip_json(json_api)
         .route("/livez", get(edge::livez))
         .route("/ws", get(ws_upgrade))
@@ -1944,8 +1987,8 @@ fn selection_response(
         let status = if error.starts_with("retired Coinbase") { StatusCode::GONE } else { StatusCode::BAD_REQUEST };
         (status, error)
     })?;
-    if selection.1.is_spot() && p.series.as_deref().is_some_and(|series| series != SPOT_SERIES) {
-        return Err((StatusCode::CONFLICT, "spot series mismatch; require spot-v1 or omit series"));
+    if selection.1.is_spot() && p.series.as_deref() != Some(SPOT_SERIES) {
+        return Err((StatusCode::CONFLICT, "spot series mismatch; require spot-v1"));
     }
     if !selection.1.is_spot() && p.series.as_deref() != Some(CONTRACT_SERIES) {
         return Err((StatusCode::CONFLICT, "contract series mismatch; require contracts-drb-v1"));
@@ -1953,25 +1996,10 @@ fn selection_response(
     Ok(selection)
 }
 
-/// `GET /history`: legacy unless `quality=compact-v1` is asked for. The format
-/// is optional, so a query it cannot be read from is legacy, never an error.
-async fn history_route(
-    State(state): State<Arc<AppState>>,
-    format: std::result::Result<Query<history_quality::QualityParams>, axum::extract::rejection::QueryRejection>,
-    Query(p): Query<Params>,
-) -> impl IntoResponse {
-    if !format.is_ok_and(|q| q.is_compact_v1()) {
-        return history(State(state), Query(p)).await.into_response();
-    }
-    match history_page(&state, &p).await {
-        Ok(payload) => Json(history_quality::CompactHistory::from(payload)).into_response(),
-        Err(error) => error.into_response(),
-    }
-}
-
+/// `GET /history`: per-bar quality is served only as compact `quality_v1`.
 async fn history(State(state): State<Arc<AppState>>, Query(p): Query<Params>) -> impl IntoResponse {
     match history_page(&state, &p).await {
-        Ok(payload) => Json(payload).into_response(),
+        Ok(payload) => Json(history_quality::CompactHistory::from(payload)).into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -2044,9 +2072,7 @@ async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Query(p): Query<Params>,
-    Query(opts): Query<ChartWsOpts>,
 ) -> impl IntoResponse {
-    let heartbeat = opts.heartbeat_every();
     let (exchange, market, symbol, tf) = match selection_response(&p) {
         Ok(selection) => selection,
         Err(error) => return error.into_response(),
@@ -2058,7 +2084,7 @@ async fn ws_upgrade(
     let guard = state.stop.track_socket();
     ws.on_upgrade(move |socket| async move {
         let _guard = guard;
-        ws_handler(socket, state, exchange, market, symbol, tf, heartbeat).await;
+        ws_handler(socket, state, exchange, market, symbol, tf).await;
     })
     .into_response()
 }
@@ -2070,7 +2096,6 @@ async fn ws_handler(
     market: Market,
     symbol: Symbol,
     tf: Tf,
-    heartbeat: Option<Duration>,
 ) {
     let sh = pick_shard(&state, exchange, market, symbol).clone();
 
@@ -2085,25 +2110,10 @@ async fn ws_handler(
     let stopped = tokio::select! {
         biased;
         _ = state.stop.wait() => true,
-        _ = deliver_chart_frames(&mut socket, &state, symbol, rx, heartbeat) => false,
+        _ = deliver_chart_frames(&mut socket, &state, symbol, rx) => false,
     };
     if stopped {
         shutdown::close_socket(&mut socket).await;
-    }
-}
-
-/// Chart WS options parsed alongside (not inside) `Params`, so every existing
-/// selection parameter keeps its meaning and validation.
-#[derive(Debug, Default, Deserialize)]
-struct ChartWsOpts {
-    /// Opt-in liveness frames. Older clients treat unknown frame types as an
-    /// error, so heartbeats are sent only when the client asks with `heartbeat=1`.
-    heartbeat: Option<String>,
-}
-
-impl ChartWsOpts {
-    fn heartbeat_every(&self) -> Option<Duration> {
-        (self.heartbeat.as_deref() == Some("1")).then_some(CHART_HEARTBEAT_EVERY)
     }
 }
 
@@ -2112,23 +2122,20 @@ const CHART_HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
 /// Protocol-level liveness frame: carries no series, bar or invalidation.
 const CHART_HEARTBEAT_FRAME: &str = r#"{"type":"heartbeat"}"#;
 
-/// Chart WS delivery loop. Bar/invalidate frames are unchanged. Only when the
-/// client opted in (`heartbeat_every` is `Some`) is a heartbeat text frame
-/// added every period so idle clients can detect a dead connection; legacy
-/// clients see no new frame type. `biased` keeps queued bar frames ahead of a heartbeat.
+/// Chart WS delivery loop. A heartbeat text frame is sent every period so idle
+/// clients can detect a dead connection. `biased` keeps queued bar frames
+/// ahead of a heartbeat.
 async fn deliver_chart_frames<S, E>(
     mut socket: S,
     state: &AppState,
     symbol: Symbol,
     mut rx: broadcast::Receiver<WsPayload>,
-    heartbeat_every: Option<Duration>,
 ) where
     S: futures::Sink<Message> + futures::Stream<Item = std::result::Result<Message, E>> + Unpin,
 {
     use futures::SinkExt;
-    let heartbeat_enabled = heartbeat_every.is_some();
-    let period = heartbeat_every.unwrap_or(CHART_HEARTBEAT_EVERY);
-    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + CHART_HEARTBEAT_EVERY, CHART_HEARTBEAT_EVERY);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -2159,7 +2166,7 @@ async fn deliver_chart_frames<S, E>(
                     Some(Err(_)) => break,
                 }
             }
-            _ = heartbeat.tick(), if heartbeat_enabled => {
+            _ = heartbeat.tick() => {
                 if socket.send(Message::Text(CHART_HEARTBEAT_FRAME.into())).await.is_err() {
                     break;
                 }
@@ -2173,12 +2180,11 @@ struct BookParams {
     exchange: Option<String>,
     market: Option<String>,
     symbol: Option<String>,
-    /// `1` opts into snapshot+delta frames (see `orderbook` module docs).
-    delta: Option<String>,
 }
 
 /// Live order-book WebSocket. Identity is exchange/market/symbol only (no
-/// timeframe); unsupported sources are rejected, never substituted.
+/// timeframe); unsupported sources are rejected, never substituted. Frames are
+/// snapshots plus chained deltas (see `orderbook` module docs).
 async fn book_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -2192,27 +2198,26 @@ async fn book_upgrade(
     let Some(symbol) = symbol else {
         return (axum::http::StatusCode::BAD_REQUEST, "unsupported order-book source").into_response();
     };
-    let delta = p.delta.as_deref() == Some("1");
     let guard = state.stop.track_socket();
     ws.on_upgrade(move |socket| async move {
         let _guard = guard;
-        book_ws(socket, state, symbol, delta).await;
+        book_ws(socket, state, symbol).await;
     })
     .into_response()
 }
 
-async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook::BookKey, delta: bool) {
+async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook::BookKey) {
     let stopped = tokio::select! {
         biased;
         _ = state.stop.wait() => true,
-        _ = deliver_book_frames(&mut socket, &state, symbol, delta) => false,
+        _ = deliver_book_frames(&mut socket, &state, symbol) => false,
     };
     if stopped {
         shutdown::close_socket(&mut socket).await;
     }
 }
 
-async fn deliver_book_frames(socket: &mut WebSocket, state: &AppState, symbol: orderbook::BookKey, delta: bool) {
+async fn deliver_book_frames(socket: &mut WebSocket, state: &AppState, symbol: orderbook::BookKey) {
     let mut sub = state.books.subscribe(symbol);
     sub.rx.mark_changed();
     // Rev last sent to THIS viewer (delta chain); per-viewer state is one u64.
@@ -2223,16 +2228,16 @@ async fn deliver_book_frames(socket: &mut WebSocket, state: &AppState, symbol: o
             changed = sub.rx.changed() => {
                 if changed.is_err() { break }
                 let f = sub.rx.borrow_and_update().clone();
-                orderbook::wire_text(&f, delta, &mut sent)
+                orderbook::wire_text(&f, &mut sent)
             }
             incoming = socket.recv() => match incoming {
                 None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                Some(Ok(Message::Text(t))) if delta && orderbook::is_resync(t.as_str()) => {
+                Some(Ok(Message::Text(t))) if orderbook::is_resync(t.as_str()) => {
                     sent = None;
                     if last_resync.is_some_and(|t| t.elapsed() < orderbook::RESYNC_MIN_GAP) { continue }
                     last_resync = Some(tokio::time::Instant::now());
                     let f = sub.rx.borrow().clone();
-                    orderbook::wire_text(&f, delta, &mut sent)
+                    orderbook::wire_text(&f, &mut sent)
                 }
                 Some(Ok(_)) => continue,
             }
@@ -2671,63 +2676,39 @@ mod tests {
         matches!(frames.try_recv(), Err(futures::channel::mpsc::TryRecvError::Empty))
     }
 
-    #[test]
-    fn chart_ws_heartbeat_is_opt_in_and_keeps_selection_params() {
-        let uri = |q: &str| format!("http://x/ws?{q}").parse::<axum::http::Uri>().unwrap();
-        let base = "exchange=binance&market=spot&symbol=btc&tf=1m";
-        for (query, want) in [
-            (base.to_string(), None),
-            (format!("{base}&heartbeat=0"), None),
-            (format!("{base}&heartbeat="), None),
-            (format!("{base}&heartbeat=1"), Some(CHART_HEARTBEAT_EVERY)),
-        ] {
-            let Query(opts) = Query::<ChartWsOpts>::try_from_uri(&uri(&query)).unwrap();
-            assert_eq!(opts.heartbeat_every(), want, "{query}");
-            let Query(p) = Query::<Params>::try_from_uri(&uri(&query)).unwrap();
-            assert_eq!(
-                (p.exchange.as_deref(), p.market.as_deref(), p.symbol.as_deref(), p.tf.as_deref()),
-                (Some("binance"), Some("spot"), Some("btc"), Some("1m")),
-                "{query}"
-            );
-        }
+    #[tokio::test]
+    async fn chart_ws_route_sends_heartbeats_on_a_quiet_socket() {
+        let state = Arc::new(state().await);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = app_router(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("ws://{addr}/ws?exchange=binance&market=spot&symbol=BTC&tf=1m&series={SPOT_SERIES}");
+        let (mut socket, _) = connect_async(url).await.unwrap();
+        let shard = pick_shard(&state, Exchange::Binance, Market::Spot, Symbol::Btc);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shard.tx_1m.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The paused clock auto-advances to the next heartbeat deadline.
+        tokio::time::pause();
+        let frame = tokio::time::timeout(CHART_HEARTBEAT_EVERY * 4, socket.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(frame.to_text().unwrap(), CHART_HEARTBEAT_FRAME);
+        server.abort();
     }
 
     #[tokio::test]
-    async fn legacy_chart_ws_without_opt_in_never_sends_heartbeat() {
+    async fn chart_ws_heartbeats_when_idle_and_never_displaces_bar_frames() {
         let state = state().await;
         tokio::time::pause();
         let (tx, rx) = broadcast::channel::<WsPayload>(16);
         let (out, mut frames) = futures::channel::mpsc::unbounded();
         let (client, inc) = futures::channel::mpsc::unbounded();
-        let task = tokio::spawn(async move {
-            deliver_chart_frames(FakeSocket { out, inc }, &state, Symbol::Btc, rx, None).await
-        });
-        settle().await;
-        for _ in 0..8 {
-            tokio::time::advance(CHART_HEARTBEAT_EVERY).await;
-            settle().await;
-            assert!(no_frame(&mut frames), "legacy client must stay silent while idle");
-        }
-        let payload = WsPayload::invalidate(7, "spot", 1_700_000_040);
-        tx.send(payload.clone()).unwrap();
-        assert_eq!(text_frame(frames.next().await), serde_json::to_string(&payload).unwrap());
-        tokio::time::advance(CHART_HEARTBEAT_EVERY * 2).await;
-        settle().await;
-        assert!(no_frame(&mut frames));
-        drop(client);
-        task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn opted_in_chart_ws_heartbeats_when_idle_and_never_displaces_bar_frames() {
-        let state = state().await;
-        tokio::time::pause();
-        let (tx, rx) = broadcast::channel::<WsPayload>(16);
-        let (out, mut frames) = futures::channel::mpsc::unbounded();
-        let (client, inc) = futures::channel::mpsc::unbounded();
-        let task = tokio::spawn(async move {
-            deliver_chart_frames(FakeSocket { out, inc }, &state, Symbol::Btc, rx, Some(CHART_HEARTBEAT_EVERY)).await
-        });
+        let task =
+            tokio::spawn(async move { deliver_chart_frames(FakeSocket { out, inc }, &state, Symbol::Btc, rx).await });
         let start = tokio::time::Instant::now();
         settle().await;
         assert_eq!(CHART_HEARTBEAT_EVERY, Duration::from_secs(15));

@@ -115,7 +115,7 @@ async function historyPage(params) {
     }
     // ethScale: a distinct synthetic ETH source (public fixture data only).
     if (control.ethScale && params.get('symbol') === 'ETH') rows = rows.map(b => Object.fromEntries(Object.entries(b).map(([k, v]) => [k, k === 'time' || k === 'trades' || typeof v !== 'number' ? v : v * 0.05])))
-    return { series: 'spot-v1', bars: rows, has_more_before: moreBefore, has_more_after: moreAfter,
+    return { series: 'spot-v1', epoch: 1, bars: rows, has_more_before: moreBefore, has_more_after: moreAfter,
         oldest_time: rows[0]?.time ?? null, newest_time: rows.at(-1)?.time ?? null, realtime_enabled: true
     }
 }
@@ -224,16 +224,17 @@ function pushLive(bar) {
     if (index >= 0) dataset[index] = bar
     else dataset.push(bar)
     const rev = ++baseRev
-    for (const socket of sockets) wsSend(socket, JSON.stringify({ series: 'spot-v1', action: 'append', rev, bar }))
+    for (const socket of sockets) wsSend(socket, JSON.stringify({ series: 'spot-v1', epoch: 1, action: 'append', rev, bar }))
 }
 
 const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
 const appSource = loadApp()
+const INSTRUMENTS = JSON.parse(fs.readFileSync(new URL('./fixtures/usdc-producer-instruments.json', import.meta.url), 'utf8'))
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     if (url.pathname === '/meta') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ contract_series: 'contracts-drb-v1', exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: control.metaSymbols }] }))
+        res.end(JSON.stringify({ spot_series: 'spot-v1', contract_series: 'contracts-drb-v1', instruments: INSTRUMENTS, exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: control.metaSymbols }] }))
         return
     }
     if (url.pathname === '/health') {
@@ -651,8 +652,8 @@ const scenarios = {
         } }
     },
     async pane_contract() {
-        // Legacy stored prefs carried showRd/showKd/showFd/showHd; they must
-        // neither resurrect a Strength pane nor survive the next save.
+        // Stored plugin prefs are retained and saved in the current shape only;
+        // no Strength pane exists.
         const m = await measure(async () => {
             const layout = await evaluate(`(() => ({
                 panes: __cvd.chart.panes().length,
@@ -695,8 +696,7 @@ const scenarios = {
         return { m, checks: {
             panes_from_descriptors: x.layout.panes === EXPECTED_PANES && x.layout.labels === EXPECTED_PANES,
             no_strength_dom: x.layout.strengthDom === 0,
-            // One-time legacy migration: old LEVELS/Flow choices carried into plugin prefs.
-            prefs_migrated: ['showRd', 'showKd', 'showFd', 'showHd', 'showLevels', 'flowMode'].every(k => !(k in x.layout.prefs)) && x.layout.prefs.plugins?.enabled?.levels === true && x.layout.prefs.plugins?.modes?.['flow:flow'] === 'flow/delta' && x.layout.prefs.tf === '1m',
+            prefs_retained: Object.keys(x.layout.prefs).sort().join() === 'exchange,market,plugins,showAgg,symbol,tf' && x.layout.prefs.plugins?.enabled?.levels === true && x.layout.prefs.plugins?.modes?.['flow:flow'] === 'flow/delta' && x.layout.prefs.tf === '1m',
             total_readout_both_modes: /· Total \d/.test(x.buySell.summary) && /· Total \d/.test(x.delta.summary),
             quality_badge: typeof x.layout.quality === 'string' && x.layout.quality.length > 0,
             buy_sell_visible: x.buySell.custom === true && x.buySell.hist === false && JSON.stringify(x.buySell.last) === JSON.stringify([last.buy_volume_usdt, 0, -last.sell_volume_usdt, 0]),
@@ -705,7 +705,7 @@ const scenarios = {
             agg_flow_and_cvd: JSON.stringify(x.agg.last) === JSON.stringify([last.agb, 0, -last.ags, 0]) && x.agg.cvd === last.ac,
             delta_restored: x.delta.hist === true && x.delta.custom === false && Math.abs(x.delta.delta - last.delta_usdt) < 1e-9,
             flow_label_on_third_pane: Math.abs(x.labelGeometry.top - x.labelGeometry.expected) < 16,
-            prefs_saved_without_strength: ['showRd', 'showKd', 'showFd', 'showHd'].every(k => !(k in x.savedPrefs)) && x.savedPrefs.plugins.modes['flow:flow'] === 'flow/delta',
+            prefs_saved_current_shape: Object.keys(x.savedPrefs).sort().join() === 'exchange,market,plugins,showAgg,symbol,tf' && x.savedPrefs.plugins.modes['flow:flow'] === 'flow/delta',
         } }
     },
     async cached_drag() {
@@ -1802,7 +1802,7 @@ try {
     })
     await call('Page.enable'); await call('Runtime.enable')
     await call('Emulation.setDeviceMetricsOverride', { width: VIEW.width, height: VIEW.height, deviceScaleFactor: VIEW.deviceScaleFactor, mobile: false })
-    await call('Page.addScriptToEvaluateOnNewDocument', { source: `if (!sessionStorage.getItem('cvd_keep_prefs')) localStorage.setItem('cvd_prefs_v1', JSON.stringify({ exchange: 'binance', symbol: 'BTC', market: 'spot', tf: '1m', showRd: true, showKd: true, showFd: true, showHd: true, showLevels: true, showAgg: false, flowMode: 'delta' }))` })
+    await call('Page.addScriptToEvaluateOnNewDocument', { source: `if (!sessionStorage.getItem('cvd_keep_prefs')) localStorage.setItem('cvd_prefs_v1', JSON.stringify({ exchange: 'binance', symbol: 'BTC', market: 'spot', tf: '1m', showAgg: false, plugins: { enabled: { levels: true }, modes: { 'flow:flow': 'flow/delta' } } }))` })
     const unknown = [...(ONLY ?? [])].filter(name => !(name in scenarios))
     if (unknown.length) throw new Error(`unknown CVD_SCENARIOS: ${unknown.join(',')}`)
     // The former server-transport scenarios (lifecycle_fences, history_coherence,

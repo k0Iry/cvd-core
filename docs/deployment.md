@@ -19,29 +19,18 @@ docker compose up -d --no-deps --no-build cvd &&
 docker compose logs --tail=50 cvd
 ```
 
-After an upgrade, Coinbase USDC contracts backfill automatically from that same
-source's own stored history (never old INTX data), which can take a while; the
-toolbar shows `Source recovering` until `Source live`. Keep the database and
-outbox — no reset or new segment is needed. The server must also reach
+After a restart, Coinbase USDC contracts recover automatically from that same
+source's own stored history, which can take a while; the toolbar shows
+`Source recovering` until `Source live`. Keep the database and outbox; do not
+reset them. The server must also reach
 `history.deribit.com` (public HTTPS).
 
-Server upgrades do not replace indicators stored in your browser. To get a newer
-Order Book, download and import it again.
+The server supports only the current `bars` schema. It does not migrate or
+backfill older ones; keep your backup until the new version runs correctly.
 
-<details>
-<summary>Upgrading an older source-build or TOML installation?</summary>
-
-Change only the `cvd` service in your existing Compose file:
-
-- Replace `build:` / `pull_policy: never` with
-  `image: ${CVD_IMAGE:-ghcr.io/k0iry/cvd-core:latest}`.
-- `cvd.toml` and `CVD_CONFIG` are no longer read. If the old `[server]` section
-  changed `http_addr` or `static_dir`, move those values to `CVD_HTTP_ADDR` or
-  `CVD_STATIC_DIR` first. Then remove `CVD_CONFIG` and the old config/plugin mounts.
-- Run the upgrade commands above. Only afterwards remove obsolete config files;
-  do not remove database or outbox storage.
-
-</details>
+The page and server share one data format, with no support for other versions:
+reload every open tab after an upgrade. Server upgrades do not replace indicators
+stored in your browser. To get a newer Order Book, download and import it again.
 
 ## First install
 
@@ -101,8 +90,7 @@ For indicators, follow [Import and enable](../README.md#use-indicators).
 not on the status code. It is normally `false` during startup, source recovery or
 while bars wait to be written; do not restart the container for that.
 
-The image's built-in health check uses `/livez`. Older images have no `/livez`, so
-do not copy that check into a Compose file that may run one.
+The image's built-in health check uses `/livez`.
 
 ## Reverse proxy and caching
 
@@ -125,10 +113,13 @@ client accepts gzip and the body passes the 1024-byte size gate; smaller bodies 
 errors are sent as they are. Keep your existing proxy settings, forward
 `Accept-Encoding`, and preserve `Content-Encoding` and `Vary`.
 
-`/history` also accepts an opt-in `quality=compact-v1` query, which moves per-bar
-quality into a compact top-level `quality_v1` array. The schema is in
-[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs). Without it the
-original JSON format is unchanged, and WebSocket messages do not change either way.
+`/history` has one format: per-bar quality is in a sparse top-level `quality_v1`
+array, which is absent when no bar has quality evidence. There is no `quality`
+query parameter. The schema is in
+[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs).
+
+The `/ws` chart WebSocket always sends a heartbeat frame every 15 seconds. Set
+proxy read timeouts for WebSockets longer than that.
 
 **Static file versions are automatic.** In source, every asset URL carries the fixed
 placeholder `?v=local-wasm-27`; do not bump it by hand. The build rewrites the staged
@@ -136,8 +127,10 @@ copy to `?v=local-wasm-<64 decimal digits>`, derived from a hash of all staged a
 including both real `.wasm` files. The same content always gets the same token, and
 any changed byte gets a new one.
 
-- URLs with the token used by `index.html` are cached for a year as `immutable`;
-  HTML, API responses and any other URL revalidate.
+- URLs with the 64-digit token used by `index.html` are cached for a year as
+  `immutable`; HTML, API responses and any other URL revalidate.
+- When running from source, the placeholder is never `immutable`: every asset
+  revalidates (`no-cache`). No other short version is recognized.
 - Deploy the staged files as one set and do not edit them afterwards. Rebuild
   instead, so different bytes never share a token.
 - The server reads the token at startup; restart it after replacing the files.

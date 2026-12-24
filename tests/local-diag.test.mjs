@@ -26,7 +26,8 @@ const out = times => JSON.stringify({ times, series: {} })
 const SHA = 'c0ffee' + 'b'.repeat(58)
 const SECRET = 'raw /home/u/secret.rs BTC 101.5'
 const err = (code, diag) => Object.assign(new Error(SECRET), { code, diag })
-const DIAG = { origin: 'worker', bucket: 'wasm_runtime', phase: 'compute', hidden: false, build: 'local-wasm-21', workerBuild: 'local-wasm-21' }
+const BUILD = 'local-wasm-' + '21'.repeat(32)
+const DIAG = { origin: 'worker', bucket: 'wasm_runtime', phase: 'compute', hidden: false, build: BUILD, workerBuild: BUILD }
 const plugin = (over = {}) => ({ id: 'flow', bytes: new ArrayBuffer(1), params: { secret: 4242 }, loadKey: `${SHA}|{"secret":4242}`, digest: SHA, ...over })
 
 // Scripted host: loads per `loadImpl`; computes stay pending for the test.
@@ -58,7 +59,7 @@ test('shared helpers: one sanitizer for book + bars, unknown metadata dropped, d
     { code: 'deadline', origin: 'deadline', bucket: null, phase: null, hidden: null, build: null, workerBuild: null, digest: null })
   assert.equal(currentDiag(g, 'trap'), g); assert.equal(currentDiag(g, 'deadline'), null); assert.equal(currentDiag(g, undefined), null)
   assert.equal(diagText(null), ''); assert.equal(diagText({ origin: 7 }), '')
-  assert.equal(diagText(g), 'worker · wasm runtime · compute · visible · host local-wasm-21 · wasm c0ffeebbbbbb')
+  assert.equal(diagText(g), `worker · wasm runtime · compute · visible · host ${BUILD} · wasm c0ffeebbbbbb`)
   assert.deepEqual(sanitizeDiag(g) && Object.keys(sanitizeDiag(g)), ['origin', 'bucket', 'phase', 'hidden', 'build', 'workerBuild'])
 })
 
@@ -79,12 +80,12 @@ test('driver: admitted compute fault keeps the exact err.diag (+digest prefix); 
 
 test('driver: load fault diag (compile bucket); unknown metadata => fault unchanged, no diag', async () => {
   let mode = 'compile'
-  const { c } = await setup(() => Promise.reject(mode === 'compile' ? err('malformed_module', { origin: 'worker', bucket: 'wasm_compile', phase: 'load', build: 'local-wasm-21' })
+  const { c } = await setup(() => Promise.reject(mode === 'compile' ? err('malformed_module', { origin: 'worker', bucket: 'wasm_compile', phase: 'load', build: BUILD })
     : err('trap', { origin: 'evil', bucket: 'js', note: SECRET })))
   c.setPlugins([plugin()]); demand(c); await tick()
   assert.equal(c.fault('flow')?.code, 'malformed_module', 'load failure faults with its code')
   const g = c.diag('flow')
-  assert.deepEqual([g.code, g.origin, g.bucket, g.phase, g.build, g.digest], ['malformed_module', 'worker', 'wasm_compile', 'load', 'local-wasm-21', 'c0ffeebbbbbb'])
+  assert.deepEqual([g.code, g.origin, g.bucket, g.phase, g.build, g.digest], ['malformed_module', 'worker', 'wasm_compile', 'load', BUILD, 'c0ffeebbbbbb'])
   mode = 'unknown'; c.clearFault('flow'); c.setPlugins([plugin()]); await tick()
   assert.ok(c.fault('flow'), 'still faulted (algorithm unchanged)')
   assert.equal(c.diag('flow'), null, 'unknown origin: no diag, and the previous one is gone')
@@ -130,7 +131,7 @@ test('UI: generic indicators menu + state show the shared diagnostic only while 
   pending.shift().reject(err('trap', DIAG)); await tick()
   h.run('renderPluginControls()')
   const title = h.run('__pluginRows().find(r => r.dataset.plugin === "flow").title')
-  assert.match(title, /fault trap\) · diagnostic: worker · wasm runtime · compute · visible · host local-wasm-21 · wasm c0ffeebbbbbb$/)
+  assert.match(title, new RegExp(`fault trap\\) · diagnostic: worker · wasm runtime · compute · visible · host ${BUILD} · wasm c0ffeebbbbbb$`))
   const state = h.run('pluginStateEl.title')
   assert.match(state, /trap · diagnostic: worker · wasm runtime/)
   noLeak(title + state)

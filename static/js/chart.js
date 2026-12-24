@@ -598,8 +598,8 @@ const STALE_MS = 60_000;
 const OBSERVED_INPUTS = ['po','ph','pl','price_close','cvd_usdt','delta_usdt',
     'apo','aph','apl','apc','ac','ad','bvb','abvb','svb','asvb',
     'buy_volume_usdt','agb','sell_volume_usdt','ags','trades'];
-// Opt-in /history?quality=compact-v1 (decoded once, before any admission).
-// Sparse top-level rows replace bar.quality; field order is the wire contract.
+// /history quality_v1 (decoded once, before any admission): sparse top-level
+// rows, absent when no bar has evidence. Field order is the wire contract.
 // Row: [barIndex, barTime, observed_at_ms, status_observed_at_ms, bar_state,
 //       coverage, expected_sources, present_sources, sources]
 // Source: [exchange, market, bar_time, contribution, recovery, last_trade_ms]
@@ -613,21 +613,25 @@ const SMALL_SOURCES = 16;
 function checkQuality(ok, why) {
     if (!ok) throw new Error('Invalid compact history quality: ' + why);
 }
-// Returns the page in the legacy shape. Without quality_v1 the page itself is
-// returned untouched. Any malformed or mixed evidence throws; input is never mutated
-// by default. { owned: true } attaches quality to the input's bars instead of
-// copying them: only for freshly parsed data the caller discards if this throws.
+// Returns the page with canonical per-bar `quality`. Without quality_v1 the page
+// itself is returned untouched. Malformed evidence, or any `quality` already on
+// a bar, throws; input is never mutated by default. { owned: true } attaches
+// quality to the input's bars instead of copying them: only for freshly parsed
+// data the caller discards if this throws.
 // Runs per bar and source on every page: indexed loops, no per-row closures.
 export function decodeHistoryQuality(data, { owned = false } = {}) {
-    if (!data || !Object.hasOwn(data, 'quality_v1')) return data;
+    if (!data) return data;
+    const hasRows = Object.hasOwn(data, 'quality_v1');
+    if (!hasRows && !Array.isArray(data.bars)) return data;
+    checkQuality(Array.isArray(data.bars), 'bars');
+    for (let i = 0; i < data.bars.length; i++) {
+        const bar = data.bars[i];
+        checkQuality(bar && typeof bar === 'object' && !Object.hasOwn(bar, 'quality'), 'per-bar quality');
+    }
+    if (!hasRows) return data;
     const { quality_v1: rows, ...page } = data;
     checkQuality(Array.isArray(rows) && rows.length > 0, 'rows');
-    checkQuality(Array.isArray(page.bars), 'bars');
     const bars = owned ? page.bars : page.bars.slice();
-    for (let i = 0; i < bars.length; i++) {
-        const bar = bars[i];
-        checkQuality(bar && typeof bar === 'object' && !Object.hasOwn(bar, 'quality'), 'mixed formats');
-    }
     let previous = -1;
     for (let r = 0; r < rows.length; r++) {
         const row = rows[r];

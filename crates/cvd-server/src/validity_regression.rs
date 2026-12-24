@@ -113,14 +113,16 @@ async fn app(db: PgPool) -> Arc<AppState> {
     Arc::new(state)
 }
 
-/// Production /history handler; returns the JSON body.
+/// Production /history handler; returns the JSON body. No bar may carry inline quality.
 async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
     let uri: axum::http::Uri = format!("/history?{query}").parse().unwrap();
     let q = Query::<Params>::try_from_uri(&uri).unwrap();
     let resp = history(State(state.clone()), q).await.into_response();
     assert!(resp.status().is_success(), "{query}: {}", resp.status());
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    serde_json::from_slice(&body).unwrap()
+    let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(page["bars"].as_array().unwrap().iter().all(|bar| bar.get("quality").is_none()), "{query}: inline quality");
+    page
 }
 
 fn times(v: &serde_json::Value, key: &str) -> Vec<i64> {
@@ -128,7 +130,7 @@ fn times(v: &serde_json::Value, key: &str) -> Vec<i64> {
 }
 
 const N: i64 = 1700;
-const Q: &str = "exchange=binance&market=spot&symbol=BTC&tf=1m";
+const Q: &str = "exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1";
 
 /// Publish N closed Binance spot 1m bars (minute k carries k+1 USDT) and persist them.
 async fn publish_1700(state: &AppState) -> Vec<i64> {
@@ -448,32 +450,90 @@ fn rss() -> String {
     lines.join(" ").replace('\t', " ")
 }
 
-/// Both `/history` forms of one produced and persisted 1600-bar page, over TCP.
-/// `CVD_P1_SAMPLE=legacy|compact` instead repeats 20 gzip GETs of that form and
-/// logs bytes and RSS. RSS covers server and client; use a fresh process per form.
+/// The in-memory page behind the same query, serialized with full per-bar
+/// quality. Only a test oracle: no route serves this form.
+async fn canonical_page(state: &AppState, query: &str) -> Vec<u8> {
+    let uri: axum::http::Uri = format!("/history?{query}").parse().unwrap();
+    let Query(params) = Query::<Params>::try_from_uri(&uri).unwrap();
+    serde_json::to_vec(&history_page(state, &params).await.unwrap()).unwrap()
+}
+
+/// Independent reference: the compact page expected for a canonical one,
+/// written from the documented tuple layout.
+fn reference_compact(mut page: serde_json::Value) -> serde_json::Value {
+    let mut evidence = Vec::new();
+    for (index, bar) in page["bars"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let time = bar["time"].clone();
+        let Some(q) = bar.as_object_mut().unwrap().remove("quality") else { continue };
+        assert_eq!(q.as_object().unwrap().len(), 7, "every quality field is compared");
+        let sources: Vec<_> = q["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                assert_eq!(s.as_object().unwrap().len(), 6, "every source field is compared");
+                serde_json::json!([
+                    s["exchange"],
+                    s["market"],
+                    s["bar_time"],
+                    s["contribution"],
+                    s["recovery"],
+                    s["last_trade_ms"]
+                ])
+            })
+            .collect();
+        evidence.push(serde_json::json!([
+            index,
+            time,
+            q["observed_at_ms"],
+            q["status_observed_at_ms"],
+            q["bar_state"],
+            q["coverage"],
+            q["expected_sources"],
+            q["present_sources"],
+            sources
+        ]));
+    }
+    if !evidence.is_empty() {
+        page["quality_v1"] = evidence.into();
+    }
+    page
+}
+
+fn parse(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(body).unwrap()
+}
+
+/// Production router over TCP.
+async fn serve(state: Arc<AppState>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/history", listener.local_addr().unwrap());
+    let router = app_router(state);
+    (base, tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }))
+}
+
+/// `/history` pages of produced and persisted bars, over TCP, against the
+/// canonical in-memory pages. `CVD_P1_SAMPLE=compact` instead repeats 20 gzip
+/// GETs and logs bytes and RSS (server and client together).
 #[tokio::test]
 #[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
 async fn compact_history_http_roundtrip() {
     let sample = std::env::var("CVD_P1_SAMPLE").ok();
-    assert!(matches!(sample.as_deref(), None | Some("legacy" | "compact")), "CVD_P1_SAMPLE: legacy or compact");
+    assert!(matches!(sample.as_deref(), None | Some("compact")), "CVD_P1_SAMPLE: compact is the only form");
     with_private_db(|db| async move {
         let state = app(db).await;
         let all = publish_1700(&state).await;
         let want = &all[N as usize - 1600..];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/history?{Q}&limit=1600", listener.local_addr().unwrap());
-        let router = app_router(state.clone());
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (base, server) = serve(state.clone()).await;
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
-        let compact_url = format!("{base}&quality=compact-v1");
-        let parse = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).unwrap();
+        let query = format!("{Q}&limit=1600");
+        let url = format!("{base}?{query}");
 
-        if let Some(form) = sample.as_deref() {
-            let url = if form == "compact" { &compact_url } else { &base };
+        if sample.is_some() {
             let before = rss();
             let (mut total, mut last) = (0, Vec::new());
             for _ in 0..20 {
-                last = get_wire(&client, url, true).await;
+                last = get_wire(&client, &url, true).await;
                 total += last.len();
             }
             let after = rss();
@@ -481,9 +541,9 @@ async fn compact_history_http_roundtrip() {
             let plain = gunzip(&last);
             let page = parse(&plain);
             assert_eq!(times(&page, "bars"), want);
-            assert_eq!(page.get("quality_v1").is_some(), form == "compact");
+            assert!(page.get("quality_v1").is_some());
             println!(
-                "p1_sample form={form} requests=20 gzip_bytes={} total_gzip_bytes={total} json_bytes={} before=[{before}] after=[{after}]",
+                "p1_sample form=compact requests=20 gzip_bytes={} total_gzip_bytes={total} json_bytes={} before=[{before}] after=[{after}]",
                 last.len(),
                 plain.len()
             );
@@ -491,65 +551,66 @@ async fn compact_history_http_roundtrip() {
             return;
         }
 
-        let legacy_body = get_wire(&client, &base, false).await;
-        let legacy_gzip = get_wire(&client, &base, true).await;
-        assert_eq!(gunzip(&legacy_gzip), legacy_body, "default: gzip carries the same bytes");
-        for format in ["", "full", "compact-v2", "COMPACT-V1"] {
-            let url = format!("{base}&quality={format}");
-            assert_eq!(get_wire(&client, &url, false).await, legacy_body, "quality={format:?} is the default form");
-            assert_eq!(gunzip(&get_wire(&client, &url, true).await), legacy_body, "quality={format:?} gzip");
-        }
-        let compact_body = get_wire(&client, &compact_url, false).await;
-        let compact_gzip = get_wire(&client, &compact_url, true).await;
-        assert_eq!(gunzip(&compact_gzip), compact_body, "compact: gzip carries the same bytes");
-        assert!(compact_body.len() < legacy_body.len(), "compact JSON is smaller");
-        println!(
-            "p1_http json legacy={} compact={} gzip legacy={} compact={}",
-            legacy_body.len(),
-            compact_body.len(),
-            legacy_gzip.len(),
-            compact_gzip.len()
-        );
-
-        let (mut legacy, mut compact) = (parse(&legacy_body), parse(&compact_body));
-        assert_eq!(times(&legacy, "bars"), want);
-        assert!(legacy.get("quality_v1").is_none());
-        let evidence = compact.as_object_mut().unwrap().remove("quality_v1").expect("compact evidence");
-        let evidence = evidence.as_array().unwrap();
-        assert_eq!(evidence.len(), 1600, "every bar has evidence");
-        for (index, bar) in legacy["bars"].as_array_mut().unwrap().iter_mut().enumerate() {
+        // Every bar of the newest page was observed by the real producer.
+        let canonical_body = canonical_page(&state, &query).await;
+        let canonical = parse(&canonical_body);
+        assert_eq!(times(&canonical, "bars"), want);
+        assert!(canonical.get("quality_v1").is_none(), "the in-memory page keeps per-bar quality");
+        for (index, bar) in canonical["bars"].as_array().unwrap().iter().enumerate() {
             let k = index as i64 + N - 1600;
             assert_eq!(bar["cvd_usdt"].as_f64(), Some(((k + 1) * (k + 2) / 2) as f64), "bar {index} content");
-            let q = bar.as_object_mut().unwrap().remove("quality").expect("produced quality");
-            assert_eq!(q.as_object().unwrap().len(), 7, "every quality field is compared");
-            let sources = q["sources"].as_array().unwrap();
             assert!(
-                sources.iter().any(|s| s["exchange"] == "binance" && s["market"] == "spot" && s["bar_time"] == bar["time"]),
+                bar["quality"]["sources"]
+                    .as_array()
+                    .expect("produced quality")
+                    .iter()
+                    .any(|s| s["exchange"] == "binance" && s["market"] == "spot" && s["bar_time"] == bar["time"]),
                 "bar {index}: real producer observation"
             );
-            let sources: Vec<_> = sources
-                .iter()
-                .map(|s| {
-                    assert_eq!(s.as_object().unwrap().len(), 6, "every source field is compared");
-                    serde_json::json!([
-                        s["exchange"], s["market"], s["bar_time"], s["contribution"], s["recovery"], s["last_trade_ms"]
-                    ])
-                })
-                .collect();
-            let expected = serde_json::json!([
-                index,
-                bar["time"],
-                q["observed_at_ms"],
-                q["status_observed_at_ms"],
-                q["bar_state"],
-                q["coverage"],
-                q["expected_sources"],
-                q["present_sources"],
-                sources
-            ]);
-            assert_eq!(evidence[index], expected, "bar {index} evidence");
         }
-        assert_eq!(compact, legacy, "everything except quality is identical");
+        let body = get_wire(&client, &url, false).await;
+        let gzip = get_wire(&client, &url, true).await;
+        assert_eq!(gunzip(&gzip), body, "gzip carries the same bytes");
+        let compact = parse(&body);
+        assert_eq!(compact["quality_v1"].as_array().expect("compact evidence").len(), 1600, "every bar has evidence");
+        assert_eq!(compact, reference_compact(canonical));
+        assert!(body.len() < canonical_body.len(), "compact JSON is smaller");
+        println!("p1_http json canonical={} compact={} gzip compact={}", canonical_body.len(), body.len(), gzip.len());
+
+        // There is no format selector: a leftover `quality` parameter changes nothing.
+        for extra in ["quality=", "quality=full", "quality=compact-v1", "quality=compact-v2", "quality=a&quality=b"] {
+            let url = format!("{url}&{extra}");
+            assert_eq!(get_wire(&client, &url, false).await, body, "{extra}");
+            assert_eq!(gunzip(&get_wire(&client, &url, true).await), body, "{extra} gzip");
+        }
+
+        // Sparse: bars 50..100 left memory and have only their stored rows, 100..150 are resident.
+        let query = format!("{Q}&limit=100&before={}", all[150]);
+        let url = format!("{base}?{query}");
+        let body = get_wire(&client, &url, false).await;
+        assert_eq!(gunzip(&get_wire(&client, &url, true).await), body, "sparse gzip");
+        let sparse = parse(&body);
+        assert_eq!(times(&sparse, "bars"), all[50..150].to_vec());
+        let rows: Vec<_> = sparse["quality_v1"]
+            .as_array()
+            .expect("sparse evidence")
+            .iter()
+            .map(|row| (row[0].as_u64().unwrap() as usize, row[1].as_i64().unwrap()))
+            .collect();
+        assert_eq!(rows, (50..100).map(|i| (i, all[50 + i])).collect::<Vec<_>>(), "index and time of observed bars");
+        assert_eq!(sparse, reference_compact(parse(&canonical_page(&state, &query).await)));
+        server.abort();
+
+        // A new process has no observations: no evidence key at all.
+        let fresh = app(state.db.clone()).await;
+        let (base, server) = serve(fresh.clone()).await;
+        let url = format!("{base}?{query}");
+        let body = get_wire(&client, &url, false).await;
+        assert_eq!(gunzip(&get_wire(&client, &url, true).await), body, "stored-only gzip");
+        let stored = parse(&body);
+        assert_eq!(times(&stored, "bars"), all[50..150].to_vec());
+        assert!(stored.get("quality_v1").is_none());
+        assert_eq!(stored, reference_compact(parse(&canonical_page(&fresh, &query).await)));
         server.abort();
     })
     .await;

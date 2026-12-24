@@ -10,6 +10,7 @@ const { harness } = require('./app-harness.cjs')
 
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || path.join(__dirname, '../static/wasm-host/cvd_browser_coordinator.wasm'))
 const STATIC = path.join(__dirname, '../static')
+const INSTRUMENTS = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/usdc-producer-instruments.json'), 'utf8'))
 const VERSION = 'local-wasm-27'
 const T0 = 1_700_000_040, STEP = 60
 const FIELDS = ['po', 'ph', 'pl', 'price_close', 'apo', 'aph', 'apl', 'apc', 'cvd_usdt', 'ac', 'delta_usdt', 'ad', 'bvb', 'abvb', 'svb', 'asvb', 'buy_volume_usdt', 'agb', 'sell_volume_usdt', 'ags']
@@ -31,12 +32,12 @@ function start({ prefs = null, records = [record('on', true, [output('v')]), rec
     g.__fetch = async (raw, options) => {
         const u = new URL(String(raw), 'https://example.test')
         log.fetches.push(u.pathname + u.search)
-        if (u.pathname === '/meta') { await gates.meta.promise; return { ok: true, json: async () => ({ contract_series: 'contracts-drb-v1', exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: ['BTC', 'ETH'] }] }) } }
+        if (u.pathname === '/meta') { await gates.meta.promise; return { ok: true, json: async () => ({ spot_series: 'spot-v1', contract_series: 'contracts-drb-v1', instruments: INSTRUMENTS, exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: ['BTC', 'ETH'] }] }) } }
         if (u.pathname === '/health') return { ok: false, status: 503 }
         if (u.pathname === '/history') {
             log.history.push(u.search)
             const rows = datasets[u.searchParams.get('symbol')] ?? bars(50)
-            return { ok: true, status: 200, json: async () => ({ bars: structuredClone(rows), has_more_before: false, has_more_after: false }) }
+            return { ok: true, status: 200, json: async () => ({ series: u.searchParams.get('series'), epoch: 1, bars: structuredClone(rows), has_more_before: false, has_more_after: false }) }
         }
         const gate = u.pathname.includes('coordinator') ? gates.coordinator : gates.host
         assert.equal(options?.cache, undefined, 'versioned static files use the normal HTTP cache')
@@ -100,7 +101,7 @@ for (const hung of ['coordinator', 'host', 'db']) {
         assert.match(s.log.history[0], /symbol=ETH.*tf=5m/)
         assert.equal(s.log.saved.symbol, 'ETH')
         assert.deepEqual(s.log.saved.plugins.modes, { 'on:g': 'on/b' }, 'preferences saved before the restore keep the plugin block')
-        s.run(`applyRealtimePayload({ series: 'spot-v1', bar: ${JSON.stringify(bar(T0 + 50 * STEP, 123))} })`)
+        s.run(`applyRealtimePayload({ series: 'spot-v1', epoch: 1, rev: 0, bar: ${JSON.stringify(bar(T0 + 50 * STEP, 123))} })`)
         await s.settle()
         assert.equal(s.candles().at(-1).close, 123)
         assert.equal(s.run('localCompute'), null)
@@ -116,7 +117,7 @@ test('late runtime: restored indicators warm from the bars already there, once, 
     const s = start({ records, prefs: { exchange: 'binance', market: 'spot', symbol: 'BTC', tf: '1m', plugins: { enabled: {}, modes: { 'modes:g': 'modes/b' } } } })
     s.gates.meta.resolve(); s.gates.db.resolve(); s.gates.host.resolve()
     await s.settle()
-    s.run(`applyRealtimePayload({ series: 'spot-v1', bar: ${JSON.stringify(bar(T0 + 50 * STEP))} })`)
+    s.run(`applyRealtimePayload({ series: 'spot-v1', epoch: 1, rev: 0, bar: ${JSON.stringify(bar(T0 + 50 * STEP))} })`)
     await s.settle()
     const requests = s.log.history.length
     s.gates.coordinator.resolve()

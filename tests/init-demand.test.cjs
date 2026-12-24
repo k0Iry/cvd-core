@@ -33,7 +33,7 @@ async function setup({ n = 40000, ctx = [8000, 8000, 8000, 8000], fail = () => f
         let rows
         if (before != null) { const e = data.findIndex(r => r.time >= +before); const end = e < 0 ? n : e; rows = data.slice(Math.max(0, end - limit), end) }
         else rows = data.slice(Math.max(0, n - limit))
-        const body = { bars: rows, has_more_before: rows.length ? rows[0].time > data[0].time : false, has_more_after: false }
+        const body = { series: p.get('series'), epoch: 1, bars: rows, has_more_before: rows.length ? rows[0].time > data[0].time : false, has_more_after: false }
         return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) }
     }
     g.__coordBytes = new Uint8Array(COORD)

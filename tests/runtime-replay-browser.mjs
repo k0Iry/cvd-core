@@ -14,7 +14,7 @@
 // the app exports: written to CVD_REPLAY_OUT, then checked on their pixels).
 //
 // Worker requests are counted per op (m.type 'compute' + m.op: 1 history,
-// 2 live_init, 3 live_update, 4 book) with exact UTF-8 body bytes. Bar-frame
+// 2 live_init, 3 live_update, 4 book, 5 book_update) with exact UTF-8 body bytes. Bar-frame
 // assertions use ops 1-3 only (the order book has its own /book stream).
 // History "reloads" are page loads (initial + before); periodic `after`
 // reconciliation and 1-row boundary probes are reported, not failed.
@@ -34,7 +34,7 @@ import http from 'node:http'
 import crypto from 'node:crypto'
 import { launchChromium } from './chromium-launch.mjs'
 import { teardown } from './harness-teardown.mjs'
-import { makeBars, qualityFor, qualityOnly, numericUpdate, historyPage, bookFrame, wsTextFrame, decodePng, parseColor, pixelCensus, diffCounters, cloneBytes, postKey, bodyBytes, opTotals, opBreakdown, historyKind, historyCounts, pageLoads, splitOlderPages, soakFrameKind, numericCheck, freshBar, applyBar, continuityErrors, makeMarket, historyComputePosts, SERIES, CONTRACT_SERIES, SOURCE, EPOCH } from './runtime-replay-lib.mjs'
+import { makeBars, qualityFor, qualityOnly, numericUpdate, historyPage, bookFrame, wsTextFrame, decodePng, parseColor, pixelCensus, diffCounters, cloneBytes, postKey, bodyBytes, opTotals, opBreakdown, historyKind, historyCounts, pageLoads, splitOlderPages, soakFrameKind, numericCheck, freshBar, applyBar, continuityErrors, makeMarket, historyComputePosts, BOOK_OPS, seriesFor, metaPayload, wireViolations, SERIES, SOURCE, EPOCH } from './runtime-replay-lib.mjs'
 import { exportLayout, frameInk, depthBars, neutralInk } from './screenshot-export-lib.mjs'
 
 const STATIC = process.env.CVD_STATIC_ROOT && path.resolve(process.env.CVD_STATIC_ROOT)
@@ -62,7 +62,7 @@ const END = Math.floor(Date.now() / 60000) * 60 - 60
 let bars = makeMarket(END, NOW())
 const freshMarket = () => { bars = makeMarket(END, NOW()) }
 let rev = 0, bookSeq = 0, bookTimer = null, histStage = 'init'
-const log = { history: [], other404: [], wsUpgrades: 0, bookUpgrades: 0, bookFrames: 0, liveFrames: 0 }
+const log = { wire: [], history: [], other404: [], wsUpgrades: 0, bookUpgrades: 0, bookFrames: 0, liveFrames: 0 }
 // Export passes: quantities fixed and growing with distance from the spread, so
 // bar widths are stable between frames and identify the scrolled rows.
 let bookSteady = false
@@ -82,13 +82,14 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/jav
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   const json = (o, code = 200) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)) }
-  if (url.pathname === '/meta') return json({ contract_series: CONTRACT_SERIES, exchanges: [{ exchange: 'binance', markets: ['spot', 'usdm'], symbols: ['BTC'] }] })
+  if (url.pathname === '/meta') return json(metaPayload(['spot', 'usdm']))
   if (url.pathname === '/health') return json({ healthy: true, ready: true, pending_bars: 0, sources: [{ ...SOURCE, last_trade_ms: NOW(), recovery: { state: 'live' } }] })
   if (url.pathname === '/history') {
+    log.wire.push(req.url)
     log.history.push({ at: Date.now(), stage: histStage, q: url.search, tf: url.searchParams.get('tf'), before: url.searchParams.get('before'), after: url.searchParams.get('after'), limit: url.searchParams.get('limit'), market: url.searchParams.get('market') })
     const mine = ['exchange', 'market', 'symbol'].every(k => url.searchParams.get(k) === SOURCE[k])
     const page = historyPage(mine ? bars : [], url.searchParams)
-    if (url.searchParams.get('market') !== SOURCE.market) page.series = /^spot/.test(url.searchParams.get('market') || '') ? 'spot-v1' : CONTRACT_SERIES
+    page.series = seriesFor(url.searchParams.get('market'))
     return json(page)
   }
   let file = path.resolve(STATIC, '.' + decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname))
@@ -98,6 +99,7 @@ const server = http.createServer((req, res) => {
 })
 server.on('upgrade', (req, socket) => {
   const url = new URL(req.url, 'http://127.0.0.1')
+  log.wire.push(req.url)
   const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
   allSockets.add(socket)
@@ -299,7 +301,12 @@ async function flowFirst() {
   try {
     const h0 = log.history.length
     histStage = 'A_boot'
-    await section('A_boot', () => boot(S))
+    await section('A_boot', async () => {
+      await boot(S)
+      // No live frame has been sent yet: this evidence came from /history alone.
+      const seen = await S.waitFor(`document.getElementById('quality-state').title.includes('binance spot: same_bucket')`, 10000).then(() => true, () => false)
+      check('A_history_compact_quality_displayed', seen && log.liveFrames === 0, JSON.stringify({ liveFrames: log.liveFrames, title: await S.evaluate(`document.getElementById('quality-state').title`) }))
+    })
     await section('A_idle', async () => {
       histStage = 'A_idle'; await sleep(2000)
       const h = await stageHistory(S, h0)
@@ -335,6 +342,7 @@ async function flowFirst() {
       }
     })
     await section('A_orderbook_after_flow', async () => {
+      const k0 = await snap(S)
       await importPlugin(S, WASM.orderbook); await setEnabled(S, 'orderbook', true); await closeMenu(S)
       await waitBookRows(S)
       const b = await bookVisible(S), m = await measureFlow(S, 'flow+book')
@@ -343,6 +351,12 @@ async function flowFirst() {
       metric('A_book', b); metric('A_flow_with_book', m); metric('A_flow_with_book_after_3s', { histPx: late.histPx, histCols: late.histCols, axisInk: late.axisInk, priceInk: late.priceInk, plotCss: late.plotCss })
       check('A_book_rows_visible', b.shown && b.rows >= 6, JSON.stringify(b))
       check('A_flow_still_visible_with_book', flowVisible(m), JSON.stringify(m))
+      // First compute is a full snapshot (op 4); later ones are patches (op 5)
+      // exactly when the loaded module declares context.book_delta.
+      const books = phase(k0, await snap(S)), full = opTotals(books.byType, [4]).posts, updates = opTotals(books.byType, [5]).posts
+      const declared = await S.evaluate(`${L}.records().get('orderbook')?.descriptor?.context?.book_delta === true`)
+      metric('A_book_ops', { declared, full, updates })
+      check('A_book_ops_match_descriptor', full > 0 && (declared ? updates > 0 : updates === 0), JSON.stringify({ declared, ops: books.ops }))
     })
     await section('A_flow_toggle', async () => {
       const t0 = await snap(S)
@@ -389,7 +403,7 @@ async function qualityVsNumeric(S) {
   const quality = phase(q0, q1), numeric = phase(q1, n1)
   const nv = await numericValues(S)
   const qBar = opTotals(quality.byType), nBar = opTotals(numeric.byType)
-  const per = (d, t) => ({ barPosts: t.posts, barBodyBytes: t.body, barPostsPerFrame: +(t.posts / N).toFixed(2), barBodyBytesPerFrame: Math.round(t.body / N), bookPosts: opTotals(d.byType, [4]).posts })
+  const per = (d, t) => ({ barPosts: t.posts, barBodyBytes: t.body, barPostsPerFrame: +(t.posts / N).toFixed(2), barBodyBytesPerFrame: Math.round(t.body / N), bookPosts: opTotals(d.byType, BOOK_OPS).posts })
   metric('quality_only_frames', { frames: N, ...quality, ...per(quality, qBar), readoutChanged: JSON.stringify(ro0) !== JSON.stringify(ro1) })
   metric('numeric_update_frames', { frames: N, ...numeric, ...per(numeric, nBar), readoutChanged: JSON.stringify(ro1) !== JSON.stringify(ro2), values: nv })
   check('quality_only_frames_no_worker_requests', qBar.posts === 0, JSON.stringify(quality.ops))
@@ -747,6 +761,8 @@ try {
     await exportSession('narrow2x', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }, true, ['side', 'stack'])
   }
   check('no_external_requests', external.length === 0, external.slice(0, 5).join(' '))
+  const legacyWire = wireViolations(log.wire)
+  check('requests_use_current_wire', ['/history?', '/ws?', '/book?'].every(p => log.wire.some(u => u.startsWith(p))) && legacyWire.length === 0, legacyWire.slice(0, 3).join(' '))
   metric('server', { historyTotal: log.history.length, historyKinds: historyCounts(log.history), historyByStage: Object.fromEntries([...new Set(log.history.map(r => r.stage))].map(st => [st, historyCounts(log.history.filter(r => r.stage === st))])), wsUpgrades: log.wsUpgrades, bookUpgrades: log.bookUpgrades, bookFrames: log.bookFrames, liveFrames: log.liveFrames, missing: [...new Set(log.other404)] })
   exitCode = checks.every(c => c.ok) ? 0 : 1
 } catch (e) {

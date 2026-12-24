@@ -162,7 +162,7 @@ async fn postgres_anonymous_history_is_uncapped_and_key_independent() {
     assert!(empty["bars"].as_array().unwrap().is_empty());
     assert_eq!(empty["realtime_enabled"], true);
     let both = client
-        .get(format!("http://{addr}/history?exchange=binance&market=spot&symbol=BTC&tf=1m&before=1&after=1"))
+        .get(format!("http://{addr}/history?exchange=binance&market=spot&symbol=BTC&series=spot-v1&before=1&after=1"))
         .send()
         .await
         .unwrap();

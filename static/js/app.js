@@ -36,13 +36,10 @@ const CONFIG = {
     // First-load retry backoff (doubles per failure, capped).
     INITIAL_RETRY_MS: 1000,
     INITIAL_RETRY_MAX_MS: 30000,
-    // Half-open socket detection. The silent-socket watchdog is armed from
-    // onopen whether or not a {type:"heartbeat"} frame (every 15 s from
-    // servers honouring ?heartbeat=1) has been seen, and any frame restarts
-    // the window, so an opened socket that never speaks (and one that never
-    // opens) cannot stay "syncing". A quiet older server without heartbeats
-    // is therefore recycled once per window (catch-up keeps it loss-free);
-    // that recycle is logged quietly until a heartbeat proves server support.
+    // Half-open socket detection. The server sends {type:"heartbeat"} every
+    // 15 s. The silent-socket watchdog is armed from onopen and any frame
+    // restarts the window, so an opened socket that never speaks (and one that
+    // never opens) cannot stay "syncing".
     WS_HEARTBEAT_STALE_MS: 45000,
     WS_LIVENESS_CHECK_MS: 5000,
     WS_CONNECT_TIMEOUT_MS: 20000,
@@ -85,7 +82,7 @@ const FALLBACK_EXCHANGE_META = {
 }
 
 // Stable source identities. Metadata must match the complete descriptor before
-// a new market is offered; legacy fallback deliberately contains no new USDC.
+// a market is offered; the offline fallback deliberately excludes Binance USDC.
 const source = (exchange, market, symbol) => {
     const category = market === "spot" || market === "spot_usdc" ? "spot" : "contract"
     const quote_asset = exchange === "coinbase" ? (market === "spot" ? "USD" : "USDC")
@@ -119,7 +116,7 @@ const bookCapable = src => {
     return !!SOURCE_INSTRUMENTS[key] && SOURCE_BOOK[key] === true
 }
 const sourceSeries = market => market === "spot" || market === "spot_usdc" ? "spot-v1" : "contracts-drb-v1"
-const legacySource = descriptor => descriptor.market !== "spot_usdc" && descriptor.market !== "usdm_usdc"
+const fallbackSource = descriptor => descriptor.market !== "spot_usdc" && descriptor.market !== "usdm_usdc"
 function validInstrument(item) {
     if (!item || typeof item !== "object") return false
     const expected = SOURCE_INSTRUMENTS[sourceKey(item.exchange, item.market, item.symbol)]
@@ -131,23 +128,6 @@ const DEFAULT_TITLE = "CVD"
 // ============================================================ DOM controls
 const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", displayTzSel: "display-tz", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", screenshotToggle: "screenshot-toggle", screenshotMenuEl: "screenshot-menu", screenshotCopy: "screenshot-copy", screenshotDownload: "screenshot-download", screenshotNoticeEl: "screenshot-notice", screenshotSuccessEl: "screenshot-success", screenshotErrorEl: "screenshot-error", screenshotFallback: "screenshot-fallback", screenshotDismiss: "screenshot-dismiss", bookPanelEl: "book-panel", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
 const { exchangeSel, symbolSel, marketSel, tfSel, displayTzSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, screenshotToggle, screenshotMenuEl, screenshotCopy, screenshotDownload, screenshotNoticeEl, screenshotSuccessEl, screenshotErrorEl, screenshotFallback, screenshotDismiss, bookPanelEl, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
-
-// ============================================================ preferences
-// One-time migration of pre-plugin preferences (cvd_prefs_v1 written by the
-// fixed-indicator UI) into the generic plugin preference shape. This is the
-// ONLY place that names historical indicator ids; renderers stay generic.
-// Runs only when the stored prefs have no `plugins` block yet; the next save
-// writes the new shape, so it never re-applies.
-const LEGACY_FLOW_MODES = { "buy-sell": "flow/buy_sell", delta: "flow/delta" }
-
-function migrateLegacyPrefs(prefs) {
-    if (!prefs || typeof prefs !== "object" || prefs.plugins) return prefs
-    const plugins = { enabled: {}, modes: {} }
-    if (typeof prefs.showLevels === "boolean") plugins.enabled.levels = prefs.showLevels
-    if (Object.hasOwn(LEGACY_FLOW_MODES, prefs.flowMode)) plugins.modes["flow:flow"] = LEGACY_FLOW_MODES[prefs.flowMode]
-    const { showLevels, flowMode, ...rest } = prefs
-    return { ...rest, plugins }
-}
 
 // ============================================================ indicator menu
 // Compact indicator multiselect: one trigger button in the toolbar and one
@@ -450,7 +430,7 @@ function placeIndicatorMenu(rect, view, layoutH, maxWidth = 340, minBelow = 180)
 
 // ============================================================ application
 
-const fallbackInstruments = Object.values(SOURCE_INSTRUMENTS).filter(legacySource)
+const fallbackInstruments = Object.values(SOURCE_INSTRUMENTS).filter(fallbackSource)
 let availableInstruments = fallbackInstruments
 let exchangeMeta = { ...FALLBACK_EXCHANGE_META }
 let prefsHydrated = false
@@ -526,22 +506,27 @@ function setSelectOptions(sel, options, preferValue) {
     else sel.value = options[0]
 }
 
-function updateSourceSeriesLabel(note = "") {
+function updateSourceSeriesLabel() {
     const descriptor = SOURCE_INSTRUMENTS[sourceKey(exchangeSel.value, marketSel.value, symbolSel.value)]
     const market = marketSel.value
     const name = marketLabel(exchangeSel.value, market)
-    sourceSeriesEl.textContent = `${name}${market === "usdc" && exchangeSel.value === "coinbase" ? " · independent series" : ""}${note ? " · separate series · INTX retired" : ""}`
-    sourceSeriesEl.title = `${exchangeSel.value} ${descriptor?.native_symbol ?? "unsupported"}; source quote turnover ${descriptor?.quote_asset ?? "unknown"}. New USDC sources have independent history; missing history is not zero or complete. Aggregate is nominal USD/USDT/USDC quote turnover without FX conversion; Coinbase INTX history is retired. ${note}`
+    sourceSeriesEl.textContent = `${name}${market === "usdc" && exchangeSel.value === "coinbase" ? " · independent series" : ""}`
+    sourceSeriesEl.title = `${exchangeSel.value} ${descriptor?.native_symbol ?? "unsupported"}; source quote turnover ${descriptor?.quote_asset ?? "unknown"}. New USDC sources have independent history; missing history is not zero or complete. Aggregate is nominal USD/USDT/USDC quote turnover without FX conversion; Coinbase INTX history is retired.`
 }
 
 function assertSourceSeries(payload, market, exchange = exchangeSel.value, symbol = symbolSel.value) {
     const expected = sourceSeries(market)
-    if (payload?.series !== expected && !(market === "spot" && payload != null && !Object.prototype.hasOwnProperty.call(payload, "series"))) {
-        throw new Error(`Source series mismatch: expected ${expected}`)
-    }
+    if (payload?.series !== expected) throw new Error(`Source series mismatch: expected ${expected}`)
+    if (!Number.isSafeInteger(payload.epoch)) throw new Error("Source epoch missing or invalid")
     for (const [field, selected] of [["exchange", exchange], ["market", market], ["symbol", symbol]]) {
         if (Object.hasOwn(payload, field) && payload[field] !== selected) throw new Error(`Source identity mismatch: ${field}`)
     }
+}
+
+// Every realtime bar/invalidation frame: source identity plus an explicit rev.
+function assertRealtimeFrame(payload, market, exchange, symbol) {
+    assertSourceSeries(payload, market, exchange, symbol)
+    if (!Number.isSafeInteger(payload.rev) || payload.rev < 0) throw new Error("Realtime rev missing or invalid")
 }
 
 function updateOptionsForExchange(preserveContract = false) {
@@ -568,23 +553,18 @@ function updateOptionsForMarket() {
 
 function applyPrefs(prefs) {
     if (!prefs) return
-    prefs = migrateLegacyPrefs(prefs)
     const preferredExchange = Object.prototype.hasOwnProperty.call(exchangeMeta, prefs.exchange)
         ? prefs.exchange : "binance"
     setSelectOptions(exchangeSel, Object.keys(exchangeMeta), preferredExchange)
     updateOptionsForExchange()
-    const retired = exchangeSel.value === "coinbase" && prefs.market === "usdm"
     setSelectOptions(symbolSel, exchangeMeta[exchangeSel.value].symbols, prefs.symbol)
-    const preferredMarket = retired && available(exchangeSel.value, "usdc", symbolSel.value) ? "usdc" : prefs.market
-    setSelectOptions(marketSel, availableMarkets(exchangeSel.value, symbolSel.value), preferredMarket)
+    // An unavailable saved market is never mapped to another contract.
+    setSelectOptions(marketSel, availableMarkets(exchangeSel.value, symbolSel.value), prefs.market)
     updateOptionsForMarket()
     tfSel.value = ["1m", "5m", "15m", "30m", "1h"].includes(prefs.tf) ? prefs.tf : "1m"
     if (typeof prefs.showAgg === "boolean") aggToggle.checked = prefs.showAgg
     pluginPrefs = sanitizePluginPrefs(prefs.plugins)
     updateOptionsForExchange()
-    if (retired) updateSourceSeriesLabel(marketSel.value === "usdc"
-        ? "Retired Coinbase INTX usdm preference moved to DRB USDC; old history/CVD was not carried over."
-        : "Retired Coinbase INTX usdm unavailable; DRB USDC not advertised. Spot is separate.")
 }
 
 async function loadMeta() {
@@ -593,16 +573,15 @@ async function loadMeta() {
         if (!response.ok) throw new Error(`meta ${response.status}`)
         const payload = await response.json()
         if (payload.contract_series !== "contracts-drb-v1") throw new Error("stale meta contract series")
+        if (payload.spot_series !== "spot-v1") throw new Error("stale meta spot series")
+        if (!Array.isArray(payload.instruments)) throw new Error("meta instruments missing")
+        const advertised = payload.instruments.filter(validInstrument)
         const nextMeta = {}
-        const hasInstruments = Array.isArray(payload.instruments) && payload.spot_series === "spot-v1"
-        const advertised = hasInstruments ? payload.instruments.filter(validInstrument) : fallbackInstruments
         const nextInstruments = []
         for (const item of payload.exchanges || []) {
             if (!Object.hasOwn(FALLBACK_EXCHANGE_META, item?.exchange)) continue
-            const supported = FALLBACK_EXCHANGE_META[item.exchange]
-            const markets = (Array.isArray(item.markets) ? item.markets : []).filter(v =>
-                (supported.markets.includes(v) || (hasInstruments && ["spot_usdc", "usdm_usdc"].includes(v) && item.exchange === "binance")))
-            const symbols = (Array.isArray(item.symbols) ? item.symbols : []).filter(v => supported.symbols.includes(v))
+            const markets = Array.isArray(item.markets) ? item.markets : []
+            const symbols = Array.isArray(item.symbols) ? item.symbols : []
             const pairs = advertised.filter(instrument => instrument.exchange === item.exchange &&
                 markets.includes(instrument.market) && symbols.includes(instrument.symbol))
             if (pairs.length) {
@@ -903,7 +882,7 @@ async function fetchPeriodBar(scope, time, signal) {
     u.searchParams.set("market", scope.market)
     u.searchParams.set("tf", scope.tf)
     u.searchParams.set("limit", 1)
-    if (scope.market !== "spot") u.searchParams.set("series", sourceSeries(scope.market))
+    u.searchParams.set("series", sourceSeries(scope.market))
     u.searchParams.set("after", time - 1)
     const ctl = new AbortController()
     let timedOut = false
@@ -915,7 +894,7 @@ async function fetchPeriodBar(scope, time, signal) {
         if (!r.ok) return { unavailable: `http ${r.status}` }
         const data = await r.json()
         if (ctl.signal.aborted) throw new DOMException("aborted", "AbortError")
-        return admitPeriodPage(data, time)
+        return admitPeriodPage(data, time, scope.market)
     } catch (error) {
         if (signal?.aborted) throw error
         return { unavailable: timedOut ? "timeout" : "network" }
@@ -924,16 +903,14 @@ async function fetchPeriodBar(scope, time, signal) {
         signal?.removeEventListener?.("abort", onAbort)
     }
 }
-function admitPeriodPage(data, time) {
-    if (!data || typeof data !== "object" || !Array.isArray(data.bars) || !Array.isArray(data.invalid_times)) return { unavailable: "malformed" }
-    // Epoch: only the established current producer incarnation is authority
-    // (an epoch-less legacy page follows frameEpoch: current).
-    let epoch = producerEpoch
-    if (data.epoch !== undefined) {
-        if (!Number.isSafeInteger(data.epoch)) return { unavailable: "malformed" }
-        if (producerEpoch == null || data.epoch !== producerEpoch) return { unavailable: "foreign_epoch" }
-        epoch = data.epoch
-    }
+function admitPeriodPage(data, time, market) {
+    if (!data || typeof data !== "object" || !Array.isArray(data.bars) || !Array.isArray(data.invalid_times)
+        || data.series !== sourceSeries(market) || !Number.isSafeInteger(data.epoch)) return { unavailable: "malformed" }
+    // Validation only: the coordinator never reads quality, so the row stays plain.
+    try { decodeHistoryQuality(data) } catch { return { unavailable: "malformed" } }
+    // Only the established current producer incarnation is authority.
+    const epoch = data.epoch
+    if (epoch !== producerEpoch) return { unavailable: "foreign_epoch" }
     const mark = (Array.isArray(data.validity) ? data.validity : []).find(m => m?.time === time && Number.isSafeInteger(m?.rev))
     const invalid = { bars: [], invalid_times: [time] }
     if (mark && !mark.valid) return invalid
@@ -2285,10 +2262,7 @@ async function fetchHistory(limit, before = null, after = null) {
     u.searchParams.set("market", requestedMarket)
     u.searchParams.set("tf", tfSel.value)
     u.searchParams.set("limit", limit)
-    // Older servers ignore this and answer in the legacy shape.
-    u.searchParams.set("quality", "compact-v1")
-    // Legacy USDT spot omits series for older servers; new spot is explicit.
-    if (requestedMarket !== "spot") u.searchParams.set("series", sourceSeries(requestedMarket))
+    u.searchParams.set("series", sourceSeries(requestedMarket))
     if (before != null) u.searchParams.set("before", before)
     if (after != null) u.searchParams.set("after", after)
     // Per-request controller: aborted by a source reset (historyController)
@@ -2325,8 +2299,6 @@ async function fetchHistory(limit, before = null, after = null) {
         error.foreignEpoch = true
         throw error
     }
-    // Server-computed `indicators` blocks (legacy backend, removed in lane E)
-    // are deliberately ignored: only browser WASM outputs are displayed.
     return data
 }
 
@@ -2380,9 +2352,9 @@ function adoptConnectionEpoch(payload, generation) {
     if (payload.epoch === producerEpoch) { epochGeneration = generation; return }
     if (producerEpoch == null || epochGeneration !== generation) { producerEpoch = payload.epoch; epochGeneration = generation }
 }
-// Authority epoch of an observation, or undefined when it is foreign.
+// Authority epoch of an observation, or undefined when it is foreign or missing.
 function frameEpoch(payload) {
-    if (!Number.isSafeInteger(payload?.epoch)) return producerEpoch
+    if (!Number.isSafeInteger(payload?.epoch)) return undefined
     if (producerEpoch == null) producerEpoch = payload.epoch
     return payload.epoch === producerEpoch ? producerEpoch : undefined
 }
@@ -2479,7 +2451,7 @@ function applyRealtimeInvalidation(payload) {
     // Foreign-epoch invalidation is rejected: it records nothing and never
     // deletes a current row (a rejected observation cannot mutate).
     if (epoch === undefined) return
-    if (!acceptInvalid(t, payload.rev ?? 0, epoch)) return
+    if (!acceptInvalid(t, payload.rev, epoch)) return
     removeCacheTimes([t])
 }
 // Withdraw a plugin's values on a window the coordinator refused.
@@ -2745,22 +2717,22 @@ function applyHistoryPage(data, keepRange = null, confirmedBars = data.bars || [
 }
 
 function applyRealtimePayload(payload) {
-    if (payload?.action === "invalidate") { assertSourceSeries(payload, marketSel.value); applyRealtimeInvalidation(payload); return }
+    if (payload?.action === "invalidate") { assertRealtimeFrame(payload, marketSel.value); applyRealtimeInvalidation(payload); return }
     applyRealtimeBase(payload)
 }
 
 function applyRealtimeBase(payload) {
-    assertSourceSeries(payload, marketSel.value)
+    assertRealtimeFrame(payload, marketSel.value)
     const b = payload?.bar
     if (!b?.time) return
     // A live base frame predating an accepted historical replacement of this
     // bar is stale: displaying it would detach the bar from its results.
-    if (baseSuperseded(b.time, payload?.rev)) return
+    if (baseSuperseded(b.time, payload.rev)) return
     // Validity: a frame older than an invalidation of this bucket is stale;
     // a newer one is the validated repair (re-inserted, History recomputed).
     const epoch = frameEpoch(payload)
     const wasPoisoned = invalidPoison.has(b.time)
-    if (!acceptValid(b.time, payload.rev ?? 0, epoch)) return
+    if (!acceptValid(b.time, payload.rev, epoch)) return
     if (wasPoisoned) {
         const lastTime = page.bars.at(-1)?.time
         if (lastTime != null && b.time < lastTime) {
@@ -2944,8 +2916,8 @@ async function loadMoreBefore() {
         const newBars = older.filter(b => b.time < page.oldestTime)
         const merged = [...newBars, ...page.bars]
         // A user-driven older page extends the canonical requested range; a
-        // warm-up page only supplies context (old server basis: context rows
-        // are not part of the requested page).
+        // warm-up page only supplies context (context rows are not part of the
+        // requested page).
         if (newBars.length) (forWarmup ? localWarmupPages : localOlderPages).push({ from: newBars[0].time, to: newBars.at(-1).time })
 
         // setMergedBars reanchors the current range by timestamp (no pre-shift)
@@ -3085,9 +3057,7 @@ function connectWs() {
     url.searchParams.set("symbol", requestedSymbol)
     url.searchParams.set("market", requestedMarket)
     url.searchParams.set("tf", tfSel.value)
-    if (requestedMarket !== "spot") url.searchParams.set("series", sourceSeries(requestedMarket))
-    // Opt in to {type:"heartbeat"} frames; servers that predate it ignore it.
-    url.searchParams.set("heartbeat", "1")
+    url.searchParams.set("series", sourceSeries(requestedMarket))
 
     const generation = ++wsGeneration
     // Live fences are per connection; results already stored stay valid.
@@ -3104,7 +3074,6 @@ function connectWs() {
     let livenessTimer = null
     let connectTimer = null
     let lastFrameAt = null
-    let heartbeatSeen = false
     const releaseTimers = () => {
         clearInterval(historySyncTimer)
         clearTimeout(resyncTimer)
@@ -3163,13 +3132,11 @@ function connectWs() {
 
     // Half-open socket: no frame (heartbeat or data) within the stale window.
     // Reconnect now instead of waiting for the close handshake/TCP timeout of
-    // a dead peer. The window runs from onopen, then from the latest frame;
-    // it stays armed whether or not a heartbeat has been seen yet.
+    // a dead peer. The window runs from onopen, then from the latest frame.
     const checkLiveness = () => {
         if (generation !== wsGeneration) return
         if (Date.now() - lastFrameAt <= CONFIG.WS_HEARTBEAT_STALE_MS) return
-        // Quiet for servers that never proved heartbeat support (legacy idle).
-        console[heartbeatSeen ? "warn" : "debug"]("realtime socket silent; reconnecting")
+        console.warn("realtime socket silent; reconnecting")
         try { socket.close() } catch { /* already closing */ }
         handleClose()
     }
@@ -3207,17 +3174,15 @@ function connectWs() {
         try {
             const payload = JSON.parse(ev.data)
             // Server liveness heartbeat: not a source frame.
-            if (payload?.type === "heartbeat") { heartbeatSeen = true; return }
-            // Legacy server indicator frames are ignored (browser computes).
-            if (typeof payload?.type === "string" && payload.type.startsWith("indicator")) return
-            assertSourceSeries(payload, requestedMarket, requestedExchange, requestedSymbol)
+            if (payload?.type === "heartbeat") return
+            assertRealtimeFrame(payload, requestedMarket, requestedExchange, requestedSymbol)
             const frameTime = payload?.action === "invalidate" ? payload.invalid_time : payload?.bar?.time
             if (!frameTime) return
             adoptConnectionEpoch(payload, generation)
             if (syncing) {
                 // Keep the newest revision per bucket (an older frame never displaces it).
                 const held = buffered.get(frameTime)
-                if (!held || (payload.rev ?? 0) >= (held.rev ?? 0)) buffered.set(frameTime, payload)
+                if (!held || payload.rev >= held.rev) buffered.set(frameTime, payload)
                 if (buffered.size > 10000) socket.close()
             } else applyRealtimePayload(payload)
         } catch (error) {

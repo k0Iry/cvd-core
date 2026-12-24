@@ -1,5 +1,5 @@
-//! Opt-in snapshot+delta wire: exact reconstruction, sparse/idle deltas,
-//! per-viewer chain selection, resync and legacy byte identity. SYNTHETIC data.
+//! Revisioned snapshot+delta wire: exact reconstruction, sparse/idle deltas,
+//! per-viewer chain selection and resync. SYNTHETIC data.
 use super::*;
 
 const UB: BookKey = BookKey::binance(Market::Usdm, Symbol::Btc);
@@ -107,7 +107,7 @@ fn sparse_delta_reconstructs_exact_full_levels_including_tail_entry() {
     assert!(levels(&d["bids"]).len() + levels(&d["asks"]).len() <= 8, "sparse: only changed levels");
     assert!(levels(&d["bids"]).contains(&[49_750.0, 1.0]), "tail entry carried in delta");
     assert!(!levels(&d["bids"]).iter().any(|l| l[0] == 49_600.0), "beyond-window delete not sent");
-    // Exact same full depth as the legacy frame.
+    // Exact same full depth as the snapshot of the same publish.
     let fb = levels(&full["bids"]);
     assert_eq!((fb.len(), fb.last().copied()), (1000, Some([49_750.0, 1.0])));
     assert_eq!(apply(&l1.0, &levels(&d["bids"]), true), fb);
@@ -120,8 +120,8 @@ fn sparse_delta_reconstructs_exact_full_levels_including_tail_entry() {
         a.remove(k);
         c.remove(k);
     }
-    for k in ["rev", "base_rev", "levels"] {
-        c.remove(k);
+    for k in ["base_rev", "levels"] {
+        assert!(c.remove(k).is_some() && !a.contains_key(k), "{k} is delta-only");
     }
     assert_eq!(a, c);
 }
@@ -145,19 +145,29 @@ fn idle_publish_is_an_empty_delta_and_large_change_falls_back_to_full() {
 }
 
 #[test]
-fn legacy_frames_are_byte_identical_and_never_deltas() {
+fn every_snapshot_carries_its_rev_and_non_live_frames_never_delta() {
     let b = live_book(200);
-    let (f, _) = st(&b, 7, None);
-    assert_eq!(f.json, frame(UB, BookStatus::Live, 1, Some(&b), None).json);
-    assert!(v(&f.json).get("rev").is_none(), "legacy wire unchanged");
-    assert_eq!(v(&f.snap_json)["rev"], 7);
-    let mut sent = Some(6);
-    let (_, l) = st(&b, 7, None);
+    let (f, l) = st(&b, 7, None);
+    let full = v(&f.json);
+    assert_eq!((full["type"].as_str(), full["rev"].as_u64(), f.rev), (Some("book"), Some(7), 7));
+    // The rev is the only thing a publish number changes in a snapshot.
+    let mut unstamped = v(&frame(UB, BookStatus::Live, 1, Some(&b), None).json);
+    assert_eq!(unstamped["rev"], 0, "the initial hub frame is revisioned too");
+    unstamped["rev"] = 7.into();
+    assert_eq!(full, unstamped);
+    // A viewer without a base gets the snapshot even when a delta exists.
     let (g, _) = st(&b, 8, Some((7, l.as_ref().unwrap())));
-    assert_eq!(wire_text(&g, false, &mut sent), g.json, "legacy viewer gets the full frame");
-    // Non-live frames carry no levels and no delta.
+    assert!(g.delta.is_some());
+    let mut sent = None;
+    assert_eq!(wire_text(&g, &mut sent), g.json);
+    assert_eq!((v(&g.json)["rev"].as_u64(), sent), (Some(8), Some(8)));
+    // Non-live frames carry a rev and reason but no levels and no delta.
     let (s, l) = stamp(UB, BookStatus::Stale, 1, None, Some("stale_feed"), &TickState::Loading, 9, None);
     assert!(s.delta.is_none() && l.is_none());
+    let w = v(&wire_text(&s, &mut sent));
+    assert_eq!((w["type"].as_str(), w["rev"].as_u64(), sent), (Some("book"), Some(9), Some(9)));
+    assert_eq!((w["status"].as_str(), w["reason"].as_str()), (Some("stale"), Some("stale_feed")));
+    assert!(levels(&w["bids"]).is_empty() && levels(&w["asks"]).is_empty());
 }
 
 #[test]
@@ -170,15 +180,15 @@ fn per_viewer_chain_gap_and_resync_select_full_or_delta() {
     let (f3, _) = st(&b, 3, Some((2, l2.as_ref().unwrap())));
     // In-order viewer: snapshot, then deltas.
     let mut sent = None;
-    assert_eq!(wire_text(&f1, true, &mut sent), f1.snap_json);
-    assert_eq!(wire_text(&f2, true, &mut sent), f2.delta.as_ref().unwrap().json);
+    assert_eq!(wire_text(&f1, &mut sent), f1.json);
+    assert_eq!(wire_text(&f2, &mut sent), f2.delta.as_ref().unwrap().json);
     assert_eq!(sent, Some(2));
     // Slow viewer whose watch coalesced f2 away: f3's delta does not chain.
     let mut slow = Some(1);
-    assert_eq!(wire_text(&f3, true, &mut slow), f3.snap_json);
+    assert_eq!(wire_text(&f3, &mut slow), f3.json);
     // Resync request: next frame is full regardless of chain.
     let mut r = None;
-    assert_eq!(wire_text(&f3, true, &mut r), f3.snap_json);
+    assert_eq!(wire_text(&f3, &mut r), f3.json);
     assert!(is_resync(r#"{"type":"resync"}"#));
     assert!(!is_resync(r#"{"type":"book"}"#) && !is_resync("resync") && !is_resync(&" ".repeat(100)));
 }

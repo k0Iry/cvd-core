@@ -97,10 +97,11 @@ async fn actual_websocket_route_serializes_delivery_quality() {
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async(format!("ws://{address}/ws?exchange=binance&market=spot&symbol=BTC&tf=1m"))
-            .await
-            .unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{address}/ws?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1"
+    ))
+    .await
+    .unwrap();
     let primary = pick_shard(&state, Exchange::Binance, Market::Spot, Symbol::Btc);
     let other = pick_shard(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc);
     other.recovery.write().await.state = "recovering".into();

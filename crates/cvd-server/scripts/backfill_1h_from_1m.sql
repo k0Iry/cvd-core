@@ -39,6 +39,7 @@ WITH minute_bars AS (
       -- Skip the still-forming current hour.
       AND time < (EXTRACT(EPOCH FROM date_trunc('hour', now()))::BIGINT)
 ), hourly AS (
+    -- Float sums depend on the order of addition: always add the minutes by time.
     SELECT
         exchange,
         market,
@@ -49,12 +50,12 @@ WITH minute_bars AS (
         MAX(price_high) AS price_high,
         MIN(price_low) AS price_low,
         (array_agg(price_close ORDER BY time DESC))[1] AS price_close,
-        SUM(delta_usdt) AS delta_usdt,
+        SUM(delta_usdt ORDER BY time ASC) AS delta_usdt,
         (array_agg(cvd_usdt ORDER BY time DESC))[1] AS cvd_usdt,
-        SUM(buy_volume_base) AS buy_volume_base,
-        SUM(sell_volume_base) AS sell_volume_base,
-        SUM(buy_volume_usdt) AS buy_volume_usdt,
-        SUM(sell_volume_usdt) AS sell_volume_usdt,
+        SUM(buy_volume_base ORDER BY time ASC) AS buy_volume_base,
+        SUM(sell_volume_base ORDER BY time ASC) AS sell_volume_base,
+        SUM(buy_volume_usdt ORDER BY time ASC) AS buy_volume_usdt,
+        SUM(sell_volume_usdt ORDER BY time ASC) AS sell_volume_usdt,
         SUM(trades)::BIGINT AS trades
     FROM minute_bars
     GROUP BY exchange, market, symbol, hour_end

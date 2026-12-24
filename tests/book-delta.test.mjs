@@ -1,10 +1,10 @@
-// Opt-in snapshot+delta /book wire for book-panel.js (fake WS/host/timers,
-// real coordinator wasm). Plugins must receive exactly the body a legacy
-// full-frame wire would produce; gaps/mismatches resync; legacy servers work.
+// Revisioned snapshot+delta /book wire for book-panel.js (fake WS/host/timers,
+// real coordinator wasm). Plugins must receive exactly the body the snapshots
+// alone would produce; gaps, mismatches and unrevisioned snapshots resync.
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
-import { createBookPanel, applyLevels, deltaUrl, BOOK_RESYNC_MS, HIDDEN_WIRE_MS } from "../static/js/book-panel.js"
+import { createBookPanel, applyLevels, BOOK_RESYNC_MS, HIDDEN_WIRE_MS } from "../static/js/book-panel.js"
 import { createCoordinator } from "../static/wasm-host/host-bridge.js"
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL("../static/wasm-host/cvd_browser_coordinator.wasm", import.meta.url))
 
@@ -27,7 +27,7 @@ async function harness() {
 const flush = () => new Promise(r => setImmediate(r))
 const BTC = { exchange: "binance", market: "usdm", symbol: "BTC" }
 const plugin = { id: "orderbook", name: "Order Book", bytes: new ArrayBuffer(8), params: {}, loadKey: "a" }
-// Server-equivalent full frame (legacy wire) with deep sparse sides.
+// Server-equivalent full frame (callers add `rev`) with deep sparse sides.
 function full(generation, seq, bids, asks, extra = {}) {
   return { type: "book", status: "live", reason: null, source: BTC, native_symbol: "BTCUSDT", base: "BTC", quote: "USDT", generation, seq, exchange_time_ms: 1000 + seq,
     depth_limit: 1000, publish_limit: 1000, bids, asks, coverage: { bid_floor: bids.at(-1)[0], ask_ceiling: asks.at(-1)[0] }, tick_size_state: "loading", ...extra }
@@ -52,28 +52,29 @@ function frames() {
   return out
 }
 
-test("delta URL opt-in is idempotent and keeps the query", () => {
-  assert.equal(deltaUrl("ws://x/book?symbol=BTC"), "ws://x/book?symbol=BTC&delta=1")
-  assert.equal(deltaUrl("ws://x/book"), "ws://x/book?delta=1")
-  assert.equal(deltaUrl("ws://x/book?delta=1"), "ws://x/book?delta=1")
+test("the socket URL is the page's own (nothing negotiated); applyLevels edge cases", async () => {
+  const h = await harness()
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  assert.deepEqual(h.sockets.map(s => s.url), ["ws://x/book?symbol=BTC"])
   assert.deepEqual(applyLevels([[2, 1], [1, 1]], [[2, 0], [3, 5]], true), [[3, 5], [1, 1]])
   assert.equal(applyLevels([], [[NaN, 1]], true), null)
 })
 
-test("snapshot+sparse/idle deltas hand plugins the exact legacy full-depth body", async () => {
+test("snapshot+sparse/idle deltas hand plugins the exact full-depth body of the snapshots", async () => {
   const fs_ = frames()
-  const legacy = await harness(), d = await harness()
-  for (const h of [legacy, d]) { h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush() }
-  assert.match(d.sockets[0].url, /delta=1/)
+  const snaps = await harness(), d = await harness()
+  for (const h of [snaps, d]) { h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush() }
   for (let i = 0; i < fs_.length; i++) {
-    send(legacy.sockets[0], fs_[i])
+    send(snaps.sockets[0], { ...fs_[i], rev: i + 1 })
     send(d.sockets[0], i === 0 ? { ...fs_[0], rev: 1 } : delta(fs_[i - 1], fs_[i], i + 1, i))
     await flush(); await flush()
   }
   assert.equal(d.panel.state().counters.deltas, fs_.length - 1)
   assert.equal(d.panel.state().counters.resyncs, 0)
-  assert.ok(legacy.bodies.length >= 2)
-  assert.deepEqual(d.bodies, legacy.bodies, "byte-identical plugin input")
+  assert.equal(snaps.panel.state().counters.resyncs, 0, "consecutive snapshots need no base")
+  assert.equal(snaps.panel.state().seq, 14)
+  assert.ok(snaps.bodies.length >= 2)
+  assert.deepEqual(d.bodies, snaps.bodies, "byte-identical plugin input")
   assert.equal(JSON.parse(d.bodies.at(-1)).bids.length, 1000)
   assert.equal(d.panel.state().seq, 14)
 })
@@ -119,9 +120,9 @@ test("hidden deltas: only the latest is kept; a broken chain resyncs on return",
   assert.deepEqual(s.sent.map(JSON.parse), [{ type: "resync" }])
   send(s, { ...fs_[4], rev: 5 }); await flush(); await flush()
   assert.equal(h.panel.state().seq, 14); assert.equal(h.panel.state().status.state, "live")
-  // Long hide parks the socket; return opens a fresh delta socket.
+  // Long hide parks the socket; return opens a fresh socket.
   h.panel.suspend(); h.advance(HIDDEN_WIRE_MS); h.panel.resume(); await flush()
-  assert.equal(h.sockets.length, 2); assert.match(h.sockets[1].url, /delta=1/)
+  assert.equal(h.sockets.length, 2); assert.equal(h.sockets[1].url, h.sockets[0].url)
 })
 
 test("hidden newer-generation delta: resume withdraws the old generation and syncs before plugins restart", async () => {
@@ -160,13 +161,58 @@ test("foreground gap withdraws the current frame and shows syncing until the ful
   assert.equal(h.panel.state().status.state, "live"); assert.equal(h.panel.state().seq, 12)
 })
 
-test("older server (full frames, no rev) keeps working and never resyncs", async () => {
+const BAD_REVS = [undefined, null, "1", 1.5, -1, 2 ** 53]
+
+test("a snapshot without a valid rev is refused: one resync, nothing computed, a revisioned one recovers", async () => {
+  const fs_ = frames()
+  for (const rev of BAD_REVS) {
+    const h = await harness(), label = String(rev)
+    h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+    const s = h.sockets[0]
+    send(s, { ...fs_[0], rev }); await flush(); await flush()
+    assert.deepEqual(s.sent.map(JSON.parse), [{ type: "resync" }], label)
+    assert.equal(h.panel.state().status.state, "syncing", label); assert.equal(h.panel.state().seq, null, label)
+    // Still invalid while the resync is pending: fenced, no request storm; a delta cannot use it as a base.
+    const { fenced } = h.panel.state().counters
+    send(s, { ...fs_[1], rev }); send(s, delta(fs_[1], fs_[2], 3, 2)); await flush(); await flush()
+    assert.equal(h.panel.state().counters.fenced, fenced + 2, label)
+    assert.equal(s.sent.length, 1, label); assert.equal(h.bodies.length, 0, label)
+    send(s, { ...fs_[2], rev: 3 }); await flush(); await flush()
+    send(s, delta(fs_[2], fs_[3], 4, 3)); await flush(); await flush()
+    assert.equal(h.panel.state().status.state, "live", label); assert.equal(h.panel.state().seq, 13, label)
+    assert.equal(h.panel.state().counters.deltas, 1, label); assert.equal(h.sockets.length, 1, label)
+  }
+})
+
+test("an unrevisioned snapshot after a live chain withdraws it; no valid one in time reconnects", async () => {
   const fs_ = frames(), h = await harness()
   h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
-  for (const f of fs_) { send(h.sockets[0], f); await flush(); await flush() }
-  assert.equal(h.panel.state().seq, 14)
-  assert.equal(h.panel.state().counters.resyncs, 0); assert.equal(h.sockets[0].sent.length, 0)
-  // A stray delta without a rev-carrying base is a gap, never applied.
-  send(h.sockets[0], delta(fs_[3], fs_[4], 6, 5)); await flush()
-  assert.equal(h.panel.state().counters.deltas, 0)
+  send(h.sockets[0], { ...fs_[0], rev: 1 }); await flush(); await flush()
+  assert.equal(h.panel.state().status.state, "live")
+  send(h.sockets[0], fs_[1]); await flush()
+  assert.equal(h.panel.state().status.state, "syncing"); assert.equal(h.panel.state().seq, null)
+  h.advance(BOOK_RESYNC_MS - 1); send(h.sockets[0], fs_[2])
+  assert.equal(h.sockets.length, 1)
+  h.advance(1)
+  assert.equal(h.sockets.length, 2, "an invalid answer does not postpone the reconnect"); assert.equal(h.sockets[0].closed, true)
+  send(h.sockets[1], { ...fs_[2], rev: 3 }); await flush(); await flush()
+  assert.equal(h.panel.state().status.state, "live"); assert.equal(h.panel.state().seq, 12)
+})
+
+test("a delta without a base, or with an invalid or non-advancing rev, resyncs and is never applied", async () => {
+  const fs_ = frames()
+  const first = await harness()
+  first.panel.setSource(BTC); first.panel.setPlugins([plugin]); await flush()
+  send(first.sockets[0], delta(fs_[0], fs_[1], 2, 1)); await flush()
+  assert.deepEqual(first.sockets[0].sent.map(JSON.parse), [{ type: "resync" }])
+  assert.equal(first.panel.state().counters.deltas, 0); assert.equal(first.panel.state().seq, null)
+  for (const rev of [...BAD_REVS, 4, 5]) {
+    const h = await harness(), label = String(rev)
+    h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+    send(h.sockets[0], { ...fs_[0], rev: 5 }); await flush(); await flush()
+    const computed = h.bodies.length
+    send(h.sockets[0], delta(fs_[0], fs_[1], rev, 5)); await flush(); await flush()
+    assert.equal(h.panel.state().counters.resyncs, 1, label); assert.equal(h.panel.state().counters.deltas, 0, label)
+    assert.equal(h.panel.state().seq, null, label); assert.equal(h.bodies.length, computed, label)
+  }
 })

@@ -4,7 +4,13 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 
 
-function prefsHarness(metaPayload, failMeta = false) {
+// Current /meta shape: {exchange: [markets]} for BTC and ETH, with matching descriptors.
+const metaPayload = (markets, symbols = ['BTC', 'ETH']) => ({
+    spot_series: 'spot-v1', contract_series: 'contracts-drb-v1',
+    exchanges: Object.entries(markets).map(([exchange, list]) => ({ exchange, markets: list, symbols })),
+    instruments: Object.entries(markets).flatMap(([exchange, list]) => list.flatMap(market => symbols.map(symbol => instrument(exchange, market, symbol)))),
+});
+function prefsHarness(payload, failMeta = false) {
     function select(options) {
         let allowed = options, value = options[0], markup = '';
         return {
@@ -14,10 +20,10 @@ function prefsHarness(metaPayload, failMeta = false) {
             set innerHTML(html) { markup = html; allowed = [...html.matchAll(/value="([^"]+)"/g)].map(m => m[1]); value = allowed[0] || '' },
         }
     }
-    const saved = {};
+    const saved = {}, warnings = [];
     const context = vm.createContext({
-        console: { warn() {} },
-        fetch: async () => { if (failMeta) throw new Error('offline'); return { ok: true, json: async () => metaPayload } },
+        console: { warn(...args) { warnings.push(args.map(String).join(' ')) } },
+        fetch: async () => { if (failMeta) throw new Error('offline'); return { ok: true, json: async () => payload } },
         exchangeSel: select(['binance','coinbase','bybit']),
         marketSel: select(['spot','usdm']), symbolSel: select(['BTC','ETH']), tfSel: select(['1m','5m','15m','30m','1h']),
         sourceSeriesEl: {textContent: '', title: ''}, aggToggle: {},
@@ -25,9 +31,8 @@ function prefsHarness(metaPayload, failMeta = false) {
         localStorage: {setItem: (k,v) => saved[k] = v},
     });
     const config = section('const CONFIG = {', 'const elements =');
-    const legacy = section('const LEGACY_FLOW_MODES', 'function createIndicatorMenu');
-    vm.runInContext(config + '\n' + legacy + '\n' + section('const fallbackInstruments','function mkChart') + '\n' + section('function marketLabel','const chart =') + '\n' + section('function sanitizePluginPrefs','function pluginEnabled'), context);
-    return { run: code => vm.runInContext(code, context), saved };
+    vm.runInContext(config + '\n' + section('const fallbackInstruments','function mkChart') + '\n' + section('function marketLabel','const chart =') + '\n' + section('function sanitizePluginPrefs','function pluginEnabled'), context);
+    return { run: code => vm.runInContext(code, context), saved, warnings };
 }
 
 test('explicit exchange changes preserve derivative intent without reinterpreting bad preferences', async () => {
@@ -43,7 +48,7 @@ test('explicit exchange changes preserve derivative intent without reinterpretin
 });
 
 test('retired exchange cannot reappear from stale metadata or fallback configuration', async () => {
-    const payload = {exchanges: ['bybit','binance','coinbase'].map(exchange => ({exchange, markets:['spot','usdm'], symbols:['BTC','ETH']}))};
+    const payload = metaPayload({bybit:['spot','usdm'], binance:['spot','usdm'], coinbase:['spot','usdm']});
     for (const failMeta of [false,true]) {
         const {run, saved} = prefsHarness(payload,failMeta);
         await run('loadMeta()');
@@ -60,7 +65,7 @@ test('retired exchange cannot reappear from stale metadata or fallback configura
     }
 });
 
-test('preference migration remains usable when storage writes are denied', async () => {
+test('preferences remain usable when storage writes are denied', async () => {
     const {run} = prefsHarness({exchanges:[]});
     await run('loadMeta()');
     run('applyPrefs({exchange:"bybit",symbol:"ETH"}); prefsHydrated=true; localStorage.setItem=()=>{throw new Error("quota")};');
@@ -68,13 +73,21 @@ test('preference migration remains usable when storage writes are denied', async
     assert.equal(run('exchangeSel.value'),'binance');
 });
 
-test('valid Coinbase preferences survive retirement and invalid selections become valid', async () => {
-    const {run} = prefsHarness({exchanges:[]});
+test('valid Coinbase preferences are retained; a retired contract is never mapped to another contract', async () => {
+    const {run} = prefsHarness(metaPayload({binance:['spot','usdm'], coinbase:['spot','usdc']}));
     await run('loadMeta()');
-    run('applyPrefs({exchange:"coinbase",market:"usdm",symbol:"ETH",tf:"5m"})');
+    run('applyPrefs({exchange:"coinbase",market:"usdc",symbol:"ETH",tf:"5m"})');
     assert.equal(run('exchangeSel.value'),'coinbase');
     assert.equal(run('marketSel.value'),'usdc');
-    assert.match(run('sourceSeriesEl.textContent'), /independent.*series/i);
+    assert.equal(run('symbolSel.value'),'ETH');
+    assert.equal(run('tfSel.value'),'5m');
+    assert.equal(run('sourceSeriesEl.textContent'),'USDC DRB perpetual · independent series');
+    run('applyPrefs({exchange:"coinbase",market:"usdm",symbol:"ETH",tf:"5m"})');
+    assert.equal(run('exchangeSel.value'),'coinbase');
+    assert.equal(run('marketSel.value'),'spot');
+    assert.equal(run('symbolSel.value'),'ETH');
+    assert.equal(run('sourceSeriesEl.textContent'),'USD spot');
+    assert.doesNotMatch(run('sourceSeriesEl.title'),/usdm|moved|carried over/i);
     run('applyPrefs({exchange:"bybit",market:"bad",symbol:"bad",tf:"bad"})');
     assert.equal(run('exchangeSel.value'),'binance');
     assert.equal(run('marketSel.value'),'spot');
@@ -88,25 +101,20 @@ test('plugin mode/enable preferences persist generically; invalid entries are dr
     run('applyPrefs({flowMode:"buy-sell", showLevels:false, tf:"5m", plugins:{enabled:{p:false, q:"yes"}, modes:{"pane:group":"p/out", bad:7}}})');
     run('prefsHydrated=true; savePrefs()');
     const prefs = JSON.parse(saved.cvd_prefs_v1);
-    assert.deepEqual(prefs.plugins, {enabled:{p:false}, modes:{'pane:group':'p/out'}}, 'existing plugins block wins; no re-migration');
+    assert.deepEqual(prefs.plugins, {enabled:{p:false}, modes:{'pane:group':'p/out'}}, 'only valid plugin entries are kept; unknown fields never override them');
     assert.equal(Object.hasOwn(prefs, 'flowMode'), false);
     assert.equal(prefs.tf, '5m', 'useful settings survive');
 });
 
-test('one-time legacy migration keeps old Buy-Sell mode and LEVELS visibility, then never re-applies', async () => {
+test('fields outside the current shape are ignored and pruned; current preferences round-trip', async () => {
     const {run, saved} = prefsHarness({exchanges:[]});
     await run('loadMeta()');
-    run('applyPrefs({exchange:"binance",market:"spot",symbol:"ETH",tf:"15m",accessKey:"k",showRd:true,showKd:true,showFd:false,showHd:true,showLevels:false,showAgg:true,flowMode:"buy-sell"}); prefsHydrated=true; savePrefs()');
-    const prefs = JSON.parse(saved.cvd_prefs_v1);
-    // Exact stored shape: retired Strength (showRd/Kd/Fd/Hd), access key and
-    // fixed-pane keys are pruned while useful settings survive.
-    assert.deepEqual(prefs, {exchange:'binance', symbol:'ETH', market:'spot', tf:'15m', showAgg:true,
-        plugins:{enabled:{levels:false}, modes:{'flow:flow':'flow/buy_sell'}}});
-    assert.deepEqual(prefs.plugins, {enabled:{levels:false}, modes:{'flow:flow':'flow/buy_sell'}});
-    assert.equal(prefs.tf, '15m'); assert.equal(prefs.symbol, 'ETH');    assert.equal(prefs.showAgg, true); assert.equal(Object.hasOwn(prefs, 'accessKey'), false, 'legacy access key dropped');
-    assert.equal(Object.hasOwn(prefs, 'flowMode') || Object.hasOwn(prefs, 'showLevels'), false);
-    run('applyPrefs(' + JSON.stringify({...prefs, plugins:{enabled:{levels:true},modes:{}}}) + '); savePrefs()');
-    assert.deepEqual(JSON.parse(saved.cvd_prefs_v1).plugins, {enabled:{levels:true}, modes:{}}, 'later user choices are not overwritten');
+    run('applyPrefs({exchange:"binance",market:"spot",symbol:"ETH",tf:"15m",accessKey:"k",showRd:true,showLevels:false,showAgg:true,flowMode:"buy-sell"}); prefsHydrated=true; savePrefs()');
+    const base = {exchange:'binance', symbol:'ETH', market:'spot', tf:'15m', showAgg:true};
+    assert.deepEqual(JSON.parse(saved.cvd_prefs_v1), {...base, plugins:{enabled:{}, modes:{}}});
+    const current = {...base, market:'usdm', showAgg:false, plugins:{enabled:{levels:false, cvd:true}, modes:{'flow:flow':'flow/buy_sell'}}};
+    run('applyPrefs(' + JSON.stringify(current) + '); savePrefs()');
+    assert.deepEqual(JSON.parse(saved.cvd_prefs_v1), current, 'current saved preferences are retained exactly');
 });
 
 const source = fs.readFileSync(require('node:path').join(__dirname, '../static/js/app.js'), 'utf8')
@@ -174,11 +182,12 @@ function harness() {
         + '\nfunction setBars(bars) { fullWrites++; page.bars = bars; renderedWindow.bars = bars.slice(); page.oldestTime = bars[0]?.time ?? null; page.newestTime = bars.at(-1)?.time ?? null }\n'
         + section('async function fetchHistory', 'chart.timeScale().subscribeVisibleLogicalRangeChange')
         + section('function stopRealtimeSocket', 'async function resumeUpdates')
-        + '\nensureModeConnections = () => {};', context)
+        + '\nensureModeConnections = () => {};'
+        + '\nfunction liveFrame(frame) { applyRealtimePayload({ series: sourceSeries(marketSel.value), epoch: 7, rev: 0, ...frame }) }', context)
     return { context, requests, timers, sockets, updates, run: code => vm.runInContext(code, context) }
 }
 function respond(request, bars, extra = {}) {
-    request.resolve({ ok: true, json: async () => ({ bars, realtime_enabled: true, has_more_after: false, ...extra }) })
+    request.resolve({ ok: true, json: async () => ({ series: request.url.searchParams.get('series'), epoch: 7, bars, realtime_enabled: true, has_more_after: false, ...extra }) })
 }
 
 test('long default-chart history skips identical data and only submits changed tail', () => {
@@ -201,7 +210,7 @@ test('long default-chart history skips identical data and only submits changed t
     assert.equal(run('page.bars[119].cvd_usdt'), 42)
     assert.deepEqual(updates.slice(8).map(p => p.time), [120, 121], 'only the corrected candle and its successor are redrawn')
     const fixed = updates.length
-    run('applyRealtimePayload({bar:{time:16001,price_close:3}})')
+    run('liveFrame({bar:{time:16001,price_close:3}})')
     assert.equal(updates.length, fixed, 'identical realtime payload skips chart updates')
     const readouts = run('readoutWrites')
     run('setMergedBars(mergeHistoryBars([{time:16001,price_close:3,quality:null}]))')
@@ -240,7 +249,7 @@ test('HTTP errors remain errors rather than pretending history is empty', async 
 test('reconnect paginates with overlap and closed history wins over buffered partial bars', async () => {
     const { run, requests } = harness()
     run('setBars([{time: 60, value: "partial"}]); page.confirmedTime = 60')
-    const pending = run('catchUpHistory(wsGeneration, new Map([[60, {bar: {time: 60, value: "stale"}}], [240, {bar: {time: 240, value: "live"}}]]))')
+    const pending = run('catchUpHistory(wsGeneration, new Map([[60, {series: "spot-v1", epoch: 7, rev: 0, bar: {time: 60, value: "stale"}}], [240, {series: "spot-v1", epoch: 7, rev: 0, bar: {time: 240, value: "live"}}]]))')
     assert.equal(requests[0].url.searchParams.get('after'), '59')
     respond(requests[0], [{ time: 60, value: 'closed' }, { time: 120 }], { has_more_after: true })
     await new Promise(resolve => setImmediate(resolve))
@@ -263,14 +272,14 @@ test('closed socket catchup cannot mutate the chart', async () => {
 
 test('empty chart accepts first realtime bar', () => {
     const { run } = harness()
-    run('applyRealtimePayload({bar: {time: 60}})')
+    run('liveFrame({bar: {time: 60}})')
     assert.equal(run('page.oldestTime'), 60)
     assert.equal(run('page.newestTime'), 60)
 })
 
 test('persistence lag cannot advance the confirmed cursor past missing history', async () => {
     const { run, requests } = harness()
-    run('applyHistoryPage({bars: [{time: 60}], realtime_enabled: true}); applyRealtimePayload({bar: {time: 240}})')
+    run('applyHistoryPage({bars: [{time: 60}], realtime_enabled: true}); liveFrame({bar: {time: 240}})')
     const first = run('catchUpHistory(wsGeneration, new Map())')
     assert.equal(requests[0].url.searchParams.get('after'), '59')
     respond(requests[0], [{ time: 60 }])
@@ -288,7 +297,7 @@ test('forward pagination merges missing bars even when realtime advances during 
     const { run, requests } = harness()
     run('applyHistoryPage({bars: [{time: 60}], has_more_after: true, realtime_enabled: true})')
     const pending = run('loadMoreAfter()')
-    run('applyRealtimePayload({bar: {time: 240}})')
+    run('liveFrame({bar: {time: 240}})')
     respond(requests[0], [{ time: 120 }, { time: 180 }])
     await pending
     assert.equal(run('JSON.stringify(page.bars.map(bar => bar.time))'), '[60,120,180,240]')
@@ -319,7 +328,7 @@ test('live sockets periodically reconcile history and release timers on stop', a
     const reconcile = [...timers.values()].find(timer => timer.delay === 1000)
     assert.ok(reconcile)
     reconcile.callback()
-    sockets[0].onmessage({ data: JSON.stringify({ bar: { time: 180 } }) })
+    sockets[0].onmessage({ data: JSON.stringify({ series: 'spot-v1', epoch: 7, rev: 0, bar: { time: 180 } }) })
     respond(requests[1], [{ time: 60 }, { time: 120 }])
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(run('JSON.stringify(page.bars.map(bar => bar.time))'), '[60,120,180]')
@@ -329,19 +338,22 @@ test('live sockets periodically reconcile history and release timers on stop', a
 })
 
 test('Coinbase meta, stale meta, and fallback never resurrect retired usdm', async () => {
-    for (const [payload, fail] of [
-        [{contract_series:'contracts-drb-v1',exchanges:[{exchange:'coinbase',markets:['spot','usdc'],symbols:['BTC','ETH']}]},false],
-        [{contract_series:'contracts-drb-v1',exchanges:[{exchange:'coinbase',markets:['spot'],symbols:['BTC','ETH']}]},false],
-        [{contract_series:'old',exchanges:[{exchange:'coinbase',markets:['spot','usdm'],symbols:['BTC']}]},false],
-        [{},true],
+    for (const [payload, fail, usdc] of [
+        [metaPayload({coinbase:['spot','usdc']}),false,true],
+        [metaPayload({coinbase:['spot']}),false,false],
+        [metaPayload({coinbase:['spot','usdm']}),false,false],
+        [{...metaPayload({coinbase:['spot','usdm']}),contract_series:'old'},false,true],
+        [{},true,true],
     ]) {
         const {run} = prefsHarness(payload, fail);
         await run('loadMeta()');
         assert.equal(run('exchangeMeta.coinbase.markets.includes("usdm")'),false);
+        assert.equal(run('exchangeMeta.coinbase.markets.includes("usdc")'),usdc);
         run('applyPrefs({exchange:"coinbase",market:"usdm",symbol:"ETH"})');
-        const available = run('exchangeMeta.coinbase.markets.includes("usdc")');
-        assert.equal(run('marketSel.value'), available ? 'usdc' : 'spot');
-        assert.match(run('sourceSeriesEl.textContent'), available ? /independent.*series/i : /separate/i);
+        assert.equal(run('marketSel.value'),'spot','retired contract is not mapped to DRB USDC');
+        assert.equal(run('sourceSeriesEl.textContent'),'USD spot');
+        run('applyPrefs({exchange:"coinbase",market:"usdc",symbol:"ETH"})');
+        assert.equal(run('marketSel.value'),usdc ? 'usdc' : 'spot');
         run('applyPrefs({exchange:"coinbase",market:"unknown"})');
         assert.equal(run('marketSel.value'),'spot');
     }
@@ -354,7 +366,7 @@ const instrument = (exchange, market, symbol) => {
         category, contract_kind: category === 'spot' ? null : market === 'coinm' ? 'inverse' : 'linear', quote_asset: quote,
         settlement_asset: category === 'spot' ? null : market === 'coinm' ? symbol : quote};
 };
-test('only validated producer instruments expose new combinations; old metadata stays legacy-only', async () => {
+test('only validated producer instruments expose new combinations; invalid metadata uses the offline fallback', async () => {
     const payload = {spot_series:'spot-v1', contract_series:'contracts-drb-v1', exchanges:[{exchange:'binance', markets:['spot','usdm','spot_usdc','usdm_usdc'],symbols:['BTC','ETH']}],
         instruments:[instrument('binance','spot','BTC'), instrument('binance','usdm','BTC'), instrument('binance','spot_usdc','BTC'), instrument('binance','usdm_usdc','ETH'),
             instrument('coinbase','spot_usdc','BTC'), {...instrument('binance','spot_usdc','ETH'), quote_asset:'USDT'}]};
@@ -371,9 +383,17 @@ test('only validated producer instruments expose new combinations; old metadata 
     run('applyPrefs({exchange:"binance",market:"usdm_usdc",symbol:"ETH"})');
     assert.equal(run('marketSel.value'),'usdm_usdc');
     assert.match(run('sourceSeriesEl.textContent'), /USDC linear perpetual/);
-    for (const meta of [{...payload, instruments:undefined}, {...payload, spot_series:'stale'}, {...payload, instruments:[{...instrument('binance','spot_usdc','BTC'),native_symbol:'BTCUSDT'}]}]) {
-        const old = prefsHarness(meta); await old.run('loadMeta()');
-        assert.equal(old.run('exchangeMeta.binance.markets.includes("spot_usdc")'),false);
+    const fallback = {binance:{markets:['spot','usdm','coinm'],symbols:['BTC','ETH']},coinbase:{markets:['spot','usdc'],symbols:['BTC','ETH']}};
+    // `exchanges` alone must not narrow or widen the fallback: the payload is rejected whole.
+    const narrow = {...payload, exchanges:[{exchange:'binance',markets:['spot','spot_usdc'],symbols:['BTC']}]};
+    for (const [meta, fail, warned] of [[{...narrow, instruments:undefined},false,/instruments/], [{...narrow, instruments:{}},false,/instruments/],
+        [{...narrow, spot_series:'stale'},false,/spot series/], [{...narrow, spot_series:undefined},false,/spot series/], [null,true,/offline/],
+        [{...payload, instruments:[{...instrument('binance','spot_usdc','BTC'),native_symbol:'BTCUSDT'}]},false,null]]) {
+        const old = prefsHarness(meta, fail); await old.run('loadMeta()');
+        assert.deepEqual(JSON.parse(old.run('JSON.stringify(exchangeMeta)')), fallback);
+        assert.equal(old.run('availableInstruments.length'),10);
+        assert.equal(old.run('availableInstruments.some(i => i.market.endsWith("_usdc"))'),false);
+        if (warned) assert.match(old.warnings.join('\n'), warned); else assert.equal(old.warnings.length,0);
     }
 });
 
@@ -382,14 +402,14 @@ test('new spot uses spot-v1 and refuses absent series and mismatched source iden
     run('marketSel.value="spot_usdc"; availableInstruments=[...availableInstruments,SOURCE_INSTRUMENTS["binance:spot_usdc:BTC"]]');
     let pending=run('fetchHistory(2)');
     assert.equal(requests.at(-1).url.searchParams.get('series'),'spot-v1');
-    respond(requests.at(-1),[{time:60}],{});
+    respond(requests.at(-1),[{time:60}],{series:undefined});
     await assert.rejects(pending,/series/i);
     pending=run('fetchHistory(2)');
     respond(requests.at(-1),[{time:60}],{series:'spot-v1',exchange:'binance',market:'spot'});
     await assert.rejects(pending,/source/i);
     run('connectWs()');
     assert.equal(new URL(sockets[0].url).searchParams.get('series'),'spot-v1');
-    sockets[0].onmessage({data:JSON.stringify({series:'spot-v1',market:'spot',bar:{time:60}})});
+    sockets[0].onmessage({data:JSON.stringify({series:'spot-v1',epoch:7,rev:0,market:'spot',bar:{time:60}})});
     assert.equal(sockets[0].readyState,3);
     assert.equal(run('page.bars.length'),0);
 });
@@ -399,7 +419,7 @@ test('new-source empty history is labeled unknown, never complete or zero', () =
     run('availableInstruments=[...availableInstruments,SOURCE_INSTRUMENTS["binance:usdm_usdc:BTC"]]; marketSel.value="usdm_usdc"; applyHistoryPage({bars:[],has_more_before:false,has_more_after:false,realtime_enabled:true})');
     assert.equal(run('statusEl.textContent'),'no stored history yet');
     assert.equal(run('page.bars.length'),0);
-    run('applyRealtimePayload({series:"contracts-drb-v1",bar:{time:60,cvd_usdt:5}})');
+    run('liveFrame({bar:{time:60,cvd_usdt:5}})');
     assert.equal(run('statusEl.textContent'),'live · history starting');
 });
 
@@ -419,7 +439,7 @@ test('USDT→USDC switch fences late same-series history and old socket frames; 
     await current;
     respond(requests[0],[{time:60,cvd_usdt:900}],{series:'spot-v1'});
     await old;
-    oldSocket.onmessage({data:JSON.stringify({series:'spot-v1',bar:{time:120,cvd_usdt:999}})});
+    oldSocket.onmessage({data:JSON.stringify({series:'spot-v1',epoch:7,rev:0,bar:{time:120,cvd_usdt:999}})});
     assert.equal(run('page.bars[0].cvd_usdt'),7);
     assert.equal(run('page.bars.length'),1);
     run('page.reachedEnd=false');
@@ -455,16 +475,75 @@ test('contract history URL carries series and refuses wrong or missing responses
     assert.equal((await pending).bars[0].time,60);
 });
 
-test('legacy spot payload works but contradictory series fails in HTTP and realtime', async () => {
-    const {run,requests} = harness();
-    let pending = run('fetchHistory(2)'); respond(requests.at(-1), [{time:60}]);
+test('USDT spot sends spot-v1 and refuses a missing or wrong series or epoch in HTTP and realtime', async () => {
+    const {run,requests,sockets} = harness();
+    for (const [extra, reason] of [
+        [{series:undefined},/series/i], [{series:null},/series/i], [{series:'contracts-drb-v1'},/series/i],
+        [{epoch:undefined},/epoch/i], [{epoch:'7'},/epoch/i],
+    ]) {
+        const pending = run('fetchHistory(2)');
+        assert.equal(requests.at(-1).url.searchParams.get('series'),'spot-v1');
+        respond(requests.at(-1), [{time:60}], {invalid_times:[120], ...extra});
+        await assert.rejects(pending,reason);
+        for (const body of [{bar:{time:60}}, {action:'invalidate',invalid_time:60}]) {
+            const frame = JSON.stringify({series:'spot-v1',epoch:7,rev:1,...body,...extra});
+            assert.throws(() => run(`applyRealtimePayload(${frame})`),reason);
+            run('connectWs()');
+            assert.equal(new URL(sockets.at(-1).url).searchParams.get('series'),'spot-v1');
+            sockets.at(-1).onmessage({data:frame});
+            assert.equal(sockets.at(-1).readyState,3,'refused frame drops the socket');
+        }
+        assert.equal(run('page.bars.length'),0);
+        assert.equal(run('producerEpoch'),null,'refused data never establishes an epoch');
+        assert.equal(run('invalidPoison.size'),0,'refused data never poisons');
+    }
+    const pending = run('fetchHistory(2)'); respond(requests.at(-1), [{time:60}]);
     assert.equal((await pending).bars[0].time,60);
-    pending = run('fetchHistory(2)'); respond(requests.at(-1), [{time:120}], {series:'contracts-drb-v1'});
-    await assert.rejects(pending,/series/i);
-    assert.throws(() => run('applyRealtimePayload({series:"contracts-drb-v1",bar:{time:60}})'),/series/i);
-    assert.equal(run('page.bars.length'),0);
-    run('applyRealtimePayload({bar:{time:60}})');
+    run('applyRealtimePayload({series:"spot-v1",epoch:7,rev:0,bar:{time:60}})');
     assert.equal(run('page.bars.length'),1);
+});
+
+test('realtime bars and invalidations require an explicit nonnegative safe integer rev before buffering or application', async () => {
+    const bodies = [{action:'append',bar:{time:120}}, {action:'invalidate',invalid_time:60}];
+    for (const rev of [undefined, null, '1', -1, 1.5, 2 ** 53]) for (const body of bodies) {
+        const label = `${body.action} rev ${rev}`;
+        const {run,requests,sockets} = harness();
+        const frame = JSON.stringify({series:'spot-v1',epoch:7,...body,rev});
+        const send = () => sockets.at(-1).onmessage({data:frame});
+        run('connectWs()');
+        const refused = sockets[0].onopen();
+        send();
+        assert.equal(sockets[0].readyState,3,`${label}: refused while syncing`);
+        assert.equal(run('producerEpoch'),null,`${label}: never establishes an epoch`);
+        respond(requests[0],[{time:60}]);
+        await refused;
+        assert.equal(run('page.bars.length'),0,`${label}: the refused connection merges nothing`);
+        run('connectWs()');
+        const opened = sockets[1].onopen();
+        respond(requests[1],[{time:60}]);
+        await opened;
+        assert.notEqual(sockets[1].readyState,3);
+        send();
+        assert.equal(sockets[1].readyState,3,`${label}: refused while live`);
+        assert.throws(() => run(`applyRealtimePayload(${frame})`),/rev/i,label);
+        assert.deepEqual(times(run),[60],`${label}: never applied`);
+        assert.equal(run('invalidPoison.size'),0,`${label}: never poisons`);
+    }
+    // Explicit 0 is a valid rev, buffered and live.
+    const {run,requests,sockets} = harness();
+    const send = body => sockets[0].onmessage({data:JSON.stringify({series:'spot-v1',epoch:7,rev:0,...body})});
+    run('connectWs()');
+    const opened = sockets[0].onopen();
+    send({action:'append',bar:{time:120,v:'first'}});
+    send({action:'replace_last',bar:{time:120,v:'second'}});
+    respond(requests[0],[{time:60}]);
+    await opened;
+    assert.deepEqual(times(run),[60,120]);
+    assert.equal(run('page.bars[1].v'),'second');
+    send({action:'invalidate',invalid_time:120});
+    assert.deepEqual(times(run),[60]);
+    assert.equal(run('invalidPoison.get(120).rev'),0);
+    assert.notEqual(sockets[0].readyState,3);
 });
 
 test('source change aborts old HTTP and socket; wrong-series WS never buffers or paints', async () => {
@@ -479,7 +558,7 @@ test('source change aborts old HTTP and socket; wrong-series WS never buffers or
     assert.equal(run('page.bars[0].time'),60);
     run('connectWs()');
     assert.equal(new URL(sockets[0].url).searchParams.get('series'),'contracts-drb-v1');
-    sockets[0].onmessage({data:JSON.stringify({bar:{time:120}})});
+    sockets[0].onmessage({data:JSON.stringify({epoch:7,rev:0,bar:{time:120}})});
     assert.equal(sockets[0].readyState,3);
     assert.equal(run('page.bars.length'),1);
 });
@@ -488,14 +567,14 @@ test('source change aborts old HTTP and socket; wrong-series WS never buffers or
 test('socket source switch closes old feed and rejects wrong series during catchup', async () => {
     const {run,requests,sockets} = harness();
     run('connectWs()');
-    sockets[0].onmessage({data:JSON.stringify({series:'contracts-drb-v1',bar:{time:30}})});
+    sockets[0].onmessage({data:JSON.stringify({series:'contracts-drb-v1',epoch:7,rev:0,bar:{time:30}})});
     assert.equal(sockets[0].readyState,3);
     run('connectWs()');
     const previous = sockets[1];
     run('marketSel.value="usdc"; exchangeSel.value="coinbase"; connectWs()');
     assert.equal(previous.readyState,3);
     const opened = sockets[2].onopen();
-    sockets[2].onmessage({data:JSON.stringify({bar:{time:60}})});
+    sockets[2].onmessage({data:JSON.stringify({epoch:7,rev:0,bar:{time:60}})});
     assert.equal(sockets[2].readyState,3);
     respond(requests[0],[],{series:'contracts-drb-v1'});
     await opened;
@@ -579,39 +658,39 @@ test('validity: HTTP invalid_times poisons and removes the cached bucket; neithe
 test('validity: WS invalidate removes the bucket, older-rev frames stay fenced, newer-rev valid repair re-inserts (interior + tail)', () => {
     const { run } = harness()
     run('setBars([{time:60,v:1},{time:120,v:2},{time:180,v:3}])')
-    run('applyRealtimePayload({rev:10, action:"invalidate", invalid_time:120})')
+    run('liveFrame({rev:10, action:"invalidate", invalid_time:120})')
     assert.deepEqual(times(run), [60, 180])
     assert.deepEqual(poison(run), [120])
-    run('applyRealtimePayload({rev:9, action:"replace_last", bar:{time:120,v:"old"}})')
+    run('liveFrame({rev:9, action:"replace_last", bar:{time:120,v:"old"}})')
     assert.deepEqual(times(run), [60, 180], 'stale pre-invalidation frame cannot resurrect')
-    run('applyRealtimePayload({rev:10, action:"invalidate", invalid_time:120})')
+    run('liveFrame({rev:10, action:"invalidate", invalid_time:120})')
     assert.deepEqual(poison(run), [120], 'duplicate invalidation idempotent')
-    run('applyRealtimePayload({rev:11, action:"append", bar:{time:120,v:"fixed"}})')
+    run('liveFrame({rev:11, action:"append", bar:{time:120,v:"fixed"}})')
     assert.deepEqual(times(run), [60, 120, 180])
     assert.equal(run('page.bars[1].v'), 'fixed')
     assert.deepEqual(poison(run), [])
     // tail bucket invalidated then repaired
-    run('applyRealtimePayload({rev:12, action:"invalidate", invalid_time:180})')
+    run('liveFrame({rev:12, action:"invalidate", invalid_time:180})')
     assert.deepEqual(times(run), [60, 120])
-    run('applyRealtimePayload({rev:13, action:"replace_last", bar:{time:180,v:"tail"}})')
+    run('liveFrame({rev:13, action:"replace_last", bar:{time:180,v:"tail"}})')
     assert.deepEqual(times(run), [60, 120, 180])
     assert.equal(run('page.bars[2].v'), 'tail')
-    assert.throws(() => run('applyRealtimePayload({rev:14, action:"invalidate", invalid_time:"x"})'))
+    assert.throws(() => run('liveFrame({rev:14, action:"invalidate", invalid_time:"x"})'))
 })
 
 test('validity: reconnect alone (wsGeneration) is NOT a producer restart; only a new connection delivering a new epoch may repair an old-counter poison', () => {
     const { run } = harness()
     run('setBars([{time:60},{time:120}])')
-    run('adoptConnectionEpoch({epoch:11}, 1); applyRealtimePayload({epoch:11, rev:500, action:"invalidate", invalid_time:120})')
+    run('adoptConnectionEpoch({epoch:11}, 1); liveFrame({epoch:11, rev:500, action:"invalidate", invalid_time:120})')
     // NEGATIVE: same producer, reconnected; a rev-3 frame is OLDER than rev 500.
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:11}, 2)')
-    run('applyRealtimePayload({epoch:11, rev:3, action:"append", bar:{time:120,v:"stale"}})')
+    run('liveFrame({epoch:11, rev:3, action:"append", bar:{time:120,v:"stale"}})')
     assert.deepEqual(times(run), [60], 'reconnect without new epoch cannot repair')
     assert.deepEqual(poison(run), [120])
     // POSITIVE: a newer connection delivers a new producer epoch; its rev>0 repairs.
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:22}, 3)')
     assert.equal(run('producerEpoch'), 22)
-    run('applyRealtimePayload({epoch:22, rev:3, action:"append", bar:{time:120,v:"after-restart"}})')
+    run('liveFrame({epoch:22, rev:3, action:"append", bar:{time:120,v:"after-restart"}})')
     assert.deepEqual(times(run), [60, 120])
     assert.deepEqual(poison(run), [])
 })
@@ -621,7 +700,7 @@ test('validity H1: a delayed OLD-epoch observation neither rolls back the incarn
     run('setBars([{time:60},{time:120},{time:180}])')
     run('adoptConnectionEpoch({epoch:11}, 1)')
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:22}, 2)')          // producer restarted
-    run('applyRealtimePayload({epoch:22, rev:5, action:"invalidate", invalid_time:180})')
+    run('liveFrame({epoch:22, rev:5, action:"invalidate", invalid_time:180})')
     // delayed old-epoch HTTP page: invalid mark with a numerically larger rev, and a valid "repair" of 180
     const old = run('fetchHistory(2, null, 59)')
     respond(requests[0], [{ time: 120, v: 'x' }, { time: 180, v: 'old-epoch' }], { epoch: 11, validity: [{ time: 120, rev: 999, valid: false }, { time: 180, rev: 999, valid: true }], invalid_times: [120] })
@@ -630,11 +709,11 @@ test('validity H1: a delayed OLD-epoch observation neither rolls back the incarn
     assert.deepEqual(poison(run), [180], 'old-epoch invalid does not poison; old-epoch valid does not repair')
     assert.equal(a.foreignEpoch, true, "foreign page is rejected whole before any merge (no rows, flags or cursors)")
     // delayed old-epoch WS-shaped frame (e.g. buffered) also cannot repair
-    run('applyRealtimePayload({epoch:11, rev:999, action:"append", bar:{time:180,v:"old"}})')
+    run('liveFrame({epoch:11, rev:999, action:"append", bar:{time:180,v:"old"}})')
     assert.deepEqual(poison(run), [180])
-    run('applyRealtimePayload({epoch:11, rev:999, action:"invalidate", invalid_time:60})')
+    run('liveFrame({epoch:11, rev:999, action:"invalidate", invalid_time:60})')
     assert.deepEqual(poison(run), [180], 'foreign invalidation records nothing')
-    run('applyRealtimePayload({epoch:22, rev:6, action:"replace_last", bar:{time:180,v:"repair"}})')
+    run('liveFrame({epoch:22, rev:6, action:"replace_last", bar:{time:180,v:"repair"}})')
     assert.deepEqual(poison(run), [], 'current-epoch newer rev repairs')
 })
 
@@ -643,26 +722,26 @@ test('validity H1: every proven valid observation fences older invalid observati
     run('setBars([{time:60},{time:120},{time:180}])')
     run('adoptConnectionEpoch({epoch:7}, 1)')
     // no poison ever: valid rev12 observed live
-    run('applyRealtimePayload({epoch:7, rev:12, action:"replace_last", bar:{time:120,v:"r12"}})')
+    run('liveFrame({epoch:7, rev:12, action:"replace_last", bar:{time:120,v:"r12"}})')
     let p = run('fetchHistory(2, null, 59)')
     respond(requests[0], [], { epoch: 7, validity: [{ time: 120, rev: 10, valid: false }] })
     await p
     assert.deepEqual(poison(run), [], 'delayed invalid rev10 after valid rev12 is fenced without prior poison')
     assert.ok(times(run).includes(120))
     // after poison deletion: poison rev5, repair rev12, then delayed invalid rev10
-    run('applyRealtimePayload({epoch:7, rev:5, action:"invalidate", invalid_time:180})')
+    run('liveFrame({epoch:7, rev:5, action:"invalidate", invalid_time:180})')
     p = run('fetchHistory(2, null, 59)')
     respond(requests[1], [{ time: 180, v: 'r12' }], { epoch: 7, validity: [{ time: 180, rev: 12, valid: true }] })
     await p
     assert.deepEqual(poison(run), [])
-    run('applyRealtimePayload({epoch:7, rev:10, action:"invalidate", invalid_time:180})')
+    run('liveFrame({epoch:7, rev:10, action:"invalidate", invalid_time:180})')
     assert.deepEqual(poison(run), [], 'repair proof survives poison deletion')
     // previous-epoch delayed invalid after restart does not poison either
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:8}, 2)')
-    run('applyRealtimePayload({epoch:7, rev:50, action:"invalidate", invalid_time:120})')
+    run('liveFrame({epoch:7, rev:50, action:"invalidate", invalid_time:120})')
     assert.deepEqual(poison(run), [])
     // a genuinely newer invalidation still applies
-    run('applyRealtimePayload({epoch:8, rev:1, action:"invalidate", invalid_time:120})')
+    run('liveFrame({epoch:8, rev:1, action:"invalidate", invalid_time:120})')
     assert.deepEqual(poison(run), [120])
 })
 
@@ -672,7 +751,7 @@ test('admission A1: a held OLD-epoch VALID page row never overwrites a current-e
     run('setBars([{time:60,v:"a"},{time:120,v:"cur-120"}])')
     run('adoptConnectionEpoch({epoch:11}, 1)')
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:22}, 2)')
-    run('applyRealtimePayload({epoch:22, rev:3, action:"replace_last", bar:{time:120,v:"new-120"}})')
+    run('liveFrame({epoch:22, rev:3, action:"replace_last", bar:{time:120,v:"new-120"}})')
     const p = run('fetchHistory(2, null, 59)')
     respond(requests[0], [{ time: 60, v: 'old-60' }, { time: 120, v: 'old-120' }], { epoch: 11, has_more_before: false, has_more_after: false })
     const data = await p.catch(e => e)
@@ -687,14 +766,14 @@ test('admission A2: a delayed OLDER same-epoch valid row (WS rev or unmarked DB 
     const { run, requests } = harness()
     run('setBars([{time:60,v:"a"},{time:120,v:"seed"}])')
     run('adoptConnectionEpoch({epoch:7}, 1)')
-    run('applyRealtimePayload({epoch:7, rev:12, action:"replace_last", bar:{time:120,v:"r12"}})')
-    run('applyRealtimePayload({epoch:7, rev:10, action:"replace_last", bar:{time:120,v:"r10"}})')
+    run('liveFrame({epoch:7, rev:12, action:"replace_last", bar:{time:120,v:"r12"}})')
+    run('liveFrame({epoch:7, rev:10, action:"replace_last", bar:{time:120,v:"r10"}})')
     assert.equal(vOf(run, 120), 'r12', 'older live rev rejected')
     const p = run('fetchHistory(2, null, 59)')
     respond(requests[0], [{ time: 120, v: 'db-lag' }, { time: 60, v: 'a2' }], { epoch: 7 })
     const data = await p
     assert.deepEqual(data.bars.map(b => [b.time, b.v]), [[60, 'a2']], 'unmarked lagging DB row cannot overwrite proven r12')
-    run('applyRealtimePayload({epoch:7, rev:13, action:"replace_last", bar:{time:120,v:"r13"}})')
+    run('liveFrame({epoch:7, rev:13, action:"replace_last", bar:{time:120,v:"r13"}})')
     assert.equal(vOf(run, 120), 'r13', 'genuinely newer row still admitted')
 })
 
@@ -703,8 +782,8 @@ test('admission A3: a foreign-epoch invalidation neither deletes a current valid
     run('setBars([{time:60,v:"a"},{time:120,v:"cur"}])')
     run('adoptConnectionEpoch({epoch:11}, 1)')
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:22}, 2)')
-    run('applyRealtimePayload({epoch:22, rev:4, action:"replace_last", bar:{time:120,v:"r4"}})')
-    run('applyRealtimePayload({epoch:11, rev:99, action:"invalidate", invalid_time:120})')
+    run('liveFrame({epoch:22, rev:4, action:"replace_last", bar:{time:120,v:"r4"}})')
+    run('liveFrame({epoch:11, rev:99, action:"invalidate", invalid_time:120})')
     assert.deepEqual(times(run), [60, 120], 'rejected frame cannot delete')
     assert.equal(vOf(run, 120), 'r4')
     assert.deepEqual(poison(run), [])
@@ -714,7 +793,7 @@ test('admission A4: OLD-epoch validAuth does not suppress a CURRENT-epoch DB inv
     const { run, requests } = harness()
     run('setBars([{time:60,v:"a"},{time:120,v:"b"}])')
     run('adoptConnectionEpoch({epoch:11}, 1)')
-    run('applyRealtimePayload({epoch:11, rev:40, action:"replace_last", bar:{time:120,v:"r40"}})')
+    run('liveFrame({epoch:11, rev:40, action:"replace_last", bar:{time:120,v:"r40"}})')
     run('wsGeneration += 1; adoptConnectionEpoch({epoch:22}, 2)')
     const p = run('fetchHistory(2, null, 59)')
     respond(requests[0], [], { epoch: 22, invalid_times: [120] })
@@ -780,7 +859,7 @@ test('validity P1 cursors: all-invalid pages advance by truthful coverage in loa
 test('validity: buffered invalidation during catch-up applies even at or below the closed cursor', async () => {
     const { run, requests } = harness()
     run('setBars([{time:60},{time:120}]); page.confirmedTime = 120')
-    const pending = run('catchUpHistory(wsGeneration, new Map([[120, {rev:7, action:"invalidate", invalid_time:120}]]))')
+    const pending = run('catchUpHistory(wsGeneration, new Map([[120, {series:"spot-v1", epoch:7, rev:7, action:"invalidate", invalid_time:120}]]))')
     respond(requests[0], [{ time: 120, v: 'page-predates-invalidation' }])
     assert.equal(await pending, true)
     assert.deepEqual(times(run), [60])
@@ -790,7 +869,7 @@ test('validity: buffered invalidation during catch-up applies even at or below t
 test('validity: reload resets poison state (scope-bound)', () => {
     const { run } = harness()
     run('setBars([{time:60},{time:120}])')
-    run('applyRealtimePayload({rev:2, action:"invalidate", invalid_time:120})')
+    run('liveFrame({rev:2, action:"invalidate", invalid_time:120})')
     run('resetValidity()')
     assert.deepEqual(poison(run), [])
 })
@@ -832,7 +911,7 @@ test('import picker imposes no accept filter (iOS greys out .wasm) and keeps cli
 // book-panel.test.mjs when the panel stopped owning a source list).
 function bookCatalog() {
     const ctx = vm.createContext({})
-    vm.runInContext(section('const CONFIG = {', 'const elements =') + '\n;globalThis.__x = { SOURCE_INSTRUMENTS, SOURCE_BOOK, bookCapable, validInstrument, fallbackLegacy: Object.values(SOURCE_INSTRUMENTS).filter(legacySource) }', ctx)
+    vm.runInContext(section('const CONFIG = {', 'const elements =') + '\n;globalThis.__x = { SOURCE_INSTRUMENTS, SOURCE_BOOK, bookCapable, validInstrument, fallback: Object.values(SOURCE_INSTRUMENTS).filter(fallbackSource) }', ctx)
     return ctx.__x
 }
 test('Book capability: all 14 configured keys; invalid/INTX/SOL/unknown fail closed', () => {
@@ -848,7 +927,7 @@ test('Book capability: all 14 configured keys; invalid/INTX/SOL/unknown fail clo
         assert.equal(bookCapable(s), false, JSON.stringify(s))
 })
 test('Book capability is explicit: catalog membership alone does not grant it; metadata cannot grant it', () => {
-    const { SOURCE_INSTRUMENTS, SOURCE_BOOK, bookCapable, validInstrument, fallbackLegacy } = bookCatalog()
+    const { SOURCE_INSTRUMENTS, SOURCE_BOOK, bookCapable, validInstrument, fallback } = bookCatalog()
     const k = 'binance:usdm:BTC', src = { exchange: 'binance', market: 'usdm', symbol: 'BTC' }
     // Chart-only control: catalog present (meta-valid) with book=false or capability missing.
     SOURCE_BOOK[k] = false
@@ -869,9 +948,9 @@ test('Book capability is explicit: catalog membership alone does not grant it; m
     assert.equal(bookCapable(intx), false)
     assert.equal(validInstrument({ ...SOURCE_INSTRUMENTS[k], book: false }), true, 'wire validation unchanged by a UI flag')
     assert.equal(bookCapable({ ...src, book: false }), true, 'capability is page-owned, not metadata-owned')
-    // USDC before/after hydration: legacy fallback excludes USDC markets; capability is unchanged.
-    assert.ok(!fallbackLegacy.some(d => d.market.endsWith('_usdc')))
-    assert.equal(fallbackLegacy.length, 10)
+    // USDC before/after hydration: offline fallback excludes USDC markets; capability is unchanged.
+    assert.ok(!fallback.some(d => d.market.endsWith('_usdc')))
+    assert.equal(fallback.length, 10)
     for (const symbol of ['BTC', 'ETH']) for (const market of ['spot_usdc', 'usdm_usdc']) {
         assert.equal(bookCapable({ exchange: 'binance', market, symbol }), true)
         assert.ok(validInstrument(SOURCE_INSTRUMENTS[`binance:${market}:${symbol}`]))
