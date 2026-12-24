@@ -419,3 +419,138 @@ async fn history_keeps_more_complete_snapshot_until_late_source_commits() {
     })
     .await;
 }
+
+/// One GET over TCP; the body exactly as sent (`reqwest` has no gzip feature here).
+async fn get_wire(client: &reqwest::Client, url: &str, gzip: bool) -> Vec<u8> {
+    let mut request = client.get(url);
+    if gzip {
+        request = request.header("accept-encoding", "gzip");
+    }
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200, "{url}");
+    assert_eq!(response.headers()["content-type"], "application/json", "{url}");
+    let encoding = response.headers().get("content-encoding").map(|v| v.to_str().unwrap());
+    assert_eq!(encoding, gzip.then_some("gzip"), "{url}");
+    response.bytes().await.unwrap().to_vec()
+}
+
+fn gunzip(body: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(body), &mut plain).unwrap();
+    plain
+}
+
+/// Current and peak resident memory of this process (Linux only).
+fn rss() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").expect("CVD_P1_SAMPLE needs Linux /proc");
+    let lines: Vec<_> = status.lines().filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:")).collect();
+    assert_eq!(lines.len(), 2, "VmRSS and VmHWM");
+    lines.join(" ").replace('\t', " ")
+}
+
+/// Both `/history` forms of one produced and persisted 1600-bar page, over TCP.
+/// `CVD_P1_SAMPLE=legacy|compact` instead repeats 20 gzip GETs of that form and
+/// logs bytes and RSS. RSS covers server and client; use a fresh process per form.
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn compact_history_http_roundtrip() {
+    let sample = std::env::var("CVD_P1_SAMPLE").ok();
+    assert!(matches!(sample.as_deref(), None | Some("legacy" | "compact")), "CVD_P1_SAMPLE: legacy or compact");
+    with_private_db(|db| async move {
+        let state = app(db).await;
+        let all = publish_1700(&state).await;
+        let want = &all[N as usize - 1600..];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/history?{Q}&limit=1600", listener.local_addr().unwrap());
+        let router = app_router(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
+        let compact_url = format!("{base}&quality=compact-v1");
+        let parse = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).unwrap();
+
+        if let Some(form) = sample.as_deref() {
+            let url = if form == "compact" { &compact_url } else { &base };
+            let before = rss();
+            let (mut total, mut last) = (0, Vec::new());
+            for _ in 0..20 {
+                last = get_wire(&client, url, true).await;
+                total += last.len();
+            }
+            let after = rss();
+            assert_eq!(total, last.len() * 20, "identical response sizes");
+            let plain = gunzip(&last);
+            let page = parse(&plain);
+            assert_eq!(times(&page, "bars"), want);
+            assert_eq!(page.get("quality_v1").is_some(), form == "compact");
+            println!(
+                "p1_sample form={form} requests=20 gzip_bytes={} total_gzip_bytes={total} json_bytes={} before=[{before}] after=[{after}]",
+                last.len(),
+                plain.len()
+            );
+            server.abort();
+            return;
+        }
+
+        let legacy_body = get_wire(&client, &base, false).await;
+        let legacy_gzip = get_wire(&client, &base, true).await;
+        assert_eq!(gunzip(&legacy_gzip), legacy_body, "default: gzip carries the same bytes");
+        for format in ["", "full", "compact-v2", "COMPACT-V1"] {
+            let url = format!("{base}&quality={format}");
+            assert_eq!(get_wire(&client, &url, false).await, legacy_body, "quality={format:?} is the default form");
+            assert_eq!(gunzip(&get_wire(&client, &url, true).await), legacy_body, "quality={format:?} gzip");
+        }
+        let compact_body = get_wire(&client, &compact_url, false).await;
+        let compact_gzip = get_wire(&client, &compact_url, true).await;
+        assert_eq!(gunzip(&compact_gzip), compact_body, "compact: gzip carries the same bytes");
+        assert!(compact_body.len() < legacy_body.len(), "compact JSON is smaller");
+        println!(
+            "p1_http json legacy={} compact={} gzip legacy={} compact={}",
+            legacy_body.len(),
+            compact_body.len(),
+            legacy_gzip.len(),
+            compact_gzip.len()
+        );
+
+        let (mut legacy, mut compact) = (parse(&legacy_body), parse(&compact_body));
+        assert_eq!(times(&legacy, "bars"), want);
+        assert!(legacy.get("quality_v1").is_none());
+        let evidence = compact.as_object_mut().unwrap().remove("quality_v1").expect("compact evidence");
+        let evidence = evidence.as_array().unwrap();
+        assert_eq!(evidence.len(), 1600, "every bar has evidence");
+        for (index, bar) in legacy["bars"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let k = index as i64 + N - 1600;
+            assert_eq!(bar["cvd_usdt"].as_f64(), Some(((k + 1) * (k + 2) / 2) as f64), "bar {index} content");
+            let q = bar.as_object_mut().unwrap().remove("quality").expect("produced quality");
+            assert_eq!(q.as_object().unwrap().len(), 7, "every quality field is compared");
+            let sources = q["sources"].as_array().unwrap();
+            assert!(
+                sources.iter().any(|s| s["exchange"] == "binance" && s["market"] == "spot" && s["bar_time"] == bar["time"]),
+                "bar {index}: real producer observation"
+            );
+            let sources: Vec<_> = sources
+                .iter()
+                .map(|s| {
+                    assert_eq!(s.as_object().unwrap().len(), 6, "every source field is compared");
+                    serde_json::json!([
+                        s["exchange"], s["market"], s["bar_time"], s["contribution"], s["recovery"], s["last_trade_ms"]
+                    ])
+                })
+                .collect();
+            let expected = serde_json::json!([
+                index,
+                bar["time"],
+                q["observed_at_ms"],
+                q["status_observed_at_ms"],
+                q["bar_state"],
+                q["coverage"],
+                q["expected_sources"],
+                q["present_sources"],
+                sources
+            ]);
+            assert_eq!(evidence[index], expected, "bar {index} evidence");
+        }
+        assert_eq!(compact, legacy, "everything except quality is identical");
+        server.abort();
+    })
+    .await;
+}

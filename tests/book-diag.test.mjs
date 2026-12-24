@@ -48,10 +48,48 @@ async function loaded(h) {
 }
 const reason = p => p.then(() => assert.fail('expected rejection'), e => e)
 
-test('build ID follows the repository version scheme exactly', () => {
+test('build ID follows the repository version scheme exactly', async () => {
   assert.equal(buildIdOf('http://x/a.js?v=local-wasm-20'), 'local-wasm-20')
   for (const u of ['http://x/a.js', 'http://x/a.js?v=local-wasm-20x', 'http://x/a.js?v=../etc', 'not a url']) assert.equal(buildIdOf(u), null, u)
   assert.equal(HOST_BUILD, null, 'unversioned import => no build claimed')
+  // Source tokens use 1-6 digits, assembled tokens exactly 64 (edge.rs build_token).
+  const vm = await import('node:vm')
+  const src = fs.readFileSync(new URL('../static/wasm-host/plugin-worker.js', import.meta.url), 'utf8')
+  const digits = n => '1234567890'.repeat(7).slice(0, n)
+  // Shipped worker script at a given URL; malformed host WASM makes load report a diag.
+  const shippedWorker = (href, post) => {
+    const self = { location: { href }, postMessage: post, close () {} }
+    vm.runInNewContext(src, { self, WebAssembly, TextEncoder, TextDecoder, URL, Uint8Array, ArrayBuffer, JSON, Object, String })
+    return self
+  }
+  const workerBuildOf = async v => {
+    const posted = []
+    await shippedWorker('https://x/plugin-worker.js?v=' + v, x => posted.push(x)).onmessage({ data: { type: 'load', id: 1, instance: 1, generation: 1, hostWasm: new Uint8Array([1, 2, 3, 4]), pluginWasm: new ArrayBuffer(8) } })
+    assert.equal(posted.length, 1); return posted[0].diag.build
+  }
+  for (const [v, ok] of [...[1, 6, 64].map(n => ['local-wasm-' + digits(n), true]),
+    ...[0, 7, 63, 65].map(n => ['local-wasm-' + digits(n), false]), ['local-wasm-' + digits(63) + 'a', false], ['local-wasm-' + digits(64) + 'x', false], ['x-local-wasm-' + digits(64), false]]) {
+    const want = ok ? v : null
+    assert.equal(buildIdOf('http://x/a.js?v=' + v), want, 'host ' + v)
+    assert.equal(await workerBuildOf(v), want, 'worker ' + v)
+    const s = sanitizeDiag({ origin: 'worker', build: v, workerBuild: v })
+    assert.deepEqual([s.build, s.workerBuild], [want, want], 'diag ' + v)
+  }
+  // A real versioned import carries the token to the default worker URL and both diag fields.
+  const token = 'local-wasm-' + digits(64)
+  const bridge = await import('../static/wasm-host/host-bridge.js?v=' + token)
+  assert.equal(bridge.HOST_BUILD, token)
+  const urls = []
+  globalThis.document = { hidden: false }
+  globalThis.Worker = class {
+    constructor (url) { urls.push(String(url)); this.self = shippedWorker(String(url), data => this.onmessage({ data })) }
+    postMessage (data) { this.self.onmessage({ data }) }
+    terminate () {}
+  }
+  const host = new bridge.WasmPluginHost(new ArrayBuffer(8), fakeHostExports(), {})
+  const e = await reason(host.load(7, mod(), '{}'))
+  assert.deepEqual(urls, [new URL('../static/wasm-host/plugin-worker.js?v=' + token, import.meta.url).href])
+  assert.deepEqual({ ...e.diag }, { origin: 'worker', bucket: 'wasm_compile', phase: 'load', hidden: false, build: token, workerBuild: token })
 })
 
 test('worker-reported error: exact-enum bucket + phase + hidden + builds; raw text never in diag; code unchanged', async () => {

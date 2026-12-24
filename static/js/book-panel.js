@@ -30,7 +30,48 @@ export function deltaUrl(u) {
 }
 // Rebuilds full sides from the previous full sides and a delta's changes
 // ([price, qty], qty 0 = removed); bids price-descending, asks ascending.
+// Normal chains merge in linear time; anything irregular takes the rebuild.
 export function applyLevels(prev, changes, desc) {
+    return mergeLevels(prev, changes, desc) ?? rebuildLevels(prev, changes, desc)
+}
+// One pass over a strictly ordered `prev`, or null when either input is not
+// the canonical shape (rebuildLevels then decides: result, null or throw).
+// Keys are signed prices, so both sides merge ascending.
+function mergeLevels(prev, changes, desc) {
+    if (!Array.isArray(prev) || !Array.isArray(changes)) return null
+    const s = desc ? -1 : 1, n = changes.length
+    let ordered = true
+    for (let j = 0, k = -Infinity; j < n; j++) {
+        const c = changes[j]
+        if (!Array.isArray(c) || !Number.isFinite(c[0]) || !Number.isFinite(c[1])) return null
+        if (s * c[0] < k) ordered = false
+        k = s * c[0]
+    }
+    // Stable sort: equal prices keep wire order, so the last write is last.
+    const cs = ordered ? changes : changes.slice().sort((a, b) => s * (a[0] - b[0]))
+    const out = []
+    let j = 0, next = n ? s * cs[0][0] : Infinity
+    // Emits the change run at `next` (last write wins, qty 0 = removed).
+    const take = () => {
+        while (j + 1 < n && s * cs[j + 1][0] === next) j++
+        const c = cs[j++]
+        if (c[1] !== 0) out.push([c[0], c[1]])
+        next = j < n ? s * cs[j][0] : Infinity
+    }
+    let last = -Infinity
+    for (let i = 0; i < prev.length; i++) {
+        const l = prev[i]
+        if (!Array.isArray(l) || !Number.isFinite(l[0])) return null
+        const k = s * l[0]
+        if (k <= last) return null
+        last = k
+        while (next < k) take()
+        if (next === k) take(); else out.push(l)
+    }
+    while (j < n) take()
+    return out
+}
+function rebuildLevels(prev, changes, desc) {
     if (!Array.isArray(changes)) return null
     const m = new Map()
     for (const l of prev) m.set(l[0], l)

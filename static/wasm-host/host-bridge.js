@@ -30,7 +30,7 @@ const LOAD_SCOPE = "__load"
 // (`err.diag`); it never changes fault codes, timeouts or recovery. Only exact
 // enums / the fixed build-ID scheme survive; no error text, file, parameter or
 // market content. Untrusted (Worker-reported) fields are re-validated here.
-const BUILD_RE = /^local-wasm-\d{1,6}$/
+const BUILD_RE = /^local-wasm-(?:\d{1,6}|\d{64})$/
 const DIAG_ORIGINS = ["worker", "worker_error", "message_error", "deadline", "post_failed"]
 const DIAG_BUCKETS = ["wasm_runtime", "wasm_compile", "wasm_link", "js"]
 const DIAG_PHASES = ["load", "compute"]
@@ -294,6 +294,20 @@ export class WasmPluginHost {
 }
 
 // ------------------------------------------------------------ Rust coordinator binding
+// `bar.quality` is display-only metadata the coordinator never reads. Drop just
+// that key from the wire copy; the caller's (possibly frozen) bars are untouched.
+const wireBars = bars => Array.isArray(bars) ? bars.map(bar => {
+    if (!bar || typeof bar !== "object" || !Object.hasOwn(bar, "quality")) return bar
+    const { quality: _, ...rest } = bar
+    return rest
+}) : bars
+// Same object with `keys` holding wire bars (key order and absent keys kept).
+const withWireBars = (o, ...keys) => {
+    const out = { ...o }
+    for (const k of keys) if (Object.hasOwn(out, k)) out[k] = wireBars(out[k])
+    return out
+}
+
 export async function createCoordinator(bytes) {
     const { instance } = await WebAssembly.instantiate(bytes, {})
     const x = instance.exports
@@ -320,10 +334,10 @@ export async function createCoordinator(bytes) {
         // Order-book planning/admission (crates/browser-coordinator/src/book.rs).
         book: (cmd, args = {}) => call({ ...args, cmd: `book_${cmd}` }),
         clearFault: plugin => call({ cmd: "clear_fault", plugin }),
-        demand: d => call({ cmd: "demand", ...d }),
+        demand: d => call({ cmd: "demand", ...withWireBars(d, "bars", "tail") }),
         superseded: plugin => call({ cmd: "superseded", plugin }),
         // Broker response for an opt-in period boundary lookup (page or null).
-        periodDone: (plugin, token, page) => call({ cmd: "period_done", plugin, token, page: page ?? null }),
+        periodDone: (plugin, token, page) => call({ cmd: "period_done", plugin, token, page: page ? withWireBars(page, "bars") : null }),
         next: plugin => call({ cmd: "next", plugin }),
         done: (plugin, token, error = null, descriptor = undefined) => call({ cmd: "done", plugin, token, ...(error ? { error } : {}), ...(descriptor !== undefined ? { descriptor } : {}) }),
         // Successful compute: the output frame crosses once, merged in Rust.

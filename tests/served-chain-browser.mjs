@@ -56,7 +56,7 @@ function verifyManifest(m, files) {
   return null
 }
 
-let exit = 1, chrome, profile, oracle, ws, info, seq = 0
+let exit = 1, chrome, chromeClosed, profile, oracle, ws, info, seq = 0
 let id = 0; const pending = new Map(); const exceptions = []; const external = []; const seen = []
 async function mailbox(cmd) {
   const n = seq++
@@ -135,6 +135,7 @@ try {
 
   profile = fs.mkdtempSync(path.join(os.tmpdir(), 'served-chain-'))
   chrome = spawn(CHROMIUM, ['--headless=new', '--no-sandbox', '--disable-gpu', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+  chromeClosed = new Promise(r => chrome.once('close', () => r('closed')))
   const wsUrl = await new Promise((resolve, reject) => { let b = ''; const t = setTimeout(() => reject(new Error('chromium start timeout')), 20000); chrome.stderr.on('data', d => { b += d; const m = b.match(/DevTools listening on (ws:\/\/\S+)/); if (m) { clearTimeout(t); resolve(m[1]) } }) })
   const targets = await (await fetchT(`http://${new URL(wsUrl).host}/json/list`)).json()
   ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl)
@@ -265,6 +266,16 @@ try {
 } catch (e) { console.log('FAIL harness', e.stack); exit = 1 } finally {
   try { if (info) await bounded(mailbox({ op: 'stop' }), 15000, 'stop') } catch (e) { console.log('FAIL stop mailbox', e.message); exit = 1 }
   try { oracle?.close() } catch {}
+  // Let Chromium flush and stop its helpers before teardown; signals remain the fallback.
+  if (chrome && ws?.readyState === WebSocket.OPEN) {
+    let timer
+    try {
+      const refused = new Promise(r => { pending.set(++id, m => { if (m.error) r(`refused: ${JSON.stringify(m.error)}`) }) })
+      ws.send(JSON.stringify({ id, method: 'Browser.close' }))
+      const how = await Promise.race([chromeClosed, refused, new Promise(r => { timer = setTimeout(r, 10000, 'timeout 10000ms') })])
+      console.log(`BROWSER_CLOSE ${how}`)
+    } catch (e) { console.log(`BROWSER_CLOSE error: ${e.message}`) } finally { clearTimeout(timer) }
+  }
   try { ws?.close() } catch {}
   if (chrome) {
     const td = await teardown({ child: chrome, profileDir: profile })

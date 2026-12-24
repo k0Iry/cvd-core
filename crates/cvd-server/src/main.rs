@@ -10,6 +10,7 @@ mod config;
 mod edge;
 #[cfg(test)]
 mod edge_tests;
+mod history_quality;
 mod ingestion;
 mod models;
 mod orderbook;
@@ -1878,11 +1879,10 @@ async fn main() -> Result<()> {
 // ==============================
 
 fn app_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/meta", get(meta))
+    let json_api =
+        Router::new().route("/meta", get(meta)).route("/health", get(health)).route("/history", get(history_route));
+    edge::gzip_json(json_api)
         .route("/livez", get(edge::livez))
-        .route("/health", get(health))
-        .route("/history", get(history))
         .route("/ws", get(ws_upgrade))
         .route("/book", get(book_upgrade))
         .fallback_service(edge::static_files(&state.static_dir))
@@ -1953,11 +1953,35 @@ fn selection_response(
     Ok(selection)
 }
 
+/// `GET /history`: legacy unless `quality=compact-v1` is asked for. The format
+/// is optional, so a query it cannot be read from is legacy, never an error.
+async fn history_route(
+    State(state): State<Arc<AppState>>,
+    format: std::result::Result<Query<history_quality::QualityParams>, axum::extract::rejection::QueryRejection>,
+    Query(p): Query<Params>,
+) -> impl IntoResponse {
+    if !format.is_ok_and(|q| q.is_compact_v1()) {
+        return history(State(state), Query(p)).await.into_response();
+    }
+    match history_page(&state, &p).await {
+        Ok(payload) => Json(history_quality::CompactHistory::from(payload)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 async fn history(State(state): State<Arc<AppState>>, Query(p): Query<Params>) -> impl IntoResponse {
-    let (exchange, market, symbol, tf_enum) = match selection_response(&p) {
-        Ok(selection) => selection,
-        Err(error) => return error.into_response(),
-    };
+    match history_page(&state, &p).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn history_page(
+    state: &AppState,
+    p: &Params,
+) -> std::result::Result<models::HistoryPayload, (axum::http::StatusCode, String)> {
+    let (exchange, market, symbol, tf_enum) =
+        selection_response(p).map_err(|(status, error)| (status, error.to_string()))?;
     let (exchange_enum, market_enum, symbol_enum) = (exchange, market, symbol);
     let (exchange, market, symbol, tf) = (exchange.as_str(), market.as_str(), symbol.as_str(), tf_enum.as_str());
     let limit_cap = if tf_enum == Tf::H1 { H1_HISTORY_CAPACITY } else { HISTORY_CAPACITY };
@@ -1967,9 +1991,9 @@ async fn history(State(state): State<Arc<AppState>>, Query(p): Query<Params>) ->
     match load_history_page_with_coverage(&state.db, exchange, symbol, market, tf, limit, before, after).await
     {
         Ok((mut payload, coverage)) => {
-            let sh = pick_shard(&state, exchange_enum, market_enum, symbol_enum);
+            let sh = pick_shard(state, exchange_enum, market_enum, symbol_enum);
             overlay_shard_validity(sh, tf_enum, &mut payload, &coverage).await;
-            Json(payload).into_response()
+            Ok(payload)
         }
         Err(e) => {
             let status = if e.to_string().contains("before and after cannot both be set") {
@@ -1977,7 +2001,7 @@ async fn history(State(state): State<Arc<AppState>>, Query(p): Query<Params>) ->
             } else {
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR
             };
-            (status, format!("history error: {e}")).into_response()
+            Err((status, format!("history error: {e}")))
         }
     }
 }

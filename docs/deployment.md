@@ -120,6 +120,16 @@ The origin serves WASM uncompressed. Keep any existing proxy compression for
 WASM and JSON; add the JavaScript MIME type to your list rather than replacing
 it. Check the decoded module bytes against the manifest.
 
+The server also gzips successful JSON from `/history`, `/meta` and `/health` when the
+client accepts gzip and the body passes the 1024-byte size gate; smaller bodies and
+errors are sent as they are. Keep your existing proxy settings, forward
+`Accept-Encoding`, and preserve `Content-Encoding` and `Vary`.
+
+`/history` also accepts an opt-in `quality=compact-v1` query, which moves per-bar
+quality into a compact top-level `quality_v1` array. The schema is in
+[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs). Without it the
+original JSON format is unchanged, and WebSocket messages do not change either way.
+
 **Static file versions are automatic.** In source, every asset URL carries the fixed
 placeholder `?v=local-wasm-27`; do not bump it by hand. The build rewrites the staged
 copy to `?v=local-wasm-<64 decimal digits>`, derived from a hash of all staged assets,

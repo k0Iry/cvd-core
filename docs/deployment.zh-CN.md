@@ -112,6 +112,15 @@ gzip_types text/css text/javascript;
 源站不压缩 WASM。请在原有配置上补充 JavaScript 类型，保留代理已启用的 WASM 和
 JSON 压缩。校验清单时使用解压后的模块字节。
 
+客户端接受 gzip 且响应体达到 1024 字节的大小门槛时，服务器也会压缩 `/history`、
+`/meta` 和 `/health` 的成功 JSON 响应；较小的响应和错误响应原样发送。请保留现有代理
+配置，转发 `Accept-Encoding`，并保留 `Content-Encoding` 和 `Vary`。
+
+`/history` 还支持可选查询参数 `quality=compact-v1`，将每根 K 线的质量信息移到顶层的
+紧凑数组 `quality_v1`。结构定义见
+[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs)。不带该参数时，
+原有 JSON 格式不变；无论是否使用，WebSocket 消息都不变。
+
 **静态文件版本自动生成。**源码中所有资源 URL 都使用固定占位标记 `?v=local-wasm-27`，
 无需手动递增。构建时会将暂存副本中的标记改写为 `?v=local-wasm-<64 位十进制数字>`，
 由全部暂存资源（含两个真实 `.wasm` 文件）的哈希得出。内容相同则标记不变，

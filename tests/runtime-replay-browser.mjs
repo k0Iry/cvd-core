@@ -271,7 +271,7 @@ async function measureFlow(S, name) {
   const axis = geom.axis ? pixelCensus(img, sc(geom.axis), []) : null
   const per = colors.map(([c], i) => ({ c, px: plot.targets[i].px, cols: plot.targets[i].cols, rows: plot.targets[i].rows }))
   const used = per.filter(p => p.px >= 30)
-  return { name, present: true, mode: geom.mode, modes: geom.modes, summary: geom.summary, plotCss: geom.plot, axisCss: geom.axis,
+  return { name, present: true, mode: geom.mode, modes: geom.modes, summary: geom.summary, plotCss: geom.plot, plotImageHeight: sc(geom.plot).h, axisCss: geom.axis,
     top: plot.top, priceInk: price?.ink ?? null, histPx: used.reduce((a, p) => a + p.px, 0), histCols: Math.max(0, ...used.map(p => p.cols)), colours: used.length, per: used, plotInk: plot.ink, axisInk: axis?.ink ?? 0 }
 }
 const flowVisible = m => m.present && m.histPx >= 300 && m.histCols >= 30 && m.axisInk >= 40
@@ -452,10 +452,35 @@ async function startupReload(S) {
   check('startup_book_rows', await waitBookRows(S).then(() => true, () => false))
 }
 
+// One further same-bucket trade print that brings the bucket's delta to `target`.
+// Volumes only accumulate: a net-sold bucket is bought back, a net-bought one
+// sold into. OHLC, base volumes, trades and cvd/ac follow from that print.
+function counterTrade(bar, target, nowMs) {
+  const qty = target - bar.delta_usdt, dp = Math.sign(qty) * 3.5
+  const price = bar.price_close + dp, apc = bar.apc + dp
+  const buy = bar.buy_volume_usdt + Math.max(0, qty), sell = bar.sell_volume_usdt + Math.max(0, -qty)
+  const delta = buy - sell, agb = 2 * buy, ags = 2 * sell, ad = agb - ags
+  return { ...bar, price_close: price, ph: Math.max(bar.ph, price), pl: Math.min(bar.pl, price), apc, aph: Math.max(bar.aph, apc), apl: Math.min(bar.apl, apc),
+    buy_volume_usdt: buy, sell_volume_usdt: sell, delta_usdt: delta, cvd_usdt: bar.cvd_usdt - bar.delta_usdt + delta, agb, ags, ad, ac: bar.ac - bar.ad + ad,
+    bvb: buy / price, svb: sell / price, abvb: agb / price, asvb: ags / price, trades: bar.trades + 1, quality: qualityFor(bar, nowMs) }
+}
+// Flow under one dominating latest bar: that bar spans the pane in the colour of
+// its sign while history compresses to thin columns. Either colour may carry the
+// history (the other can be absent), so the widest single colour is used.
+function extremeFlow(m, delta) {
+  if (!m.present) return { ok: false, present: false }
+  const want = String(parseColor(delta < 0 ? '#eb5757' : '#27ae60')), scale = m.plotImageHeight
+  const tallRows = Math.max(0, ...m.per.filter(p => String(parseColor(p.c)) === want).map(p => p.rows))
+  const tall = tallRows >= 0.4 * scale, distributed = m.histCols >= 30, axis = m.axisInk >= 40
+  return { ok: tall && distributed && axis, tall, distributed, axis, delta, tallRows, plotRows: Math.round(scale), histCols: m.histCols, axisInk: m.axisInk, per: m.per }
+}
+
 // Opt-in soak (CVD_REPLAY_SOAK=1): ~150 s paced stream on the latest bucket,
 // numeric updates with every 8th frame quality-only. Each quality frame is
 // sent after bar compute has quiesced so its window is attributable; numeric
-// correctness is sampled at each of those quiescent points.
+// correctness is sampled at each of those quiescent points. The skipped frames
+// bias the bucket's delta far beyond history, so the measured workload ends on an
+// extreme scale (asserted as such); a separate countertrade then restores it.
 async function soak(S) {
   const DURATION = 150000, PACE = 250, EVERY = 8
   histStage = 'A_soak'
@@ -480,7 +505,8 @@ async function soak(S) {
   await settle(S, 1000)
   const fin = await numericValues(S), s1 = await snap(S), d = phase(s0, s1)
   const bar = opTotals(d.byType), live = opTotals(d.byType, [2, 3])
-  const vis = await measureFlow(S, 'after-soak')
+  const extremeDelta = bars.at(-1).delta_usdt, histMax = Math.max(...bars.slice(-200, -1).map(b => Math.abs(b.delta_usdt)))
+  const vis = await measureFlow(S, 'after-soak'), extreme = extremeFlow(vis, extremeDelta)
   metric('soak', { ms: Date.now() - t0, frames: i, numeric, quality, ops: d.ops, barPosts: bar.posts, barBodyBytes: bar.body, livePostsPerNumericFrame: +(live.posts / Math.max(1, numeric)).toFixed(2), liveBodyBytesPerNumericFrame: Math.round(live.body / Math.max(1, numeric)),
     qualityWindows: { frames: quality, barPosts: qBarPosts, pageLoads: qPageLoads, ops: qOps }, history: d.hist, wsReconnects: log.wsUpgrades - up0,
     longTasks: d.longTasks, longMs: d.longMs, longMax: s1.longMax, numericSamples: samples, numericWrong: wrong.length, wrongFirst: wrong.slice(0, 2), final: { ok: fin.ok, cvdOk: fin.cvdOk, flowOk: fin.flowOk }, flowAfter: { histPx: vis.histPx, histCols: vis.histCols } })
@@ -491,7 +517,22 @@ async function soak(S) {
   check('soak_numeric_values_correct', wrong.length === 0 && fin.ok, JSON.stringify({ wrong: wrong.slice(0, 2), fin }))
   check('soak_no_spurious_history_loads', pageLoads(d.hist) === 0, JSON.stringify(d.hist))
   check('soak_no_ws_reconnect', log.wsUpgrades === up0, log.wsUpgrades - up0)
-  check('soak_flow_visible', flowVisible(vis), JSON.stringify(vis))
+  check('soak_extreme_delta_dominates_history', Math.abs(extremeDelta) >= 10 * histMax, JSON.stringify({ extremeDelta, histMax }))
+  check('soak_extreme_flow_tall_bar_history_and_axis', extreme.ok, JSON.stringify(extreme))
+  // Recovery, outside the measured workload: one countertrade in the same bucket.
+  const r0 = await snap(S), before = bars.at(-1), n0 = bars.length
+  pushBar(counterTrade(before, 300, NOW())); await sleep(PACE)
+  await settle(S, 1000)
+  const after = bars.at(-1), rv = await numericValues(S), r1 = await snap(S), rd = phase(r0, r1)
+  const back = await measureFlow(S, 'after-soak-recovered')
+  metric('soak_recovery', { from: before.delta_usdt, to: after.delta_usdt, histMax, ops: rd.ops, history: rd.hist, extreme, flow: { histPx: back.histPx, histCols: back.histCols, axisInk: back.axisInk, per: back.per } })
+  check('soak_recovery_same_bucket_accumulates', bars.length === n0 && after.time === before.time && after.trades === before.trades + 1 && after.buy_volume_usdt >= before.buy_volume_usdt && after.sell_volume_usdt >= before.sell_volume_usdt && Math.abs(after.delta_usdt - 300) < 1e-3, JSON.stringify({ before, after }))
+  check('soak_recovery_fixture_continuity', continuityErrors(bars).length === 0, JSON.stringify(continuityErrors(bars).slice(0, 3)))
+  check('soak_recovery_numeric_values_correct', rv.ok, JSON.stringify(rv))
+  check('soak_recovery_reaches_workers', opTotals(rd.byType, [2, 3]).posts > 0, JSON.stringify(rd.ops))
+  check('soak_recovery_no_history_worker_op1', historyComputePosts(rd.byType) === 0, JSON.stringify(rd.ops))
+  check('soak_recovery_no_history_loads', pageLoads(rd.hist) === 0, JSON.stringify(rd.hist))
+  check('soak_flow_visible', flowVisible(back), JSON.stringify(back))
   check('soak_book_rows', (await bookVisible(S)).rows >= 6)
   histStage = 'A_live'
 }

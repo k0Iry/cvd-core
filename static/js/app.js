@@ -5,7 +5,7 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
 import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-27"
 import { composeScreenshot } from "./screenshot.js?v=local-wasm-27"
 import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-27"
@@ -2248,6 +2248,8 @@ async function fetchHistory(limit, before = null, after = null) {
     u.searchParams.set("market", requestedMarket)
     u.searchParams.set("tf", tfSel.value)
     u.searchParams.set("limit", limit)
+    // Older servers ignore this and answer in the legacy shape.
+    u.searchParams.set("quality", "compact-v1")
     // Legacy USDT spot omits series for older servers; new spot is explicit.
     if (requestedMarket !== "spot") u.searchParams.set("series", sourceSeries(requestedMarket))
     if (before != null) u.searchParams.set("before", before)
@@ -2275,6 +2277,9 @@ async function fetchHistory(limit, before = null, after = null) {
     }
     if (signal.aborted || generation !== historyGeneration) throw new DOMException("Stale history", "AbortError")
     assertSourceSeries(data, requestedMarket, requestedExchange, requestedSymbol)
+    // Throws on corrupt evidence before any epoch, validity or row admission.
+    // This freshly parsed JSON is ours alone, so its bars are reused, not copied.
+    data = decodeHistoryQuality(data, { owned: true })
     absorbHistoryValidity(data)
     if (data.foreign_epoch) {
         // Rejected whole BEFORE any merge: rows, exhaustion flags and cursors

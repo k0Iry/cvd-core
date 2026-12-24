@@ -12,7 +12,7 @@ let plugin = null // untrusted plugin exports
 let identity = null
 // Trusted build ID of THIS worker file (from its own versioned URL, exact
 // scheme `local-wasm-N`), so a stale cached Worker is visible in diagnostics.
-const BUILD = (() => { try { const v = new URL(self.location.href).searchParams.get('v'); return /^local-wasm-\d{1,6}$/.test(v || '') ? v : null } catch (_) { return null } })()
+const BUILD = (() => { try { const v = new URL(self.location.href).searchParams.get('v'); return /^local-wasm-(?:\d{1,6}|\d{64})$/.test(v || '') ? v : null } catch (_) { return null } })()
 // Privacy-safe fault bucket: fixed classification only, never error text.
 function bucket (e) {
   // Exception CLASS only; 'js' is not proof of a JS root cause.

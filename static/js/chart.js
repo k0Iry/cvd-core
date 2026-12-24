@@ -548,6 +548,87 @@ const STALE_MS = 60_000;
 const OBSERVED_INPUTS = ['po','ph','pl','price_close','cvd_usdt','delta_usdt',
     'apo','aph','apl','apc','ac','ad','bvb','abvb','svb','asvb',
     'buy_volume_usdt','agb','sell_volume_usdt','ags','trades'];
+// Opt-in /history?quality=compact-v1 (decoded once, before any admission).
+// Sparse top-level rows replace bar.quality; field order is the wire contract.
+// Row: [barIndex, barTime, observed_at_ms, status_observed_at_ms, bar_state,
+//       coverage, expected_sources, present_sources, sources]
+// Source: [exchange, market, bar_time, contribution, recovery, last_trade_ms]
+const BAR_STATES = ['forming', 'elapsed'];
+const RECOVERY_STATES = ['unknown', 'starting', 'live', 'recovering', 'needs_backfill', 'unavailable'];
+const isTime = t => Number.isSafeInteger(t) && t > 0;
+const isClock = ms => isTime(ms) && ms <= 8.64e15;
+const isName = s => typeof s === 'string' && s.length > 0;
+// Below this many sources a pairwise duplicate scan beats building a Set.
+const SMALL_SOURCES = 16;
+function checkQuality(ok, why) {
+    if (!ok) throw new Error('Invalid compact history quality: ' + why);
+}
+// Returns the page in the legacy shape. Without quality_v1 the page itself is
+// returned untouched. Any malformed or mixed evidence throws; input is never mutated
+// by default. { owned: true } attaches quality to the input's bars instead of
+// copying them: only for freshly parsed data the caller discards if this throws.
+// Runs per bar and source on every page: indexed loops, no per-row closures.
+export function decodeHistoryQuality(data, { owned = false } = {}) {
+    if (!data || !Object.hasOwn(data, 'quality_v1')) return data;
+    const { quality_v1: rows, ...page } = data;
+    checkQuality(Array.isArray(rows) && rows.length > 0, 'rows');
+    checkQuality(Array.isArray(page.bars), 'bars');
+    const bars = owned ? page.bars : page.bars.slice();
+    for (let i = 0; i < bars.length; i++) {
+        const bar = bars[i];
+        checkQuality(bar && typeof bar === 'object' && !Object.hasOwn(bar, 'quality'), 'mixed formats');
+    }
+    let previous = -1;
+    for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        checkQuality(Array.isArray(row) && row.length === 9, 'row shape');
+        const index = row[0], time = row[1], observed_at_ms = row[2], status_observed_at_ms = row[3];
+        const bar_state = row[4], coverage = row[5], expected_sources = row[6], present_sources = row[7];
+        checkQuality(Number.isSafeInteger(index) && index > previous && index < bars.length, 'bar index');
+        previous = index;
+        const bar = bars[index];
+        checkQuality(isTime(time) && bar.time === time, 'bar time');
+        checkQuality(isClock(observed_at_ms) && (status_observed_at_ms === null || isClock(status_observed_at_ms)), 'clock');
+        checkQuality(BAR_STATES.includes(bar_state) && coverage === 'unverified', 'state');
+        checkQuality(Array.isArray(row[8]), 'sources');
+        const sources = decodeSources(row[8], time);
+        let present = 0;
+        for (let i = 0; i < sources.length; i++) if (sources[i].contribution === 'same_bucket') present++;
+        checkQuality(expected_sources === sources.length && present_sources === present, 'counts');
+        const quality = { observed_at_ms, status_observed_at_ms, bar_state, coverage, expected_sources, present_sources, sources };
+        if (owned) bar.quality = quality;
+        else bars[index] = { ...bar, quality };
+    }
+    page.bars = bars;
+    return page;
+}
+function decodeSources(tuples, time) {
+    const count = tuples.length;
+    const sources = new Array(count);
+    const seen = count > SMALL_SOURCES ? new Set() : null;
+    for (let i = 0; i < count; i++) {
+        const tuple = tuples[i];
+        checkQuality(Array.isArray(tuple) && tuple.length === 6, 'source shape');
+        const exchange = tuple[0], market = tuple[1], bar_time = tuple[2];
+        const contribution = tuple[3], recovery = tuple[4], last_trade_ms = tuple[5];
+        checkQuality(isName(exchange) && isName(market), 'source identity');
+        if (seen) {
+            const id = JSON.stringify([exchange, market]);
+            checkQuality(!seen.has(id), 'duplicate source');
+            seen.add(id);
+        } else {
+            for (let j = 0; j < i; j++) {
+                checkQuality(sources[j].market !== market || sources[j].exchange !== exchange, 'duplicate source');
+            }
+        }
+        checkQuality(bar_time === null || isTime(bar_time), 'source time');
+        checkQuality(contribution === (bar_time === null ? 'missing' : bar_time === time ? 'same_bucket' : 'carried'), 'contribution');
+        checkQuality(RECOVERY_STATES.includes(recovery), 'recovery');
+        checkQuality(last_trade_ms === null || isClock(last_trade_ms), 'trade clock');
+        sources[i] = { exchange, market, bar_time, contribution, recovery, last_trade_ms };
+    }
+    return sources;
+}
 export function mergeHistoryQuality(existing, incoming) {
     if (!existing || !incoming || Object.hasOwn(incoming, 'quality') ||
         !Number.isSafeInteger(existing.time) || existing.time <= 0 || existing.time !== incoming.time) return incoming;

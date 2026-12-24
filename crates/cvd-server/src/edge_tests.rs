@@ -357,3 +357,166 @@ fn livez_probe_rejects_a_non_200_answer() {
     assert!(edge::probe_livez(addr).unwrap_err().to_string().contains("503"));
     server.join().unwrap();
 }
+
+async fn serve_router(app: Router) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, app).into_future());
+    addr
+}
+
+/// `path` is gzipped only on request, and one gunzip gives the identity bytes.
+async fn assert_json_negotiates(addr: std::net::SocketAddr, path: &str) {
+    let mut identity = None;
+    for refused in [None, Some("identity"), Some("gzip;q=0"), Some("br")] {
+        let headers: Vec<_> = refused.map(|value| ("accept-encoding", value)).into_iter().collect();
+        let response = get_with(addr, path, &headers).await;
+        assert_eq!(response.status(), 200, "{path} {refused:?}");
+        assert_eq!(header(&response, "content-type"), Some("application/json"), "{path} {refused:?}");
+        assert_eq!(header(&response, "content-encoding"), None, "{path} {refused:?}");
+        assert_eq!(header(&response, "vary"), Some("accept-encoding"), "{path} {refused:?}");
+        assert_eq!(header(&response, "cache-control"), Some("no-cache"), "{path} {refused:?}");
+        let length: usize = header(&response, "content-length").unwrap().parse().unwrap();
+        let body = response.bytes().await.unwrap();
+        assert_eq!(body.len(), length, "{path} {refused:?}");
+        assert!(identity.get_or_insert_with(|| body.clone()) == &body, "{path} {refused:?}");
+    }
+    let identity = identity.unwrap();
+    assert!(identity.len() > 1024, "{path}: {} bytes is below the gate", identity.len());
+
+    for accepted in ["gzip", "br, gzip;q=0.8"] {
+        let response = get_with(addr, path, &[("accept-encoding", accepted)]).await;
+        assert_eq!(response.status(), 200, "{path} {accepted}");
+        assert_eq!(header(&response, "content-type"), Some("application/json"), "{path} {accepted}");
+        assert_eq!(header(&response, "content-encoding"), Some("gzip"), "{path} {accepted}");
+        assert_eq!(header(&response, "content-length"), None, "{path} {accepted}");
+        assert_eq!(header(&response, "vary"), Some("accept-encoding"), "{path} {accepted}");
+        assert_eq!(header(&response, "cache-control"), Some("no-cache"), "{path} {accepted}");
+        assert_eq!(header(&response, "x-content-type-options"), Some("nosniff"), "{path} {accepted}");
+        let body = response.bytes().await.unwrap();
+        assert!(body.len() < identity.len(), "{path}: {} of {}", body.len(), identity.len());
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut plain).unwrap();
+        assert!(plain == identity, "{path} {accepted}: one gunzip must give the identity bytes");
+    }
+}
+
+#[tokio::test]
+async fn large_api_json_is_gzipped_and_negotiated() {
+    let state = tests::state().await;
+    for shard in state.shards.values() {
+        *shard.stream_error.write().await = Some("source is offline; ".repeat(20));
+    }
+    let addr = serve_router(app_router(Arc::new(state))).await;
+    for path in ["/health", "/meta"] {
+        assert_json_negotiates(addr, path).await;
+    }
+}
+
+/// Small JSON, plain-text errors, `/livez` and the WebSocket upgrades are
+/// sent as they are even when the client offers gzip.
+#[tokio::test]
+async fn small_api_bodies_livez_and_upgrades_are_not_encoded() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let gzip = [("accept-encoding", "gzip")];
+    let mut state = tests::state().await;
+    state.shards = Arc::new(Default::default());
+    let small = serve_router(app_router(Arc::new(state))).await;
+    let response = get_with(small, "/health", &gzip).await;
+    assert_eq!((response.status().as_u16(), header(&response, "content-encoding")), (200, None));
+    assert_eq!(header(&response, "cache-control"), Some("no-cache"));
+    let length: usize = header(&response, "content-length").unwrap().parse().unwrap();
+    let body = response.bytes().await.unwrap();
+    assert!(body.len() == length && length < 1024, "{length}");
+    serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+
+    let addr = serve_router(app_router(Arc::new(tests::state().await))).await;
+    for (path, status) in [("/livez", 200), ("/history?exchange=unknown", 400)] {
+        let response = get_with(addr, path, &gzip).await;
+        assert_eq!((response.status().as_u16(), header(&response, "content-encoding")), (status, None), "{path}");
+        assert_eq!(header(&response, "vary"), None, "{path}");
+    }
+    let mut request =
+        format!("ws://{addr}/ws?exchange=binance&market=spot&symbol=BTC&tf=1m").into_client_request().unwrap();
+    request.headers_mut().insert("accept-encoding", "gzip".parse().unwrap());
+    let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    assert!(!response.headers().contains_key("content-encoding"));
+    assert!(!response.headers().contains_key("vary"));
+    socket.close(None).await.unwrap();
+}
+
+/// The gate itself, on large bodies the production handlers do not produce.
+#[tokio::test]
+async fn api_gzip_takes_only_unencoded_json_success_and_keeps_vary() {
+    const JSON: (&str, &str) = ("content-type", "application/json");
+    let body = "7".repeat(4096);
+    let reply = |status: StatusCode, headers: [(&'static str, &'static str); 2]| {
+        let body = body.clone();
+        get(move || async move { (status, headers, body) })
+    };
+    let app = edge::gzip_json(
+        Router::new()
+            .route("/json", reply(StatusCode::OK, [JSON, ("vary", "origin")]))
+            .route("/error", reply(StatusCode::INTERNAL_SERVER_ERROR, [JSON, ("vary", "origin")]))
+            .route("/text", reply(StatusCode::OK, [("content-type", "text/plain"), ("vary", "origin")]))
+            .route("/encoded", reply(StatusCode::OK, [JSON, ("content-encoding", "gzip")]))
+            .route("/range", reply(StatusCode::PARTIAL_CONTENT, [JSON, ("content-range", "bytes 0-4095/9999")])),
+    );
+    let addr = serve_router(app).await;
+    let gzip = [("accept-encoding", "gzip")];
+
+    let response = get_with(addr, "/json", &gzip).await;
+    assert_eq!(header(&response, "content-encoding"), Some("gzip"));
+    let vary: Vec<_> = response.headers().get_all("vary").iter().map(|value| value.to_str().unwrap()).collect();
+    assert!(vary.contains(&"origin") && vary.contains(&"accept-encoding"), "{vary:?}");
+
+    for (path, encoding) in [("/error", None), ("/text", None), ("/encoded", Some("gzip")), ("/range", None)] {
+        let response = get_with(addr, path, &gzip).await;
+        assert_eq!(header(&response, "content-encoding"), encoding, "{path}");
+        assert!(response.bytes().await.unwrap() == body, "{path}: bytes must be as the handler sent them");
+    }
+}
+
+/// `/history` rows through the production router and a real database.
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn large_history_page_is_gzipped_and_negotiated() {
+    use futures::FutureExt;
+    let url = std::env::var("TEST_DATABASE_URL").expect("opt-in: set TEST_DATABASE_URL to a disposable test database");
+    // One connection, so its search_path covers every query.
+    let db = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()").fetch_one(&db).await.unwrap();
+    assert!(database.contains("test"), "refusing non-test database {database:?}");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let schema = format!("cvd_edge_gzip_{}_{nanos}", std::process::id());
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\"")).execute(&db).await.unwrap();
+    let outcome = std::panic::AssertUnwindSafe(async {
+        sqlx::query(&format!("SET search_path TO \"{schema}\"")).execute(&db).await.unwrap();
+        init_db(&db).await.unwrap();
+        sqlx::query(
+            "INSERT INTO bars (exchange, market, symbol, tf, time, price_open, price_high, price_low, price_close,
+                delta_usdt, cvd_usdt, buy_volume_base, sell_volume_base, buy_volume_usdt, sell_volume_usdt, trades)
+             SELECT 'binance', 'spot', 'BTC', '1m', 1699999200 + 60 * k + 59, 100, 101, 99, 100.5,
+                1, k + 1, 0.02, 0.01, 2, 1, 3
+             FROM generate_series(0, 799) AS k",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut state = tests::state().await;
+        state.db = db.clone();
+        let addr = serve_router(app_router(Arc::new(state))).await;
+        let path = "/history?exchange=binance&market=spot&symbol=BTC&tf=1m&limit=500";
+        let page: serde_json::Value =
+            serde_json::from_str(&get_with(addr, path, &[]).await.text().await.unwrap()).unwrap();
+        assert_eq!(page["bars"].as_array().unwrap().len(), 500);
+        assert_json_negotiates(addr, path).await;
+    })
+    .catch_unwind()
+    .await;
+    let _ = sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE")).execute(&db).await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

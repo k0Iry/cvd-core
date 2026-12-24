@@ -1,4 +1,4 @@
-//! Static-asset edge: gzip, cache policy, security headers and the process
+//! HTTP edge: static and API gzip, cache policy, security headers and the process
 //! liveness probe. Nothing here reads the database, the outbox or a source.
 //!
 //! Cache rule: only `.js`/`.mjs`/`.css` and the two trusted runtime modules,
@@ -92,12 +92,27 @@ fn csp(html: &str) -> HeaderValue {
     .expect("CSP is ASCII")
 }
 
-/// Text the page loads. API JSON is a separate route; wasm keeps its exact
-/// bytes and Content-Length for the manifest check.
-fn is_compressible(headers: &HeaderMap) -> bool {
+fn mime(headers: &HeaderMap) -> String {
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default();
-    let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    matches!(mime.as_str(), "text/javascript" | "application/javascript" | "text/css" | "text/html")
+    content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+/// Text the page loads. API JSON is gzipped by `gzip_json`; wasm keeps its
+/// exact bytes and Content-Length for the manifest check.
+fn is_compressible(headers: &HeaderMap) -> bool {
+    matches!(mime(headers).as_str(), "text/javascript" | "application/javascript" | "text/css" | "text/html")
+}
+
+/// Negotiated gzip for the routes already in `routes`: only a 200
+/// `application/json` body above the size gate. The layer itself leaves an
+/// encoded or ranged body alone and adds `Accept-Encoding` to `Vary`.
+pub fn gzip_json<S: Clone + Send + Sync + 'static>(routes: Router<S>) -> Router<S> {
+    let compressible = SizeAbove::new(MIN_GZIP_BYTES).and(
+        |status: StatusCode, _: axum::http::Version, headers: &HeaderMap, _: &axum::http::Extensions| {
+            status == StatusCode::OK && mime(headers) == "application/json"
+        },
+    );
+    routes.route_layer(CompressionLayer::new().gzip(true).compress_when(compressible))
 }
 
 /// The static tree with gzip, cache policy and CSP Report-Only.
