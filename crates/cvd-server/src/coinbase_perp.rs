@@ -58,8 +58,15 @@ async fn run_with_base_until_idle<F: std::future::Future<Output = ()>>(
 ) -> Result<()> {
     // Check both independently. No symbol may be admitted before its contract
     // size has been validated, but a transient failure must not strand its peer.
-    let (btc, eth) =
-        tokio::join!(drb::metadata(&state.http, &base, Symbol::Btc), drb::metadata(&state.http, &base, Symbol::Eth),);
+    let (btc, eth) = state
+        .stop
+        .interruptible(async {
+            Ok::<_, anyhow::Error>(tokio::join!(
+                drb::metadata(&state.http, &base, Symbol::Btc),
+                drb::metadata(&state.http, &base, Symbol::Eth),
+            ))
+        })
+        .await?;
     let mut sizes = HashMap::new();
     let mut missing = Vec::new();
     for (symbol, result) in [(Symbol::Btc, btc), (Symbol::Eth, eth)] {
@@ -190,8 +197,8 @@ async fn run_with_base_until_idle<F: std::future::Future<Output = ()>>(
     }
     let result: Result<()> = async {
         tokio::pin!(shutdown);
-        write.send(drb::rpc(1,"public/subscribe",serde_json::json!({"channels":drb::channels()}))).await?;
-        write.send(drb::rpc(2,"public/set_heartbeat",serde_json::json!({"interval":10}))).await?;
+        state.stop.interruptible(write.send(drb::rpc(1,"public/subscribe",serde_json::json!({"channels":drb::channels()})))).await?;
+        state.stop.interruptible(write.send(drb::rpc(2,"public/set_heartbeat",serde_json::json!({"interval":10})))).await?;
         let mut subscribe=false;
         let mut heartbeat=false;
         let mut next_id=3_u64;
@@ -211,13 +218,14 @@ async fn run_with_base_until_idle<F: std::future::Future<Output = ()>>(
                 },
                 _=tokio::time::sleep_until(ack_deadline), if !subscribe || !heartbeat=>return Err(anyhow!("DRB subscription/heartbeat acknowledgement timed out")),
                 _=&mut idle=>return Err(anyhow!("DRB ws inactivity timeout after {idle_timeout:?}")),
-                message=read.next()=> {
-                    let msg=match message {Some(Ok(m))=>m,Some(Err(e))=>return Err(e.into()),None=>break};
+                // Only the socket wait is interruptible: an admitted message always finishes.
+                message=state.stop.interruptible(async { Ok::<_, anyhow::Error>(read.next().await) })=> {
+                    let msg=match message? {Some(Ok(m))=>m,Some(Err(e))=>return Err(e.into()),None=>break};
                     // Liveness counts only subscribed application data (heartbeats and
                     // notifications on our channels). Ping/pong and RPC replies are
                     // transport/control traffic and never reset the watchdog.
                     match msg {
-                        Message::Ping(payload)=>write.send(Message::Pong(payload)).await?,
+                        Message::Ping(payload)=>state.stop.interruptible(write.send(Message::Pong(payload))).await?,
                         Message::Close(_)=>break,
                         Message::Text(text)=>{
                             let v:serde_json::Value=serde_json::from_str(&text)?;
@@ -241,7 +249,7 @@ async fn run_with_base_until_idle<F: std::future::Future<Output = ()>>(
                                 // Connection-level: keeps quiet instruments alive.
                                 idle.as_mut().reset(tokio::time::Instant::now()+idle_timeout);
                                 if v["params"]["type"]=="test_request" {
-                                    write.send(drb::rpc(next_id,"public/test",serde_json::json!({}))).await?;
+                                    state.stop.interruptible(write.send(drb::rpc(next_id,"public/test",serde_json::json!({})))).await?;
                                     next_id=next_id.checked_add(1).ok_or_else(||anyhow!("RPC id overflow"))?;
                                 }
                                 continue;

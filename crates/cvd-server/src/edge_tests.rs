@@ -183,6 +183,52 @@ async fn mixed_or_missing_page_tokens_disable_immutable_caching() {
 }
 
 #[tokio::test]
+async fn assembled_64_digit_token_is_immutable_only_on_an_exact_query() {
+    let digits = "0123456789".repeat(7);
+    let token = format!("local-wasm-{}", &digits[..64]);
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "index.html", &index(&token));
+    write(dir.path(), "js/app.js", "1");
+    let addr = serve(dir.path()).await;
+    for (query, policy) in [
+        (format!("?v={token}"), IMMUTABLE),
+        (format!("?v=local-wasm-{}", &digits[..63]), "no-cache"),
+        (format!("?v=local-wasm-{}", &digits[..65]), "no-cache"),
+        (format!("?v=local-wasm-{}4", &digits[..63]), "no-cache"),
+        (format!("?v={token}&x=1"), "no-cache"),
+        (format!("?x=1&v={token}"), "no-cache"),
+        (String::new(), "no-cache"),
+    ] {
+        let response = get_with(addr, &format!("/js/app.js{query}"), &[]).await;
+        assert_eq!(response.status(), 200, "{query}");
+        assert_eq!(header(&response, "cache-control"), Some(policy), "{query}");
+    }
+
+    // Any other length, a non-digit or a second token disables the policy.
+    let malformed = [
+        "local-wasm-".to_owned(),
+        "local-wasm-1234567".to_owned(),
+        format!("local-wasm-{}", &digits[..63]),
+        format!("local-wasm-{}", &digits[..65]),
+        format!("local-wasm-{}a", &digits[..63]),
+    ];
+    let mixed = ["local-wasm-27".to_owned(), format!("local-wasm-{}4", &digits[..63])];
+    let pages = malformed
+        .iter()
+        .map(|own| (index(own), own))
+        .chain(mixed.iter().map(|other| (index(&token) + &index(other), other)));
+    for (page, own) in pages {
+        write(dir.path(), "index.html", &page);
+        let addr = serve(dir.path()).await;
+        for requested in [own, &token] {
+            let response = get_with(addr, &format!("/js/app.js?v={requested}"), &[]).await;
+            assert_eq!(response.status(), 200, "{requested} on {page}");
+            assert_eq!(header(&response, "cache-control"), Some("no-cache"), "{requested} on {page}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn shipped_page_references_one_token_and_it_is_immutable() {
     let dir = tests::state().await.static_dir;
     let tokens = shipped_tokens(&dir);

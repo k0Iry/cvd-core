@@ -6,7 +6,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     PgPool, SqlitePool,
 };
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use crate::{
     models::BarRow,
@@ -152,19 +152,52 @@ impl Outbox {
         Ok(())
     }
 
-    pub async fn run(self: Arc<Self>, db: PgPool) {
+    /// Sole outbox drainer. Delivers and retries until `seal` turns true, which
+    /// the caller sends only after every producer has finished enqueueing. Then
+    /// drains the remainder in order and returns once the queue is empty, or
+    /// returns the first delivery error with the undelivered rows retained.
+    /// Deliveries are never cancelled here; the caller bounds the total time.
+    pub async fn run_until_sealed(self: Arc<Self>, db: PgPool, mut seal: watch::Receiver<bool>) -> Result<()> {
         let mut retry_seconds = 1;
         loop {
+            // Sampled before the query: an empty result only ends the drain if
+            // no producer could have enqueued after it.
+            let sealed = *seal.borrow();
             match self.deliver_one(|bar| persist_bar(&db, bar)).await {
                 Ok(true) => retry_seconds = 1,
-                Ok(false) => self.notify.notified().await,
+                Ok(false) if sealed => return Ok(()),
+                Ok(false) => {
+                    tokio::select! {
+                        () = self.notify.notified() => {}
+                        () = wait_sealed(&mut seal) => {}
+                    }
+                }
+                Err(error) if sealed => return Err(error.context("final outbox drain failed; bars retained")),
                 Err(error) => {
                     eprintln!("outbox delivery failed; retained for retry: {error}");
-                    tokio::time::sleep(Duration::from_secs(retry_seconds)).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {}
+                        () = wait_sealed(&mut seal) => {}
+                    }
                     retry_seconds = (retry_seconds * 2).min(30);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub async fn run(self: Arc<Self>, db: PgPool) {
+        let (_seal, sealed) = watch::channel(false);
+        let _ = self.run_until_sealed(db, sealed).await;
+    }
+}
+
+/// Resolves once sealed. A sender dropped without sealing proves nothing about
+/// the producers, so it never resolves and the drainer keeps running.
+async fn wait_sealed(seal: &mut watch::Receiver<bool>) {
+    let abandoned = seal.wait_for(|sealed| *sealed).await.is_err();
+    if abandoned {
+        std::future::pending::<()>().await;
     }
 }
 

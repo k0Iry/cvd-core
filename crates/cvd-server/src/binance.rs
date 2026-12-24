@@ -216,13 +216,17 @@ pub async fn run_binance_market_engine(
     let mut keepalive = time::interval(Duration::from_secs(20));
     let mut watchdog = time::interval(Duration::from_secs(10));
     let mut last_message_at = Instant::now();
-    let contract_sizes = if market == Market::Coinm { load_contract_sizes().await? } else { HashMap::new() };
+    let contract_sizes = if market == Market::Coinm {
+        state.stop.interruptible(load_contract_sizes()).await?
+    } else {
+        HashMap::new()
+    };
 
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
                 // Spot docs require ponging server pings; unsolicited pong is also allowed.
-                write.send(Message::Pong(vec![].into())).await?;
+                state.stop.interruptible(write.send(Message::Pong(vec![].into()))).await?;
             }
 
             _ = watchdog.tick() => {
@@ -236,8 +240,9 @@ pub async fn run_binance_market_engine(
                 }
             }
 
-            msg = read.next() => {
-                let msg = match msg {
+            // Only the socket wait is interruptible: an admitted message always finishes.
+            msg = state.stop.interruptible(async { Ok::<_, anyhow::Error>(read.next().await) }) => {
+                let msg = match msg? {
                     Some(Ok(m)) => m,
                     Some(Err(e)) => {
                         eprintln!("[{}:{}] read err: {e}", exchange.as_str(), market.as_str());
@@ -249,7 +254,7 @@ pub async fn run_binance_market_engine(
 
                 match msg {
                     Message::Ping(payload) => {
-                        write.send(Message::Pong(payload)).await?;
+                        state.stop.interruptible(write.send(Message::Pong(payload))).await?;
                     }
                     Message::Text(txt) => {
                         let combined: CombinedAggTrade = match serde_json::from_str(&txt) {

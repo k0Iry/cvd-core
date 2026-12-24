@@ -54,7 +54,7 @@ async fn run_spot_with_idle(
     let product_ids = spot_symbols().iter().filter_map(|symbol| symbol.coinbase_spot_product()).collect::<Vec<_>>();
 
     let sub = CoinbaseSubscribe { msg_type: "subscribe", product_ids, channels: vec!["matches", "heartbeat"] };
-    write.send(Message::Text(serde_json::to_string(&sub)?.into())).await?;
+    state.stop.interruptible(write.send(Message::Text(serde_json::to_string(&sub)?.into()))).await?;
 
     let mut ping = tokio::time::interval(ping_interval);
     let idle = tokio::time::sleep(idle_timeout);
@@ -70,22 +70,23 @@ async fn run_spot_with_idle(
     loop {
         tokio::select! {
             _ = ping.tick() => {
-                write.send(Message::Ping(vec![].into())).await?;
+                state.stop.interruptible(write.send(Message::Ping(vec![].into()))).await?;
             }
 
             _ = &mut idle => {
                 return Err(anyhow!("Coinbase spot ws inactivity timeout after {idle_timeout:?}"));
             }
 
-            msg = read.next() => {
-                let msg = match msg {
+            // Only the socket wait is interruptible: an admitted message always finishes.
+            msg = state.stop.interruptible(async { Ok::<_, anyhow::Error>(read.next().await) }) => {
+                let msg = match msg? {
                     Some(Ok(m)) => m,
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
                 };
                 match msg {
                     Message::Ping(payload) => {
-                        write.send(Message::Pong(payload)).await?;
+                        state.stop.interruptible(write.send(Message::Pong(payload))).await?;
                     }
                     Message::Text(txt) => {
                         // A malformed subscribed data message is not harmless: otherwise

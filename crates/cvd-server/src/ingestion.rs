@@ -256,6 +256,9 @@ pub(crate) async fn sweep_cold_source(
 ) {
     let shard = crate::pick_shard(state, exchange, market, symbol);
     let mut guard = shard.engine.lock().await;
+    if state.stop.is_stopping() {
+        return;
+    }
     let Some(sec) = guard.sec.cur_sec else {
         return;
     };
@@ -298,9 +301,17 @@ pub(crate) async fn sweep_cold_source(
 
 pub(crate) async fn run_cold_source_sweeper(state: Arc<AppState>) {
     loop {
-        tokio::time::sleep(std::time::Duration::from_millis(COLD_SWEEP_INTERVAL_MS)).await;
+        // Only the idle wait is interruptible; a sweep in progress completes.
+        tokio::select! {
+            biased;
+            () = state.stop.wait() => return,
+            () = tokio::time::sleep(std::time::Duration::from_millis(COLD_SWEEP_INTERVAL_MS)) => {}
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         for &(exchange, market, symbol) in state.shards.keys() {
+            if state.stop.is_stopping() {
+                return;
+            }
             sweep_cold_source(&state, exchange, market, symbol, now_ms).await;
         }
     }
@@ -337,6 +348,7 @@ pub async fn ingest_trade(
     trade.validate()?;
     let shard = crate::pick_shard(state, exchange, market, symbol);
     let mut guard = shard.engine.lock().await;
+    anyhow::ensure!(!state.stop.is_stopping(), "server is stopping; trade not ingested");
     anyhow::ensure!(!shard.recovery.read().await.needs_backfill(), "source requires historical backfill");
     let engine = &mut *guard;
     if engine.is_duplicate(&trade, true) {

@@ -37,4 +37,30 @@ done
     sep=','
   done
   printf ']}\n' ) > "$OUT/wasm-host/assets.json"
+# Content-derived cache token. The source tree keeps one fixed placeholder; the
+# shipped tree gets local-wasm-<64 digits> hashed over every staged file
+# (placeholder still in place, so the token never feeds back into itself).
+PLACEHOLDER=local-wasm-27
+text_assets() { find "$OUT" -type f \( -name '*.html' -o -name '*.js' -o -name '*.mjs' -o -name '*.css' \) "$@"; }
+versions() {
+  text_assets -exec grep -hoE "(\.(js|mjs|css|wasm|json)[?]v=|[?]v=local-wasm-)[^]\"'\`) ,;<>]*" {} + |
+    sed 's/^.*[?]v=//' | LC_ALL=C sort -u
+}
+found=$(versions)
+[ "$found" = "$PLACEHOLDER" ] || { echo "asset versions must all be $PLACEHOLDER, found: $(echo ${found:-none})" >&2; exit 1; }
+grep -qF "?v=$PLACEHOLDER" "$OUT/index.html" || { echo "index.html has no $PLACEHOLDER reference" >&2; exit 1; }
+sums=$(cd "$OUT" && find . -type f -exec sha256sum {} +)
+hash=$(printf '%s\n' "$sums" | LC_ALL=C sort -k 2 | sha256sum | cut -c1-32)
+digits=$(printf '%s\n' "$hash" | awk '{ for (i = 1; i <= 32; i++) printf "%02d", index("0123456789abcdef", substr($0, i, 1)) - 1 }')
+case "$digits" in ''|*[!0-9]*) echo "bad content version: $digits" >&2; exit 1;; esac
+[ "${#digits}" -eq 64 ] || { echo "bad content version length: $digits" >&2; exit 1; }
+VERSION=local-wasm-$digits
+text_assets | while IFS= read -r f; do
+  if grep -qF "?v=$PLACEHOLDER" "$f"; then
+    sed "s/[?]v=$PLACEHOLDER/?v=$VERSION/g" "$f" > "$f.versioned"
+    cat "$f.versioned" > "$f"
+    rm "$f.versioned"
+  fi
+done
+[ "$(versions)" = "$VERSION" ] || { echo "asset version rewrite is incoherent" >&2; exit 1; }
 cat "$OUT/wasm-host/assets.json"

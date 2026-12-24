@@ -102,14 +102,13 @@ pub(super) async fn binance_locate_start(
             );
             let end = start.saturating_add(BINANCE_WINDOW_MS - 1).min(to_ms);
             validate_binance_startup_window(start, end)?;
-            let rows = binance_page(
+            let rows = state.stop.interruptible(binance_page(
                 state,
                 base_url,
                 product,
                 pages,
                 &[("startTime", start.to_string()), ("endTime", end.to_string())],
-            )
-            .await?;
+            )).await?;
             if let Some(row) = rows.into_iter().next() {
                 anyhow::ensure!(
                     (start..=end).contains(&row.trade_time),
@@ -124,7 +123,7 @@ pub(super) async fn binance_locate_start(
     };
     if first > 0 {
         let previous = first - 1;
-        let rows = binance_page(state, base_url, product, pages, &[("fromId", previous.to_string())]).await?;
+        let rows = state.stop.interruptible(binance_page(state, base_url, product, pages, &[("fromId", previous.to_string())])).await?;
         let row =
             rows.first().ok_or_else(|| anyhow::anyhow!("Binance startup boundary predecessor not yet available"))?;
         if row.id != previous || row.trade_time >= from_ms {

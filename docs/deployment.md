@@ -120,16 +120,28 @@ The origin serves WASM uncompressed. Keep any existing proxy compression for
 WASM and JSON; add the JavaScript MIME type to your list rather than replacing
 it. Check the decoded module bytes against the manifest.
 
-**When changing static files:** every asset URL carries one shared token, currently
-`?v=local-wasm-27`. URLs with the token used by `index.html` are cached for a year
-as `immutable`; HTML, API responses and any other URL revalidate. Therefore:
+**Static file versions are automatic.** In source, every asset URL carries the fixed
+placeholder `?v=local-wasm-27`; do not bump it by hand. The build rewrites the staged
+copy to `?v=local-wasm-<64 decimal digits>`, derived from a hash of all staged assets,
+including both real `.wasm` files. The same content always gets the same token, and
+any changed byte gets a new one.
 
-- If any byte of a JS, CSS, Worker, vendored library or trusted `.wasm` file changes,
-  increase the number. Never reuse a published token for different bytes.
-- Change it everywhere at once: `index.html` (including the import map), module
-  imports, the Worker URL and both `.wasm` URLs. If `index.html` contains mixed
-  tokens, long-term caching is turned off.
-- The server reads the token at startup; restart it after replacing `index.html`.
+- URLs with the token used by `index.html` are cached for a year as `immutable`;
+  HTML, API responses and any other URL revalidate.
+- Deploy the staged files as one set and do not edit them afterwards. Rebuild
+  instead, so different bytes never share a token.
+- The server reads the token at startup; restart it after replacing the files.
+
+## Stopping and restarting
+
+On `SIGTERM` or `SIGINT` the server attempts a graceful stop within a time limit.
+Give the container a shutdown grace period of at least 10 seconds.
+
+- Exit code `0` means a clean stop. Nonzero means bars were retained in the outbox,
+  the stop timed out, or an error occurred; check the logs.
+- The open minute is not forced out as a partial bar and is not guaranteed to be saved.
+- Keep the PostgreSQL and SQLite outbox volumes, including any `-wal` file. On
+  restart, the outbox is drained before seeding. Do not reset cursors; watch `/health`.
 
 ## Back up and restore
 

@@ -20,6 +20,7 @@ mod quality;
 mod recovery;
 #[cfg(test)]
 mod retirement_tests;
+mod shutdown;
 mod types;
 #[cfg(test)]
 mod usdc_tests;
@@ -53,7 +54,8 @@ use std::{
         Arc,
     },
 };
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, Duration};
 use tokio::try_join;
 use tokio_tungstenite::connect_async;
@@ -463,6 +465,7 @@ impl Shard {
 }
 
 pub struct AppState {
+    pub stop: shutdown::Shutdown,
     pub shards: Arc<HashMap<(Exchange, Market, Symbol), Shard>>,
     pub db: PgPool,
     pub outbox: Arc<persistence::Outbox>,
@@ -1673,7 +1676,7 @@ async fn seed_cvd_closed_from_db(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-fn spawn_market_engines(state: Arc<AppState>) {
+fn spawn_market_engines(state: &Arc<AppState>, producers: &mut JoinSet<Result<()>>) {
     for exchange in Exchange::ALL {
         let mut markets = Vec::new();
         for source in types::INSTRUMENTS.iter().filter(|source| source.exchange == exchange) {
@@ -1685,10 +1688,10 @@ fn spawn_market_engines(state: Arc<AppState>) {
             let state_clone = state.clone();
             match exchange {
                 Exchange::Binance => {
-                    tokio::spawn(binance_market_engine_loop(state_clone, market));
+                    producers.spawn(binance_market_engine_loop(state_clone, market));
                 }
                 Exchange::Coinbase => {
-                    tokio::spawn(coinbase_market_engine_loop(state_clone, market));
+                    producers.spawn(coinbase_market_engine_loop(state_clone, market));
                 }
             }
         }
@@ -1698,7 +1701,12 @@ fn spawn_market_engines(state: Arc<AppState>) {
 async fn hydrate_all_shards(state: Arc<AppState>) {
     for exchange in Exchange::ALL {
         for (market, symbol) in get_market_symbol_pairs(exchange) {
-            if let Err(err) = hydrate_shard(&state, exchange, market, symbol).await {
+            // Reads the database and fills caches only, so it can be cut short.
+            let hydrated = state.stop.interruptible(hydrate_shard(&state, exchange, market, symbol)).await;
+            if state.stop.is_stopping() {
+                return;
+            }
+            if let Err(err) = hydrated {
                 eprintln!(
                     "hydrate failed exchange={} market={} symbol={} err={err}",
                     exchange.as_str(),
@@ -1721,22 +1729,57 @@ pub(crate) async fn startup_recover(state: &AppState) -> Result<()> {
     seed_cvd_closed_from_db(state).await
 }
 
-async fn startup_data_pipeline(state: Arc<AppState>) {
+async fn startup_data_pipeline(state: Arc<AppState>) -> shutdown::Producers {
     loop {
-        let recovered = startup_recover(&state).await;
+        if state.stop.is_stopping() {
+            return shutdown::Producers::NotStarted;
+        }
+        // Recovery is idempotent, so dropping it mid-flight on stop is safe.
+        let recovered = tokio::select! {
+            biased;
+            _ = state.stop.wait() => return shutdown::Producers::NotStarted,
+            recovered = startup_recover(&state) => recovered,
+        };
         match recovered {
             Ok(()) => break,
             Err(err) => {
                 eprintln!("startup recovery failed; ingestion remains stopped: {err}");
-                sleep(Duration::from_secs(5)).await;
+                state.stop.sleep(Duration::from_secs(5)).await;
             }
         }
     }
-    tokio::spawn(state.outbox.clone().run(state.db.clone()));
-    spawn_market_engines(state.clone());
-    tokio::spawn(ingestion::run_cold_source_sweeper(state.clone()));
-    state.ready.store(true, Ordering::Release);
-    hydrate_all_shards(state).await;
+    if state.stop.is_stopping() {
+        return shutdown::Producers::NotStarted;
+    }
+
+    // Single drainer: runs until the outbox is sealed after producers have stopped.
+    let (seal_tx, seal_rx) = watch::channel(false);
+    let drainer = tokio::spawn(
+        state
+            .outbox
+            .clone()
+            .run_until_sealed(state.db.clone(), seal_rx),
+    );
+
+    let mut producers: JoinSet<Result<()>> = JoinSet::new();
+    spawn_market_engines(&state, &mut producers);
+    let sweeper_state = state.clone();
+    producers.spawn(async move {
+        ingestion::run_cold_source_sweeper(sweeper_state).await;
+        Ok(())
+    });
+
+    if !state.stop.is_stopping() {
+        state.ready.store(true, Ordering::Release);
+    }
+    // Returns early on stop.
+    hydrate_all_shards(state.clone()).await;
+    // Covers a stop during hydration or racing the ready store above.
+    if state.stop.is_stopping() {
+        state.ready.store(false, Ordering::Release);
+    }
+
+    shutdown::supervise(&state, producers, seal_tx, drainer).await
 }
 
 // ==============================
@@ -1755,11 +1798,24 @@ async fn main() -> Result<()> {
     }
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
-    let db = PgPoolOptions::new().max_connections(DB_CONNECTIONS).connect(&database_url).await?;
-
-    init_db(&db).await?;
     let outbox_path = std::env::var("CVD_OUTBOX_PATH").unwrap_or_else(|_| "data/outbox.sqlite".into());
-    let outbox = Arc::new(persistence::Outbox::open(std::path::Path::new(&outbox_path)).await?);
+
+    let mut signals = shutdown::Signals::install()?;
+    let open_stores = async {
+        let db = PgPoolOptions::new().max_connections(DB_CONNECTIONS).connect(&database_url).await?;
+        init_db(&db).await?;
+        let outbox = persistence::Outbox::open(std::path::Path::new(&outbox_path)).await?;
+        anyhow::Ok((db, Arc::new(outbox)))
+    };
+    let (db, outbox) = tokio::select! {
+        biased;
+        signal = signals.recv() => {
+            println!("{signal} during startup: nothing was started, exiting");
+            // Dropping the runtime could wait for a blocked DNS lookup.
+            std::process::exit(0);
+        }
+        opened = open_stores => opened?,
+    };
 
     // build shards for all exchange × market × symbol
     let mut shards: HashMap<(Exchange, Market, Symbol), Shard> = HashMap::new();
@@ -1772,6 +1828,7 @@ async fn main() -> Result<()> {
     }
 
     let state = AppState {
+        stop: shutdown::Shutdown::new(),
         shards: Arc::new(shards),
         db,
         outbox,
@@ -1781,22 +1838,39 @@ async fn main() -> Result<()> {
         books: orderbook::BookHub::new(Arc::new(orderbook::BinanceFeed { http: market_http_client()? })),
     };
     let state = Arc::new(state);
+    // Bind first: a taken port must fail before any producer starts.
+    let addr: SocketAddr = settings.http_addr;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     #[cfg(unix)]
     backfill_cli::spawn(state.clone(), backfill_cli::socket_path(std::path::Path::new(&outbox_path)));
 
-    let startup_state = state.clone();
-    tokio::spawn(async move {
-        startup_data_pipeline(startup_state).await;
+    let pipeline = tokio::spawn(startup_data_pipeline(state.clone()));
+
+    let app = app_router(state.clone());
+    let stopping = state.stop.wait();
+    let mut server = std::pin::pin!(async move {
+        let served = axum::serve(listener, app).with_graceful_shutdown(stopping).await;
+        if let Err(error) = &served {
+            eprintln!("HTTP server error: {error}");
+        }
+        served
     });
-
-    // axum app
-    let app = app_router(state);
-
-    let addr: SocketAddr = settings.http_addr;
     println!("Open UI: http://{addr}/");
-    axum::serve(tokio::net::TcpListener::bind(addr).await?, app).await?;
 
-    Ok(())
+    let (report, server_failed) = tokio::select! {
+        signal = signals.recv() => {
+            println!("{signal}: shutting down");
+            (shutdown::finish(&state, pipeline, server.as_mut()).await, false)
+        }
+        // Only an error ends the server before a stop; the producers still stop cleanly.
+        served = server.as_mut() => {
+            let failed = served.is_err();
+            (shutdown::finish(&state, pipeline, std::future::ready(served)).await, failed)
+        }
+    };
+    println!("{report}");
+    // Exit now: dropping the runtime could wait for blocking tasks without a bound.
+    std::process::exit(if server_failed { 1 } else { report.exit_code() });
 }
 
 // ==============================
@@ -1829,7 +1903,8 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
     let pending = state.outbox.pending_count().await;
     let retired = state.outbox.retired_count().await;
-    let ready = state.ready.load(Ordering::Acquire);
+    // A stop makes the server unready at once, even while startup is still storing the flag.
+    let ready = state.ready.load(Ordering::Acquire) && !state.stop.is_stopping();
     let healthy = ready
         && pending.as_ref().is_ok_and(|count| *count == 0)
         && sources.iter().all(|source| {
@@ -1955,11 +2030,17 @@ async fn ws_upgrade(
     if !state.shards.contains_key(&(exchange, market, symbol)) {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
-    ws.on_upgrade(move |socket| ws_handler(socket, state, exchange, market, symbol, tf, heartbeat)).into_response()
+    // Tracked before the 101 so shutdown never misses a socket mid-upgrade.
+    let guard = state.stop.track_socket();
+    ws.on_upgrade(move |socket| async move {
+        let _guard = guard;
+        ws_handler(socket, state, exchange, market, symbol, tf, heartbeat).await;
+    })
+    .into_response()
 }
 
 async fn ws_handler(
-    socket: WebSocket,
+    mut socket: WebSocket,
     state: Arc<AppState>,
     exchange: Exchange,
     market: Market,
@@ -1976,7 +2057,15 @@ async fn ws_handler(
         Tf::M30 => sh.tx_30m.subscribe(),
         Tf::H1 => sh.tx_1h.subscribe(),
     };
-    deliver_chart_frames(socket, &state, symbol, rx, heartbeat).await;
+    // Dropping the delivery future releases the socket borrow before closing.
+    let stopped = tokio::select! {
+        biased;
+        _ = state.stop.wait() => true,
+        _ = deliver_chart_frames(&mut socket, &state, symbol, rx, heartbeat) => false,
+    };
+    if stopped {
+        shutdown::close_socket(&mut socket).await;
+    }
 }
 
 /// Chart WS options parsed alongside (not inside) `Params`, so every existing
@@ -2080,10 +2169,26 @@ async fn book_upgrade(
         return (axum::http::StatusCode::BAD_REQUEST, "unsupported order-book source").into_response();
     };
     let delta = p.delta.as_deref() == Some("1");
-    ws.on_upgrade(move |socket| book_ws(socket, state, symbol, delta)).into_response()
+    let guard = state.stop.track_socket();
+    ws.on_upgrade(move |socket| async move {
+        let _guard = guard;
+        book_ws(socket, state, symbol, delta).await;
+    })
+    .into_response()
 }
 
 async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook::BookKey, delta: bool) {
+    let stopped = tokio::select! {
+        biased;
+        _ = state.stop.wait() => true,
+        _ = deliver_book_frames(&mut socket, &state, symbol, delta) => false,
+    };
+    if stopped {
+        shutdown::close_socket(&mut socket).await;
+    }
+}
+
+async fn deliver_book_frames(socket: &mut WebSocket, state: &AppState, symbol: orderbook::BookKey, delta: bool) {
     let mut sub = state.books.subscribe(symbol);
     sub.rx.mark_changed();
     // Rev last sent to THIS viewer (delta chain); per-viewer state is one u64.
@@ -2121,13 +2226,19 @@ async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook:
 // Engine
 // ==============================
 
-async fn binance_market_engine_loop(state: Arc<AppState>, market: Market) {
+async fn binance_market_engine_loop(state: Arc<AppState>, market: Market) -> Result<()> {
     let exchange = Exchange::Binance;
     let mut attempt: u32 = 0;
 
     loop {
+        if state.stop.is_stopping() {
+            return Ok(());
+        }
         let started = tokio::time::Instant::now();
         let res = run_binance_market_once(&state, market).await;
+        if state.stop.is_stopping() {
+            return shutdown::producer_result(res);
+        }
 
         if let Err(e) = &res {
             mark_market_error(&state, exchange, market, &e.to_string()).await;
@@ -2145,17 +2256,23 @@ async fn binance_market_engine_loop(state: Arc<AppState>, market: Market) {
             wait.as_secs_f64(),
             attempt
         );
-        sleep(wait).await;
+        state.stop.sleep(wait).await;
     }
 }
 
-async fn coinbase_market_engine_loop(state: Arc<AppState>, market: Market) {
+async fn coinbase_market_engine_loop(state: Arc<AppState>, market: Market) -> Result<()> {
     let exchange = Exchange::Coinbase;
     let mut attempt: u32 = 0;
 
     loop {
+        if state.stop.is_stopping() {
+            return Ok(());
+        }
         let started = tokio::time::Instant::now();
         let res = run_coinbase_market_once(&state, market).await;
+        if state.stop.is_stopping() {
+            return shutdown::producer_result(res);
+        }
 
         if let Err(e) = &res {
             mark_market_error(&state, exchange, market, &e.to_string()).await;
@@ -2173,7 +2290,7 @@ async fn coinbase_market_engine_loop(state: Arc<AppState>, market: Market) {
             wait.as_secs_f64(),
             attempt
         );
-        sleep(wait).await;
+        state.stop.sleep(wait).await;
     }
 }
 
@@ -2227,10 +2344,10 @@ fn binance_market_stream_url(market: Market) -> Result<String> {
 
 async fn run_binance_market_once(state: &AppState, market: Market) -> Result<()> {
     let url = binance_market_stream_url(market)?;
-    binance::validate_market_metadata(market).await?;
+    state.stop.interruptible(binance::validate_market_metadata(market)).await?;
     println!("[binance:{}] Connecting to: {}", market.as_str(), url);
 
-    let (ws_stream, _resp) = connect_async(&url).await?;
+    let (ws_stream, _resp) = state.stop.interruptible(connect_async(&url)).await?;
     let (write, read) = ws_stream.split();
 
     binance::run_binance_market_engine(state, market, write, read).await
@@ -2248,7 +2365,7 @@ async fn run_coinbase_market_once(state: &Arc<AppState>, market: Market) -> Resu
     };
     println!("[coinbase:{}] Connecting to: {}", market.as_str(), url);
 
-    let (ws_stream, _resp) = connect_async(url).await?;
+    let (ws_stream, _resp) = state.stop.interruptible(connect_async(url)).await?;
     let (write, read) = ws_stream.split();
 
     match market {
@@ -2745,6 +2862,7 @@ mod tests {
             })
             .collect();
         AppState {
+            stop: crate::shutdown::Shutdown::new(),
             shards: Arc::new(shards),
             outbox: Arc::new(persistence::Outbox::memory().await),
             http: market_http_client().unwrap(),

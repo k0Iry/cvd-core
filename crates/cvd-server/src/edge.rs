@@ -56,11 +56,12 @@ impl StaticPolicy {
 
 /// The page's only `?v=` token. Mixed or malformed tokens disable immutable
 /// caching instead of guessing which one is current.
+/// The source tree uses 1 to 6 digits; assembled assets use exactly 64.
 fn build_token(html: &str) -> Option<&str> {
     let mut tokens = html.split("?v=").skip(1).map(|rest| rest.split(['"', '\'', '&', '#', '<', ' ']).next().unwrap());
     let token = tokens.next()?;
     let digits = token.strip_prefix("local-wasm-")?;
-    let valid = (1..=6).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    let valid = matches!(digits.len(), 1..=6 | 64) && digits.bytes().all(|b| b.is_ascii_digit());
     (valid && tokens.all(|other| other == token)).then_some(token)
 }
 

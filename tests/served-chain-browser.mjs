@@ -256,7 +256,10 @@ try {
   check('no_page_exceptions', exceptions.length === 0, exceptions.join('\n'))
   const keyed = seen.filter(u => { try { return new URL(u).searchParams.has('key') || u.includes(LEGACY) } catch { return true } })
   check('no_legacy_key_transmitted', keyed.length === 0 && seen.some(u => u.includes('/history?')) && seen.some(u => /^wss?:.*\/ws\?/.test(u)), JSON.stringify(keyed))
-  check('fresh_local_wasm_27_urls', seen.some(u => u.includes('v=local-wasm-27')) && !seen.some(u => u.includes('local-wasm-26') || u.includes('local-wasm-25') || u.includes('local-wasm-24') || u.includes('local-wasm-23') || u.includes('local-wasm-22') || u.includes('local-wasm-21')))
+  // The assembled index names one content-derived token; every versioned request must use it.
+  const indexVersions = (await evaluate(`[...new Set([...document.documentElement.outerHTML.matchAll(/[?]v=([^"'&<> ]+)/g)].map(m => m[1]))].join(',')`))
+  const requested = seen.flatMap(u => { try { const x = new URL(u); return x.searchParams.has('v') ? [[x.pathname, x.searchParams.get('v')]] : [] } catch { return [] } })
+  check('fresh_content_version_urls', /^local-wasm-\d{64}$/.test(indexVersions) && requested.some(([p]) => p === '/js/app.js') && requested.some(([p]) => p === '/wasm-host/cvd_browser_host.wasm') && requested.every(([, v]) => v === indexVersions), JSON.stringify({ indexVersions, requested }))
   check('no_external_requests', external.length === 0, JSON.stringify(external))
   exit = checks.every(c => c.ok) ? 0 : 1
 } catch (e) { console.log('FAIL harness', e.stack); exit = 1 } finally {

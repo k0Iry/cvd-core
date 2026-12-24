@@ -380,8 +380,9 @@ async fn binance_before_with_base(
         return Ok(());
     }
     loop {
-        let rows =
-            backfill::binance_page(state, base_url, product, &mut pages, &[("fromId", next_id.to_string())]).await?;
+        let query = [("fromId", next_id.to_string())];
+        let page = backfill::binance_page(state, base_url, product, &mut pages, &query);
+        let rows = state.stop.interruptible(page).await?;
         anyhow::ensure!(!rows.is_empty(), "Binance replay not yet available; retaining cursor for retry");
         for row in rows {
             anyhow::ensure!(row.id == next_id && row.id < target, "Binance replay has a trade ID gap");
