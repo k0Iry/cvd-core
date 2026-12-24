@@ -2,7 +2,7 @@
 // Types: Exchange / Market / Symbol / Tf
 // ==============================
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Exchange {
     Binance,
     Coinbase,
@@ -25,7 +25,7 @@ impl Exchange {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Market {
     Spot,
     SpotUsdc,
@@ -90,10 +90,10 @@ impl Market {
         }
     }
 }
-fn serialize_exchange<S: serde::Serializer>(x: &Exchange, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_exchange<S: serde::Serializer>(x: &Exchange, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(x.as_str())
 }
-fn serialize_market<S: serde::Serializer>(x: &Market, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_market<S: serde::Serializer>(x: &Market, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(x.as_str())
 }
 fn serialize_symbol<S: serde::Serializer>(x: &Symbol, s: S) -> Result<S::Ok, S::Error> {

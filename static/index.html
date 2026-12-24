@@ -5,20 +5,26 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CVD</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
-
-    <link rel="stylesheet" href="/css/app.css?v=local-wasm-26">
+    <link rel="stylesheet" href="/css/app.css?v=local-wasm-27">
 
     <script type="importmap">
     {
         "imports": {
-            "lightweight-charts": "/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs",
-            "@tradingview/lwc-plugin-dual-range-histogram-series": "/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js"
+            "lightweight-charts": "/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs?v=local-wasm-27",
+            "@tradingview/lwc-plugin-dual-range-histogram-series": "/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js?v=local-wasm-27"
         }
     }
     </script>
+
+    <!-- The whole static import graph of app.js, exact URLs. Must follow the
+         import map: a module load before it can make browsers ignore the map. -->
+    <link rel="modulepreload" href="/js/app.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/js/chart.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/js/book-panel.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/js/screenshot.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/wasm-host/host-bridge.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs?v=local-wasm-27">
+    <link rel="modulepreload" href="/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js?v=local-wasm-27">
 
 </head>
 
@@ -95,7 +101,7 @@
         <button id="screenshot-dismiss" class="toolbar-btn" type="button" aria-label="Dismiss screenshot message" hidden>✕</button>
     </div>
 
-    <script type="module" src="/js/app.js?v=local-wasm-26"></script>
+    <script type="module" src="/js/app.js?v=local-wasm-27"></script>
 </body>
 
 </html>

@@ -13,6 +13,7 @@ export const DATA_CASES = [
   'hidden_update_no_chart_writes_then_resume',
   'metadata_only_change_no_recompute_no_repaint',
   'older_bar_inplace_correction_recomputes',
+  'deep_bar_correction_new_history_revision',
   'warmup_multi_page_shared_requests_quiet_source',
   'warmup_exhausted_source_truthful_coverage',
   'disable_during_warmup_releases',
@@ -174,21 +175,28 @@ export async function runDataCases(t) {
     done('partial_range_merge_preserves_outside_values'); done('older_page_own_basis_return_right')
   }
 
-  // 5. Hidden page: live update computes but no chart writes; resume paints.
+  // 5. Hidden page: the live bar is buffered with no compute and no chart write;
+  // resume computes and paints that exact bar without another tick.
   {
+    await waitFor(settled)
     await evaluate(`(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')) })()`)
     const r = `__cvd.renderers().get('cvd/cvd').seriesHandle()`
     await evaluate(`(() => { const s = ${r}; window.__writes = 0; for (const m of ['setData', 'update']) { const o = s[m].bind(s); s[m] = (...a) => { window.__writes++; return o(...a) } } })()`)
     const tm = ds().at(-1).time + STEP
     const bar = { ...makeBar(ds().length), time: tm }
+    const calls0 = await evaluate('window.__delay.calls')
     pushLive(bar)
-    await waitFor(`__cvd.page.bars.at(-1).time === ${tm}`); await waitFor(settled); await sleep(200)
+    await waitFor(`__cvd.page.bars.at(-1).time === ${tm}`); await sleep(200)
     const hiddenWrites = await evaluate('window.__writes')
-    const computedHidden = Object.is((await valuesOf('cvd/cvd'))[tm], bar.cvd_usdt)
+    const hiddenCalls = await evaluate('window.__delay.calls') - calls0
+    const buffered = await evaluate('__cvd.page.bars.at(-1).cvd_usdt')
+    const computedHidden = tm in (await valuesOf('cvd/cvd'))
     await evaluate(`(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange')) })()`)
-    await waitFor(`(() => { const p = ${r}.data().find(p => p.time === ${tm}); return p && p.value === ${bar.cvd_usdt} })()`, 10000).catch(() => {})
+    await waitFor(`(() => { const p = ${r}.data().find(p => p.time === ${tm}); return __cvd.values().get('cvd/cvd|source')?.get(${tm}) === ${bar.cvd_usdt} && p && p.value === ${bar.cvd_usdt} && ${settled} })()`, 10000).catch(() => {})
     const shown = await chartVal('cvd/cvd', tm)
-    check('hidden_update_no_chart_writes_then_resume', hiddenWrites === 0 && computedHidden && Object.is(shown, bar.cvd_usdt), JSON.stringify({ hiddenWrites, computedHidden, shown }))
+    const resumedValue = (await valuesOf('cvd/cvd'))[tm], resumeCalls = await evaluate('window.__delay.calls') - calls0 - hiddenCalls
+    check('hidden_update_no_chart_writes_then_resume', hiddenWrites === 0 && hiddenCalls === 0 && !computedHidden && Object.is(buffered, bar.cvd_usdt) &&
+      resumeCalls > 0 && Object.is(resumedValue, bar.cvd_usdt) && Object.is(shown, bar.cvd_usdt), JSON.stringify({ hiddenWrites, hiddenCalls, computedHidden, buffered, resumeCalls, resumedValue, shown }))
     done('hidden_update_no_chart_writes_then_resume')
   }
 
@@ -211,18 +219,23 @@ export async function runDataCases(t) {
   }
 
   // 5c. In-place correction of an OLDER canonical bar (same array, same length)
-  // is a real data change, never mistaken for metadata-only.
-  {
-    const old = ds().at(-5)
-    const hr0 = await evaluate('__cvd.historyRevision()')
-    pushLive({ ...old, cvd_usdt: old.cvd_usdt + 7777, ac: old.ac + 1 })
-    await waitFor(`__cvd.page.bars.find(b => b.time === ${old.time}).cvd_usdt === ${old.cvd_usdt + 7777}`)
+  // is a real data change, never mistaken for metadata-only. Within the live
+  // replace depth (newest 65 bars) it is a patch on the same history basis;
+  // deeper it starts a new history revision. Both end exact on every bar.
+  for (const [name, back, histBumps] of [['older_bar_inplace_correction_recomputes', 5, 0], ['deep_bar_correction_new_history_revision', 200, 1]]) {
+    const old = ds().at(-back), want = old.cvd_usdt + 7777
+    const fromEnd = await evaluate(`__cvd.page.bars.length - __cvd.page.bars.findIndex(b => b.time === ${old.time})`)
+    const hr0 = await evaluate('__cvd.historyRevision()'), dr0 = await evaluate('__cvd.revision()'), c0 = await evaluate('window.__delay.calls')
+    pushLive({ ...old, cvd_usdt: want, ac: old.ac + 1 })
+    await waitFor(`__cvd.page.bars.find(b => b.time === ${old.time}).cvd_usdt === ${want}`)
     await sleep(100); await waitFor(settled); await sleep(100); await waitFor(settled)
-    const v = (await valuesOf('cvd/cvd'))[old.time]
-    const { bad } = await allExact()
-    const hr = await evaluate('__cvd.historyRevision()') - hr0
-    check('older_bar_inplace_correction_recomputes', Object.is(v, old.cvd_usdt + 7777) && bad === 0 && hr >= 1, JSON.stringify({ v, bad, hr }))
-    done('older_bar_inplace_correction_recomputes')
+    const v = (await valuesOf('cvd/cvd'))[old.time], shown = await chartVal('cvd/cvd', old.time)
+    const { bad, n: total } = await allExact()
+    const hr = await evaluate('__cvd.historyRevision()') - hr0, dr = await evaluate('__cvd.revision()') - dr0, calls = await evaluate('window.__delay.calls') - c0
+    const r = { fromEnd, v, shown, want, bad, total, hr, dr, calls }
+    console.log('WITNESS', name, JSON.stringify(r))
+    check(name, fromEnd === back && Object.is(v, want) && Object.is(shown, want) && bad === 0 && hr === histBumps && dr >= 1 && calls > 0, JSON.stringify(r))
+    done(name)
   }
 
   // 6–8. Warm-up through the ONE shared history path on a quiet source.
@@ -308,11 +321,23 @@ export async function runDataCases(t) {
     if (!(await evaluate(`__cvd.records().has('flow')`))) { n = await importFile(FILES.flow); check('data_flow_imported', n.kind === 'ok', JSON.stringify(n)) }
     for (const id of ['cvd', 'flow']) if (!(await evaluate(`__cvd.records().get('${id}').enabled`))) await toggle(id)
     await waitFor(`(__cvd.values().get('cvd/cvd|source')?.size ?? 0) > 0 && (__cvd.values().get('flow/delta|source')?.size ?? 0) > 0 && ${settled}`, 30000)
+    // The first page is only the newest 1600 rows: page the rest in through the
+    // app's own older-history path, then append the final row live.
+    const firstPage = await evaluate('__cvd.page.bars.length'), hp0 = control.history.length
+    for (let i = 0; i < 10 && !(await evaluate('__cvd.page.reachedStart')); i++) {
+      await sleep(350)   // fetch cooldown
+      await evaluate('__cvd.loadMoreBefore()'); await waitFor(`!__cvd.page.loadingOlder && ${settled}`, 30000)
+    }
+    const paged = { firstPage, loaded: await evaluate('__cvd.page.bars.length'), requests: control.history.slice(hp0).filter(q => /before=/.test(q)).length }
+    paged.prepended = paged.loaded - firstPage
     pushLive(producerFixture.at(-1))   // producer-serialized live append
     const lt = producerFixture.at(-1).time
     await waitFor(`__cvd.page.bars.at(-1).time === ${lt} && ${settled}`)
     await sleep(150); await waitFor(settled)
     const byT = new Map(producerFixture.map(b => [b.time, b]))
+    const times = await evaluate('__cvd.page.bars.map(b => b.time)')
+    const covered = paged.prepended > 0 && paged.requests > 0 && paged.loaded === producerFixture.length - 1 &&
+      times.length === producerFixture.length && producerFixture.every((b, i) => b.time === times[i])
     const cvd = await valuesOf('cvd/cvd'), delta = await valuesOf('flow/delta'), total = await valuesOf('flow/total'), bs = await valuesOf('flow/buy_sell')
     let badCvd = 0, badDelta = 0, badTotal = 0, badBs = 0, zeros = 0, nBs = 0
     for (const [tm, b] of byT) {
@@ -345,9 +370,9 @@ export async function runDataCases(t) {
       const av = await valuesOf('cvd/cvd', 'aggregate'); let bad = 0; for (const [tm, b] of byT) if (!Object.is(av[tm], b.ac)) bad++
       agg = { bad }; await evaluate(`__cvd.setMode('source')`); await waitFor(settled)
     }
-    const r = { rows: byT.size, badCvd, badDelta, badTotal, badBs, nBs, zeros, lwc, readout, roFmt, agg }
+    const r = { rows: byT.size, paged, covered, badCvd, badDelta, badTotal, badBs, nBs, zeros, lwc, readout, roFmt, agg }
     console.log('WITNESS producer_serialized_fixture_through_app', JSON.stringify(r))
-    check('producer_serialized_fixture_through_app', badCvd === 0 && badDelta === 0 && badTotal === 0 && badBs === 0 && nBs === byT.size && zeros === 26 && visible && roFmt.cvd && readout.includes(roFmt.cvd) && roFmt.total && readout.includes(roFmt.total) && (agg === 'unsupported' || agg.bad === 0), JSON.stringify(r))
+    check('producer_serialized_fixture_through_app', covered && badCvd === 0 && badDelta === 0 && badTotal === 0 && badBs === 0 && nBs === byT.size && zeros === 26 && visible && roFmt.cvd && readout.includes(roFmt.cvd) && roFmt.total && readout.includes(roFmt.total) && (agg === 'unsupported' || agg.bad === 0), JSON.stringify(r))
     done('producer_serialized_fixture_through_app')
   }
 

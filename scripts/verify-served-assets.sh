@@ -7,6 +7,8 @@
 #    no duplicates, sha256 = 64 lowercase hex, bytes = positive integer);
 #  - each served wasm has wasm magic, the exact byte length and sha256;
 #  - host-bridge.js and plugin-worker.js return 200 with a JavaScript MIME.
+#  - at the page's own ?v= token, app.js is immutable and gzip and both wasm are
+#    immutable and not encoded; the page, unversioned and stale URLs revalidate.
 set -uo pipefail
 BASE=${1:?usage: verify-served-assets.sh <base-url>}
 BASE=${BASE%/}
@@ -56,4 +58,23 @@ for f in host-bridge.js plugin-worker.js; do
   case "$mime" in text/javascript|application/javascript) ;; *) fail "$f Content-Type '$ct' is not JavaScript";; esac
   echo "ok $f $ct"
 done
+
+head_of() { curl -sS --max-time 20 -o /dev/null -D - -H "Accept-Encoding: gzip" "$BASE$1" | tr -d "\r" | tr "A-Z" "a-z"; }
+expect() { grep -qx "$3" <<< "$2" || fail "$1 lacks header '$3'"; }
+V=$(curl -sS --max-time 20 "$BASE/" | sed -n 's/.*app\.js?v=\([a-z0-9-]*\).*/\1/p' | sort -u)
+[[ "$V" =~ ^local-wasm-[0-9]+$ ]] || fail "page has no single app.js cache token: '$V'"
+h=$(head_of "/js/app.js?v=$V") || fail "fetch app.js headers"
+for want in "cache-control: public, max-age=31536000, immutable" "content-encoding: gzip" "vary: accept-encoding" "x-content-type-options: nosniff"; do
+  expect "app.js?v=$V" "$h" "$want"
+done
+for f in cvd_browser_host.wasm cvd_browser_coordinator.wasm; do
+  h=$(head_of "/wasm-host/$f?v=$V") || fail "fetch $f headers"
+  expect "$f?v=$V" "$h" "cache-control: public, max-age=31536000, immutable"
+  grep -q "^content-encoding:" <<< "$h" && fail "$f is encoded"
+done
+for p in / /js/app.js "/js/app.js?v=local-wasm-0" /wasm-host/cvd_browser_host.wasm "/wasm-host/cvd_browser_host.wasm?v=local-wasm-0"; do
+  h=$(head_of "$p") || fail "fetch $p headers"
+  expect "$p" "$h" "cache-control: no-cache"
+done
+echo "ok cache policy, current token $V"
 echo "PASS served-assets $BASE"

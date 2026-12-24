@@ -184,8 +184,9 @@ pub struct Coordinator {
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<String, Session>,
     next_revision: u64,
-    /// Oldest bar time inserted strictly inside the committed session span by
-    /// the last `plan_live_checked` ("rewrite" reinit); taken by the scheduler.
+    /// Oldest bar time the last `plan_live_checked` could not express on the
+    /// session ("rewrite" reinit: inserted inside its span, or touched without
+    /// its available context); taken by the scheduler.
     inserted: Option<i64>,
     /// Rust-owned plugin scheduling/result authority (see `sched`).
     sched: sched::Scheduler,
@@ -205,7 +206,8 @@ impl Coordinator {
     pub fn has_session(&self, plugin: &str) -> bool { self.sessions.contains_key(plugin) }
 
     /// Plan the next live step for `plugin` from the cache tail. `tail` must
-    /// be the newest canonical bars (oldest first), at least the SDK window cap.
+    /// be the newest canonical bars (oldest first), at least the SDK window cap
+    /// plus one when the cache holds more (tells a cut window from the start).
     pub fn plan_live(&mut self, plugin: &str, scope_key: &str, scope: &Scope, context: usize, tail: &[Value]) -> Result<LivePlan, CoordError> {
         self.plan_live_checked(plugin, scope_key, scope, context, tail, &[])
     }
@@ -292,6 +294,18 @@ impl Coordinator {
             match slot_of.get(t) { Some(&i) => w[i] = nb, None => w.push(nb) }
         }
         if w.len() > cap { w.drain(..w.len() - cap); }
+        // The session must offer the first touched bar the context the cache
+        // holds. Shorter: it began before older bars or an invalid bucket
+        // arrived, or the bar lies in a full window's warm-up prefix. Longer: it
+        // still holds an oldest bar the cache dropped as invalid. Reinit; the
+        // scheduler recomputes from that bar on through History.
+        let first = touched.iter().copied().min().expect("ops touch a bar");
+        let dropped = w[0].time < window[0].time;
+        let deeper = window[0].time < w[0].time || (start > 0 && newest_invalid.is_none());
+        if dropped || (deeper && w.partition_point(|b| b.time < first) < context) {
+            self.inserted = Some(first);
+            return self.init(plugin, scope_key, scope, window, "rewrite");
+        }
         next.window = w;
         let body = serde_json::json!({ "revision": s.revision, "seq": next.seq, "ops": ops }).to_string();
         let plan = LivePlan { op: OP_LIVE_UPDATE, body, seq: next.seq, session_revision: s.revision, reason: "delta", touched };

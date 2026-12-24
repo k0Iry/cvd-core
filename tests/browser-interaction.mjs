@@ -75,10 +75,12 @@ let dataset = []
 function resetDataset() { dataset = Array.from({ length: TOTAL }, (_, i) => makeBar(i)) }
 globalThis.__dataset = () => dataset
 // assetFault: test-only fault on ONE served static asset (indicator_menu reload
-// controls): { path, delayMs } delays it, { path, status } fails it.
+// controls): { path, delayMs } delays it, { path, status } fails it, { path, hold }
+// keeps it pending until the promise settles. `path` may be a list.
+// assets: URLs of all served static files except the page itself.
 // health: selected-source status fixture (source_status scenario); null => 404.
 // { rows: () => [...], status?: 503, delayNextMs?: n } ; healthLog records every GET /health.
-const control = { tfGrid: false, beforeDelayMs: 0, requests: [], wsUpgrades: 0, assetFault: null, livePushes: 0, health: null, healthLog: [], metaSymbols: ['BTC'], holdInitial: null, ethScale: false }
+const control = { assets: [], tfGrid: false, beforeDelayMs: 0, requests: [], wsUpgrades: 0, assetFault: null, livePushes: 0, health: null, healthLog: [], metaSymbols: ['BTC'], holdInitial: null, ethScale: false }
 
 // ------------------------------------------------------------ real indicators
 const ORACLE_WASM = (process.env.CVD_LOCAL_WASM || '').split(',').filter(Boolean)
@@ -225,7 +227,7 @@ function pushLive(bar) {
     for (const socket of sockets) wsSend(socket, JSON.stringify({ series: 'spot-v1', action: 'append', rev, bar }))
 }
 
-const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8').replace(/<link[^>]*fonts\.(googleapis|gstatic)[^>]*>/g, '')
+const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
 const appSource = loadApp()
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
@@ -263,7 +265,9 @@ const server = http.createServer(async (req, res) => {
         return
     }
     const fault = control.assetFault
-    if (fault && url.pathname === fault.path) {
+    if (url.pathname !== '/' && url.pathname !== '/favicon.ico') control.assets.push(req.url)
+    if (fault && [].concat(fault.path).includes(url.pathname)) {
+        if (fault.hold) await fault.hold
         if (fault.status) { res.writeHead(fault.status); res.end(); return }
         if (fault.delayMs) await new Promise(r => setTimeout(r, fault.delayMs))
     }
@@ -359,7 +363,7 @@ async function wheel(deltaY, count, stepMs = 16) {
 const LOCAL_WASM = (process.env.CVD_LOCAL_WASM || '').split(',').filter(Boolean)
 if (!LOCAL_WASM.length) throw new Error('CVD_LOCAL_WASM is required (comma-separated public cvd/flow .wasm paths)')
 async function ensureLocalPlugins() {
-    await waitFor(`!!__cvd.localHost && !!__cvd.localHost()`)
+    await waitFor(`!!__cvd.localCompute()`) // set together with the restored records and the menu
     const ids = runners.map(r => r.descriptor.id)
     if (!(await evaluate(`${JSON.stringify(ids)}.every(id => __cvd.localRecords().has(id))`))) {
         const { root } = await call('DOM.getDocument', { depth: -1 })
@@ -453,11 +457,13 @@ async function openFresh() {
     paneBox = await evaluate(`(() => { const r = __cvd.elements.chartEl.getBoundingClientRect(); const h = __cvd.chart.panes()[0].getHeight(); return { x: r.left, y: r.top, width: r.width - 70, height: h } })()`)
 }
 // Bounded semantic settlement: no history in flight, compute idle, cache stable.
+// After a navigation live/bars can precede localCompute: absent counts as BUSY,
+// so settlement still requires a published, idle compute (or fails at 30 s).
 async function quiet(ms = 1500) {
     let last = -1, stableSince = Date.now()
     const deadline = Date.now() + 30000
     while (Date.now() < deadline) {
-        const s = await evaluate(`({ n: __cvd.page.bars.length, busy: __cvd.page.loadingOlder || __cvd.page.loadingNewer || !__cvd.localCompute().idle() })`)
+        const s = await evaluate(`({ n: __cvd.page.bars.length, busy: __cvd.page.loadingOlder || __cvd.page.loadingNewer || !__cvd.localCompute()?.idle() })`)
         if (s.busy || s.n !== last) { last = s.n; stableSince = Date.now() }
         else if (Date.now() - stableSince > ms) { await evaluate('__cvd.settle()'); return }
         await sleep(50)
@@ -892,6 +898,103 @@ const scenarios = {
             coverage: m.coverageMisses === 0,
             tail_rendered: tail.at(-1).time === expect.time && tail.at(-1).close === expect.price_close + 1,
         } }
+    },
+    // Startup: market data must not wait for the trusted WASM or the restore.
+    // Both runtime modules are HELD (as good as hung) while candles, a live
+    // append, the Agg toggle and a screenshot are exercised, then released:
+    // the persisted plugins must fill from the bars already on the page.
+    async startup_wasm_delayed() {
+        const ids = runners.map(r => r.descriptor.id)
+        await evaluate(`sessionStorage.setItem('cvd_keep_prefs', '1')`)
+        const mode = await evaluate(`(() => { const s = document.querySelector('#pane-labels select'); if (!s) return null; s.value = s.options[s.options.length - 1].value; s.dispatchEvent(new Event('change')); return s.value })()`)
+        const other = await evaluate(`(() => { const s = document.querySelector('#pane-labels select'); return s.options[0].value })()`)
+        // Trusted runtime ops per Worker post, and intercepted screenshot downloads.
+        const probe = await call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+            const ops = globalThis.__ops = []; const real = Worker.prototype.postMessage
+            Worker.prototype.postMessage = function (m, ...a) { if (m?.op) ops.push(m.op); return real.call(this, m, ...a) }
+            globalThis.__downloads = []; HTMLAnchorElement.prototype.click = function () { __downloads.push([this.download, this.href.slice(0, 22), this.href.length]) } })()` })
+        let release; const hold = new Promise(r => { release = r })
+        control.assetFault = { path: ['/wasm-host/cvd_browser_coordinator.wasm', '/wasm-host/cvd_browser_host.wasm'], hold }
+        control.assets.length = 0; control.requests.length = 0
+        const ws0 = control.wsUpgrades, live = { ...makeBar(TOTAL + 1), time: dataset.at(-1).time + STEP }
+        const candleTail = `__cvd.seriesData()[0].data.at(-1)?.time`
+        const requests = () => ({ initial: control.requests.filter(r => !r.before && !r.after).length, older: control.requests.filter(r => r.before).length, all: control.requests.length, ws: control.wsUpgrades - ws0 })
+        let x
+        try {
+            await call('Page.reload', {})
+            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+            pushLive(live)
+            await waitFor(`${candleTail} === ${live.time}`)
+            await evaluate(`(() => { const a = __cvd.elements.aggToggle; a.click(); document.getElementById('screenshot-btn').click() })()`)
+            await frames(4)
+            const before = await evaluate(`({ compute: __cvd.localCompute(), records: __cvd.localRecords().size, bars: __cvd.page.bars.length, candles: __cvd.seriesData()[0].data.length,
+                badge: document.getElementById('plugin-state').textContent, trigger: !!document.querySelector('.plugin-menu-trigger'), range: __cvd.range(), downloads: __downloads, agg: __cvd.elements.aggToggle.checked, ops: __ops.length, title: document.title })`)
+            const reqBefore = requests()
+            const wasmHeld = control.assets.filter(u => u.includes('.wasm'))
+            release()
+            let filled = true
+            try { await waitFor(`!!__cvd.localCompute() && __cvd.localCompute().idle() && ${JSON.stringify(ids)}.every(id => __cvd.pluginSeries(id).some(s => s.visible && s.points > 0))`, 20000) } catch { filled = false }
+            await evaluate('__cvd.settle()'); await frames(4)
+            const reqAfter = requests()
+            const after = await evaluate(`({ range: __cvd.range(), panes: __cvd.chart.panes().length, select: document.querySelector('#pane-labels select')?.value,
+                active: __cvd.seriesHandle(${JSON.stringify(mode)}).options().visible, inactive: __cvd.seriesHandle(${JSON.stringify(other)}).options().visible,
+                badge: document.getElementById('plugin-state').textContent, trigger: document.querySelector('.plugin-menu-trigger')?.textContent, ops: __ops.slice(), faults: __cvd.faults(),
+                cvd: __cvd.seriesHandle('cvd/cvd').data().filter(p => p.value !== undefined).map(p => [p.time, p.value]), bars: __cvd.page.bars.map(b => [b.time, b.ac]) })`)
+            // The restored session is live: the next tick reaches the plugin series.
+            const next = { ...makeBar(TOTAL + 2), time: live.time + STEP }
+            pushLive(next)
+            let ticks = true
+            try { await waitFor(`__cvd.seriesHandle('cvd/cvd').data().at(-1)?.time === ${next.time}`) } catch { ticks = false }
+            x = { mode, other, before, after, filled, ticks, reqBefore, reqAfter, wasmHeld, assets: control.assets.slice() }
+        } finally {
+            release(); control.assetFault = null
+            await evaluate(`sessionStorage.removeItem('cvd_keep_prefs')`).catch(() => {})
+            await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: probe.identifier })
+        }
+        const byTime = new Map(x.after.bars)
+        const checks = {
+            live_before_runtime: x.before.compute === null && x.before.records === 0 && x.before.ops === 0 && x.before.bars > 1000 && x.before.candles === x.before.bars && /· live$/.test(x.before.title),
+            loading_is_reported: x.before.badge === 'Indicators loading…' && x.before.trigger === false,
+            screenshot_before_runtime: x.before.downloads.length === 1 && x.before.downloads[0][1] === 'data:image/png;base64,' && x.before.downloads[0][2] > 10000,
+            restored_filled: x.filled && Object.keys(x.after.faults).length === 0 && x.after.badge === '' && x.after.trigger?.includes(`· ${ids.length}`),
+            // Aggregate was switched on before the runtime existed.
+            restored_values_cover_all_bars: x.before.agg === true && x.after.cvd.length === x.after.bars.length && x.after.cvd.every(([t, v]) => near(v, byTime.get(t))) && x.after.cvd.at(-1)[0] === live.time,
+            one_history_per_plugin: x.after.ops.filter(op => op === 1).length === ids.length,
+            panes_and_saved_mode: x.after.panes === EXPECTED_PANES && x.after.select === x.mode && x.mode !== x.other && x.after.active === true && x.after.inactive === false,
+            viewport_kept: Math.abs(x.before.range.from - x.after.range.from) < 1 && Math.abs(x.before.range.to - x.after.range.to) < 1,
+            no_refetch: x.reqBefore.initial === 1 && x.reqBefore.ws === 1 && x.reqBefore.older === 0 && x.reqAfter.all === x.reqBefore.all && x.reqAfter.ws === 1,
+            live_after_restore: x.ticks,
+            both_runtime_modules_requested_together: x.wasmHeld.length === 2,
+            // Each static URL is fetched once (the preloads are used) and versioned.
+            static_urls_versioned_once: x.assets.length >= 11 && new Set(x.assets).size === x.assets.length - (x.assets.filter(u => u.includes('plugin-worker.js')).length - 1) && x.assets.every(u => /\?v=local-wasm-\d+$/.test(u)) && new Set(x.assets.map(u => u.split('?')[1])).size === 1,
+        }
+        delete x.after.cvd; delete x.after.bars
+        return { m: { calls: {}, requests: [], setBarsMs: [], longTasks: [], frames: [], coverageMisses: null, wallMs: null, input: {}, extra: x }, checks }
+    },
+    async startup_wasm_failed() {
+        // Each runtime module missing in turn: price stays live, the failure is
+        // named, the saved packages survive and the next healthy load restores them.
+        const ids = runners.map(r => r.descriptor.id)
+        const x = {}, checks = {}
+        for (const name of ['coordinator', 'host']) {
+            control.assetFault = { path: `/wasm-host/cvd_browser_${name}.wasm`, status: 503 }
+            control.requests.length = 0
+            await call('Page.reload', {})
+            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live' && /issue/.test(document.getElementById('plugin-state').textContent)`)
+            const live = { ...makeBar(dataset.length), time: dataset.at(-1).time + STEP }
+            pushLive(live)
+            let ticked = true
+            try { await waitFor(`__cvd.seriesData()[0].data.at(-1)?.time === ${live.time}`) } catch { ticked = false }
+            x[name] = { ticked, title: await evaluate(`document.getElementById('plugin-state').title`), trigger: await evaluate(`!!document.querySelector('.plugin-menu-trigger')`), initial: control.requests.filter(r => !r.before && !r.after).length }
+            checks[`${name}_failure_keeps_price_live`] = ticked && x[name].initial === 1
+            checks[`${name}_failure_reported`] = /Indicators unavailable: local plugin host unavailable/.test(x[name].title) && x[name].trigger
+        }
+        control.assetFault = null
+        await call('Page.reload', {})
+        let restored = true
+        try { await waitFor(`!!globalThis.__cvd && !!__cvd.localCompute() && __cvd.localCompute().idle() && ${JSON.stringify(ids)}.every(id => __cvd.localRecords().get(id)?.enabled && __cvd.pluginSeries(id).some(s => s.visible && s.points > 0))`, 20000) } catch { restored = false }
+        checks.packages_survive_and_restore = restored
+        return { m: { calls: {}, requests: [], setBarsMs: [], longTasks: [], frames: [], coverageMisses: null, wallMs: null, input: {}, extra: x }, checks }
     },
     // Page-lifecycle regressions (audit P). SYNTHETIC visibility injection
     // (__cvd.setHidden / overridden document.hidden) in headless Chromium: this
@@ -1469,7 +1572,7 @@ const scenarios = {
         const reloadKeepingPrefs = async assetFault => {
             control.assetFault = assetFault
             await call('Page.reload', {})
-            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live' && !!__cvd.localCompute()`)
             await frames(4)
             const early = await seriesNow()
             const pushes0 = control.livePushes, reqs0 = control.requests.length

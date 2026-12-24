@@ -305,19 +305,25 @@ try {
         Worker.prototype.postMessage = function (...a) { p.n++; return Worker.prototype.__realPost.apply(this, a) }
         const h = ${H}, real = h.compute; globalThis.__armHide = true
         h.compute = function (inst, ...a) { const r = real.call(this, inst, ...a)
-          if (inst >= 2 ** 29 && globalThis.__armHide) { globalThis.__armHide = false; globalThis.__busyAtHide = ${bookBusy}; ${setHid(true)} }
+          if (inst >= 2 ** 29 && globalThis.__armHide) { globalThis.__armHide = false; globalThis.__busyAtHide = ${bookBusy}; ${setHid(true)}
+            const s = ${B}.state(); globalThis.__bookAtHide = { frames: s.counters.frames, hidden: s.counters.hidden, seq: s.seq } }
           return r }
         return true })()`)
       const sockets0 = sockets.filter(u => u.includes('/book')).length, c0 = (await mailbox({ op: 'state' })).connects.BTCUSDT
       const step = async () => { await mailbox({ op: 'event', sym: 'BTCUSDT', U: btcU + 1, u: btcU + 1, pu: btcU, b: [], a: [] }); btcU++ }
       for (let i = 0; i < 50 && !(await evaluate('document.hidden')); i++) { await step(); await sleep(100) }
-      const atHide = await evaluate(`({ hidden: document.hidden, busyAtHide: globalThis.__busyAtHide, busy: ${bookBusy}, workers: ${bookWorkers}, posts: __wpm.n })`)
+      const atHide = await evaluate(`({ hidden: document.hidden, busyAtHide: globalThis.__busyAtHide, busy: ${bookBusy}, workers: ${bookWorkers}, posts: __wpm.n, book: globalThis.__bookAtHide })`)
       check('lifecycle_book_hidden_with_compute_in_flight', atHide.hidden === true && atHide.busyAtHide === true, JSON.stringify(atHide))
       check('lifecycle_book_inflight_worker_terminated_on_hide', atHide.busy === false && atHide.workers === 0, JSON.stringify(atHide))
       // Away > 5000 ms compute deadline while the feed keeps ticking.
       for (let i = 0; i < 10; i++) { await step(); await sleep(600) }
       const hid = await evaluate(`({ posts: __wpm.n, workers: ${bookWorkers}, bs: ${B}.state(), bars: ${L}.compute().suspended() })`)
-      check('lifecycle_book_no_worker_work_hidden', hid.posts === atHide.posts && hid.workers === 0 && hid.bs.seq === btcU, JSON.stringify({ a: atHide.posts, h: hid.posts, w: hid.workers, seq: hid.bs.seq, btcU }))
+      // Hidden frames arrive (counters.hidden) but only the latest raw text is
+      // buffered: none is parsed/admitted (counters.frames), so the seq stays at
+      // the pre-hide one or expires to null; btcU is admitted only on return.
+      const hc = hid.bs.counters
+      check('lifecycle_book_no_worker_work_hidden', hid.posts === atHide.posts && hid.workers === 0 && hc.hidden > atHide.book?.hidden && hc.frames === atHide.book?.frames
+        && [null, atHide.book?.seq].includes(hid.bs.seq) && hid.bs.seq !== btcU && hid.bs.plugins[0].seq !== btcU, JSON.stringify({ a: atHide.posts, h: hid.posts, w: hid.workers, atHide: atHide.book, hidden: hc.hidden, frames: hc.frames, seq: hid.bs.seq, pseq: hid.bs.plugins[0].seq, btcU }))
       check('lifecycle_book_no_fault_hidden', hid.bs.plugins[0].fault === null && hid.bars === true, JSON.stringify(hid.bs.plugins[0]))
       // Return on a now-quiet source: latest frame recomputed without a new tick.
       await evaluate(setHid(false))

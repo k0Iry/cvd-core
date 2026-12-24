@@ -72,7 +72,8 @@ for _ in $(seq 1 3000); do [ -s "$M/port" ] && break; owned_alive "$SP" || fail 
 PORT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["port"])' "$M/port")
 echo "== stage served bytes (port $PORT)"
 bash scripts/verify-served-assets.sh "http://127.0.0.1:$PORT" > "$OUT/served-assets.log" 2>&1 || fail "served trusted assets"
-V=$(sed -n 's/.*app\.js?v=\([a-z0-9-]*\).*/\1/p' "$S/static/index.html")
+V=$(sed -n 's/.*app\.js?v=\([a-z0-9-]*\).*/\1/p' "$S/static/index.html" | sort -u)
+[[ "$V" =~ ^local-wasm-[0-9]+$ ]] || fail "page has no single app.js cache token: '$V'"
 for f in index.html "css/app.css?v=$V" "js/app.js?v=$V" "js/book-panel.js?v=$V" "js/screenshot.js?v=$V" "wasm-host/host-bridge.js?v=$V"; do
   curl -sS --max-time 20 -o "$S/served.tmp" "http://127.0.0.1:$PORT/${f#index.html}" || fail "fetch $f"
   cmp -s "$S/served.tmp" "$S/static/${f%%\?*}" || fail "served bytes differ: $f"

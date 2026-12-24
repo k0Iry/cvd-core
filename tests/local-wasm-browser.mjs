@@ -105,7 +105,7 @@ function dropSockets() { for (const s of sockets) s.destroy(); sockets.clear() }
 function releaseHeld() { const h = control.held ?? []; control.held = []; for (const x of h) x.send(); return h.map(x => x.search) }
 const BRIDGE = `\nwindow.__cvd = { page, renderers: () => renderers, chart, loadMoreBefore, values: () => localValues, compute: () => localCompute, host: () => localHost, records: () => localRecords, notice: () => importNotice, revision: () => dataRevision, historyRevision: () => historyRevision, noteDataChanged, olderPages: () => localOlderPages, coverage: () => localCoverage, registryFromRecords, renderIndicatorMenu, pluginState: () => pluginStateEl && pluginStateEl.title, fmtReadout: (key, v) => { const o = registry.panes.flatMap(p => p.outputs).find(o => o.key === key); return o ? readoutText(o, v) : null }, setMode: m => { aggToggle.checked = m === 'aggregate'; aggToggle.onchange() }, db: () => localDb, toggleReceipts: () => (typeof toggleReceipts === 'undefined' ? null : toggleReceipts), poison: () => [...invalidPoison.keys()], epoch: () => producerEpoch, fetchSkip: (l, b, a) => fetchHistorySkippingInvalid(l, b, a), validAuth: t => validAuth.get(t) ?? null, refresh: (ids, sc, touched) => refreshPluginOutputs(ids, sc, touched), window: () => renderedWindow.bars }\n`
 const appSource = fs.readFileSync(process.env.CVD_APP_OVERRIDE || path.join(SRC, 'js/app.js'), 'utf8').replace(/\ninit\(\)\s*$/, BRIDGE + '\ninit()\n')
-const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8').replace(/<link[^>]*fonts\.(googleapis|gstatic)[^>]*>/g, '')
+const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   if (req.method !== 'GET' && req.method !== 'HEAD') control.uploads.push(`${req.method} ${url.pathname}`)
@@ -218,7 +218,7 @@ try {
   })
   await call('Network.enable'); await call('Runtime.enable'); await call('DOM.enable'); await call('Page.enable')
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-  const open = async () => { await call('Page.navigate', { url: `http://127.0.0.1:${PORT}/` }); await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && !!__cvd.host()`) }
+  const open = async () => { await call('Page.navigate', { url: `http://127.0.0.1:${PORT}/` }); await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && !!__cvd.host() && !!window.__cvdLocal`) } // bars render before the plugin restore
   await open()
   if (process.env.CVD_LOCAL_SUITE === 'p2') {
     const { runP2Cases } = await import('./local-p2-cases.inc.mjs')
@@ -407,15 +407,24 @@ try {
   check('tab_enters_popup', await evaluate(`document.getElementById('plugin-menu').contains(document.activeElement)`))
   await key('Escape', 'Escape', 27)
 
-  // 10. Hidden/resume: no chart writes needed while hidden, values intact on resume.
+  // 10. Hidden/resume: the bar is buffered while hidden with no compute and no
+  // chart write; resume computes and paints that exact bar without another tick.
   await call('Emulation.setFocusEmulationEnabled', { enabled: false })
+  await waitFor(settled)
   await evaluate(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange'))`)
-  pushLive({ ...makeBar(TOTAL + 1), time: liveT + 2 * STEP })
-  await waitFor(`__cvd.values().get('cvd/cvd|source')?.has(${liveT + 2 * STEP}) && ${settled}`)
+  const hiddenT = liveT + 2 * STEP, hiddenBar = { ...makeBar(TOTAL + 1), time: hiddenT }
+  await evaluate(`(() => { const h = __cvd.host(), s = __cvd.renderers().get('cvd/cvd').seriesHandle(); window.__hid = { computes: 0, writes: 0 }
+    const c = h.compute.bind(h); h.compute = (...a) => { window.__hid.computes++; return c(...a) }
+    for (const m of ['setData', 'update']) { const o = s[m].bind(s); s[m] = (...a) => { window.__hid.writes++; return o(...a) } } })()`)
+  pushLive(hiddenBar)
+  await waitFor(`__cvd.page.bars.at(-1)?.time === ${hiddenT}`); await sleep(200)
+  const hid = await evaluate(`({ ...window.__hid, buffered: __cvd.page.bars.at(-1).cvd_usdt, computed: !!__cvd.values().get('cvd/cvd|source')?.has(${hiddenT}) })`)
   await evaluate(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange'))`)
-  await sleep(300)
+  await waitFor(`(() => { const p = __cvd.renderers().get('cvd/cvd').seriesHandle().data().at(-1); return __cvd.values().get('cvd/cvd|source')?.get(${hiddenT}) === ${hiddenBar.cvd_usdt} && p?.time === ${hiddenT} && p.value === ${hiddenBar.cvd_usdt} && ${settled} })()`, 10000).catch(() => {})
   const tail = await evaluate(`__cvd.renderers().get('cvd/cvd').seriesHandle().data().at(-1)`)
-  check('hidden_compute_then_resume_paint', tail && tail.time === liveT + 2 * STEP && Object.is(tail.value, dataset.at(-1).cvd_usdt), JSON.stringify(tail))
+  const resumed = { value: (await valuesOf('cvd/cvd'))[hiddenT], computes: await evaluate('window.__hid.computes') }
+  check('hidden_compute_then_resume_paint', Object.is(hid.buffered, hiddenBar.cvd_usdt) && hid.computes === 0 && hid.writes === 0 && !hid.computed &&
+    resumed.computes > 0 && Object.is(resumed.value, hiddenBar.cvd_usdt) && tail && tail.time === hiddenT && Object.is(tail.value, hiddenBar.cvd_usdt), JSON.stringify({ hid, resumed, tail }))
 
   // 11. Reload persistence: rows, enable intent, params survive; computes again.
   await open()

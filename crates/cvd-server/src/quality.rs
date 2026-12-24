@@ -1,7 +1,6 @@
 //! Observations of aggregate participation, never completeness attestations.
 use crate::{get_market_symbol_pairs, models::Bar, AppState, Exchange, Market, MarketCategory, Symbol};
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -34,8 +33,11 @@ pub enum Coverage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceQuality {
-    pub exchange: String,
-    pub market: String,
+    // Typed ids (no per-bar heap); served as the same storage strings.
+    #[serde(serialize_with = "crate::types::serialize_exchange")]
+    pub exchange: Exchange,
+    #[serde(serialize_with = "crate::types::serialize_market")]
+    pub market: Market,
     pub bar_time: Option<i64>,
     pub contribution: Contribution,
     pub recovery: SourceState,
@@ -60,20 +62,25 @@ impl BarQuality {
         observations: Vec<(Exchange, Market, Option<i64>)>,
         observed_at_ms: i64,
     ) -> Self {
-        let mut entries = BTreeMap::new();
+        let mut entries: Vec<(Exchange, Market, Option<i64>)> = Vec::new();
         for exchange in Exchange::ALL {
             for (market, s) in get_market_symbol_pairs(exchange) {
                 if s == symbol && category.matches_market(market) {
-                    entries.insert((exchange.as_str().to_string(), market.as_str().to_string()), None);
+                    entries.push((exchange, market, None));
                 }
             }
         }
         for (exchange, market, time) in observations {
-            entries.insert((exchange.as_str().to_string(), market.as_str().to_string()), time);
+            match entries.iter_mut().find(|entry| (entry.0, entry.1) == (exchange, market)) {
+                Some(entry) => entry.2 = time,
+                None => entries.push((exchange, market, time)),
+            }
         }
+        // Wire order is by storage string, not by enum declaration.
+        entries.sort_unstable_by_key(|&(exchange, market, _)| (exchange.as_str(), market.as_str()));
         let sources: Vec<_> = entries
             .into_iter()
-            .map(|((exchange, market), time)| SourceQuality {
+            .map(|(exchange, market, time)| SourceQuality {
                 exchange,
                 market,
                 bar_time: time,
@@ -105,14 +112,7 @@ pub async fn enrich_delivery(state: &AppState, symbol: Symbol, bar: &mut Bar) {
         return;
     };
     for source in &mut quality.sources {
-        let Some(exchange) = Exchange::from_str(&source.exchange) else {
-            continue;
-        };
-        let market = Market::from_str(&source.market);
-        if market.as_str() != source.market {
-            continue;
-        }
-        let Some(shard) = state.shards.get(&(exchange, market, symbol)) else {
+        let Some(shard) = state.shards.get(&(source.exchange, source.market, symbol)) else {
             continue;
         };
         source.recovery = shard

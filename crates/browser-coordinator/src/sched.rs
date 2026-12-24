@@ -34,8 +34,10 @@ const RELOAD_CODES: [&str; 5] = ["superseded", "stale", "replaced", "disabled", 
 const NONFATAL_LIVE: [&str; 3] = ["sequence_gap", "stale_revision", "invalid_input"];
 /// Attempts per (scope, data revision) before a live basis is `stalled`.
 const MAX_LIVE_RETRIES: u32 = 2;
-/// Bars kept per compute token for the stale-presentation diff.
-const SNAP: usize = 64;
+/// Bars kept per compute token for the stale-presentation diff: as deep as the
+/// page patches corrections in place (app.js `LIVE_REPLACE_DEPTH`), else a
+/// corrected bar would be admitted from an in-flight result as current.
+const SNAP: usize = 65;
 
 #[derive(Debug, Clone, Default)]
 pub struct OlderRange { pub from_index: usize, pub to_index: usize, pub from: i64, pub to: i64 }
@@ -284,6 +286,13 @@ impl Rt {
         self.older_inv.push_back((self.older_gen, from));
         if self.live && self.loaded { self.hole = Some(self.hole.map_or(from, |h| h.min(from))) }
         self.aggregate();
+    }
+    /// Status of a non-live plugin after any History step (tail or older page,
+    /// computed or blocked). Live plugins report on their next live step.
+    fn history_status(&mut self, ev: &mut Vec<Value>, id: &str, c: &str, nb: usize) {
+        if self.live { return }
+        let code = if self.hist.as_ref().is_some_and(|h| h.blocked) { "invalid_input_window" } else { "" };
+        self.status(ev, id, c, code, json!({ "coverage": c, "needBefore": nb }));
     }
     fn ready_label(&self) -> String {
         match self.coverage.as_deref() { None | Some("ready") => "ready".into(), Some(c) => c.into() }
@@ -574,7 +583,9 @@ impl Coordinator {
                     rt.live_basis = None;
                     rt.prune_older(&d);
                     rt.aggregate();
-                    let view = self.withdraw(id, &d, None, None);
+                    // Only the blocked range: computed older pages below it keep
+                    // their done marks and are not recomputed.
+                    let view = self.withdraw(id, &d, keep_time, None);
                     let rt = self.sched.runtimes.get_mut(id).unwrap();
                     ev.push(json!({ "ev": "invalid", "id": id, "want": want, "from": null, "to": null, "reason": e.message, "view": view }));
                     rt.status(&mut ev, id, "unavailable", "invalid_input_window", json!({ "coverage": "unavailable" }));
@@ -608,8 +619,9 @@ impl Coordinator {
                     rt.older_done.insert(key.clone());
                     rt.older_low.remove(&key);
                     rt.older_cov.insert(key, ("unavailable".into(), 0));
-                    rt.aggregate();
+                    let (c, nb) = rt.aggregate();
                     ev.push(json!({ "ev": "invalid", "id": id, "want": want, "from": older.from, "to": older.to, "reason": e.message, "view": view }));
+                    rt.history_status(&mut ev, id, &c, nb);
                     return Ok(json!({ "act": "again", "events": ev }));
                 }
                 Err(e) => return Err(e),
@@ -623,14 +635,16 @@ impl Coordinator {
             }
         }
         // Live tick: LiveInit or bounded LiveUpdate from the mirrored tail.
-        let cap = ctx + 1 + LIVE_REPLACE_SLACK;
+        // One bar beyond the window shows whether older canonical bars exist.
+        let cap = ctx + 1 + LIVE_REPLACE_SLACK + 1;
         // Borrow the mirror tail in place (no per-tick clone of the window).
         let bars = std::mem::take(&mut self.sched.bars);
         let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &bars[n.saturating_sub(cap)..], &d.invalid_times);
         self.sched.bars = bars;
         let plan = plan?;
-        // A bar backfilled strictly inside the session span changes the
-        // inputs of itself and every later output, but the reinit only emits
+        // A bar backfilled strictly inside the session span (or touched where
+        // the session lacks its context) changes the inputs of itself and
+        // every later output, but the reinit only emits
         // the newest bar: evict the overlay from it on and pull admitted
         // coverage back before it, so History recomputes the affected range.
         if plan.op == OP_LIVE_INIT && plan.reason == "rewrite" {
@@ -672,9 +686,9 @@ impl Coordinator {
         // A (re)init outputs only its newest bar. If admitted outputs stop
         // before the bar preceding it (long hidden/asleep catch-up beyond the
         // window, failed session, ...), catch the missed bars up with the
-        // canonical History first; the invalid-boundary reinit keeps its own
-        // fail-closed semantics.
-        if plan.op == OP_LIVE_INIT && plan.reason != "invalid" {
+        // canonical History first. Past an invalid boundary that History is
+        // blocked: the missed bars are then explicitly unavailable.
+        if plan.op == OP_LIVE_INIT {
             let o = self.sched.runtimes[id].out_to;
             let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
             let k = o.map_or(n, |o| self.sched.bars.partition_point(|b| bt(b) <= o));
@@ -943,10 +957,11 @@ impl Coordinator {
         let stale_from = if tok.revision != d.revision { changed_from_time(&tok.snap, &self.sched.bars) } else { None };
         let want = json!({ "scope_key": tok.scope_key, "revision": tok.revision, "history_revision": tok.history_revision, "mode": tok.mode });
         // Newest current bar before the stale cutoff (outputs there were admitted).
-        let before_stale = stale_from.and_then(|sf| {
+        // None left: just before the cutoff, so that every bar is caught up.
+        let before_stale = stale_from.map(|sf| {
             let bt = |b: &Value| b.get("time").and_then(Value::as_i64).unwrap_or(i64::MIN);
             let i = self.sched.bars.partition_point(|b| bt(b) < sf);
-            (i > 0).then(|| bt(&self.sched.bars[i - 1]))
+            if i > 0 { bt(&self.sched.bars[i - 1]) } else { sf - 1 }
         });
         let rt = self.sched.runtimes.get_mut(id).unwrap();
         let out = output.cloned().unwrap_or(Value::Null);
@@ -999,14 +1014,10 @@ impl Coordinator {
                 rt.prune_older(&d);
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("tail", &plan);
-                let live = rt.live;
                 let view = self.merge(id, &tok.mode, false, &out, stale_from, range, d.history_revision);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "history", "coverage": c, "need_before": nb,
                     "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view.json() }));
-                if !live {
-                    let l = if c == "ready" { "ready".to_string() } else { c.clone() };
-                    rt_mut(self, id).status(&mut ev, id, &l, "", json!({ "coverage": c, "needBefore": nb }));
-                }
+                rt_mut(self, id).history_status(&mut ev, id, &c, nb);
                 json!({ "more": true, "events": ev })
             }
             Kind::Older { key, gen, last, plan, coverage, need_before, range } => {
@@ -1030,14 +1041,10 @@ impl Coordinator {
                 }
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("older", &plan);
-                let live = rt.live;
                 let view = self.merge(id, &tok.mode, false, &out, stale_from, range, d.history_revision);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "history", "older": true, "coverage": c, "need_before": nb,
                     "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view.json() }));
-                if !live {
-                    let l = if c == "ready" { "ready".to_string() } else { c.clone() };
-                    rt_mut(self, id).status(&mut ev, id, &l, "", json!({ "coverage": c, "needBefore": nb }));
-                }
+                rt_mut(self, id).history_status(&mut ev, id, &c, nb);
                 json!({ "more": true, "events": ev })
             }
             Kind::Period { .. } => json!({ "more": true, "events": ev }),

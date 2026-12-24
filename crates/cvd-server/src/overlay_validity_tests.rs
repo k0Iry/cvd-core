@@ -52,7 +52,7 @@ fn overlay_cov_full(bars: &[Bar]) -> HashMap<i64, SourceCoverage> {
             let cov: SourceCoverage = b
                 .quality
                 .as_ref()
-                .map(|q| q.sources.iter().filter_map(|s| s.bar_time.map(|t| ((s.exchange.clone(), s.market.clone()), t))).collect())
+                .map(|q| q.sources.iter().filter_map(|s| s.bar_time.map(|t| ((s.exchange, s.market), t))).collect())
                 .unwrap_or_default();
             (b.time, cov)
         })
@@ -216,4 +216,158 @@ async fn empty_coverage_still_applies_db_aggregates_without_observations() {
     overlay_shard_validity(sh, Tf::M1, &mut page, &HashMap::new()).await;
     assert_eq!(page.bars.len(), 2);
     assert_eq!((page.bars[0].aggregate_cvd_usdt, page.bars[1].aggregate_cvd_usdt), (4321.0, 1234.0));
+}
+
+/// Verbatim pre-bounding snapshot (5bbedc0): full copies of every mark, the
+/// whole cached history and the open bar. Parity oracle for the bounded one.
+async fn overlay_shard_validity_full_snapshot(
+    sh: &Shard,
+    tf: Tf,
+    payload: &mut models::HistoryPayload,
+    coverage: &HashMap<i64, SourceCoverage>,
+) {
+    let (marks, evicted, hist, live) = {
+        let _published = sh.published_for(tf).lock().await;
+        let marks = sh.validity_marks.lock().unwrap().get(&tf).cloned().unwrap_or_default();
+        let (lo, hi) = (payload.coverage_from.unwrap_or(i64::MIN), payload.coverage_to.unwrap_or(i64::MAX));
+        let evicted: BTreeMap<i64, (u64, BarBasis)> = match sh.evicted_basis.lock().unwrap().get(&tf) {
+            Some(all) if lo <= hi => all.range(lo..=hi).map(|(&t, &v)| (t, v)).collect(),
+            _ => BTreeMap::new(),
+        };
+        let live = sh.live_bar_for_tf(tf).read().await.clone();
+        (marks, evicted, sh.for_tf(tf).0.read().await.clone(), live)
+    };
+    overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), Some(coverage));
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
+/// The bounded snapshot serves byte-identical pages to the full copy across
+/// evictions, tombstones, late corrections (out-of-order and duplicate cache
+/// entries), an open bar, lagging DB rows, and empty / one-sided / unbounded /
+/// inverted coverage.
+#[tokio::test]
+async fn bounded_snapshot_matches_full_snapshot_on_random_pages() {
+    const CLOSED: usize = 1700;
+    let (mut withdrawn, mut certified, mut replaced, mut empty_unbounded, mut inverted) = (0, 0, 0, 0, 0);
+    for seed in 1..=4u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let state = state().await;
+        let sh = pick_shard(&state, EX, MK, SY);
+        for i in 0..CLOSED {
+            // Other sources sometimes carry, so evidence times vary per bar.
+            if !rng.one_in(3) {
+                push_publish(&state, Exchange::Coinbase, MK, SY, Tf::M1, bar(t(i), 7.0)).await;
+            }
+            push_publish(&state, EX, MK, SY, Tf::M1, bar(t(i), i as f64)).await;
+        }
+        for _ in 0..60 {
+            let i = rng.below(CLOSED);
+            let mut late = bar(t(i), 10_000.0 + rng.below(100) as f64);
+            if rng.one_in(3) {
+                late.price_close = f64::NAN;
+            }
+            push_publish(&state, EX, MK, SY, Tf::M1, late).await;
+        }
+        // seed 4: no open bar; others: open bar at the tail or over a closed bucket.
+        if seed < 4 {
+            let i = if seed == 3 { CLOSED - 5 } else { CLOSED };
+            broadcast_live_payload(&state, EX, MK, SY, Tf::M1, bar(t(i), 42.0)).await;
+        }
+        let canonical: HashMap<i64, Bar> = sh.hist_1m.read().await.iter().map(|b| (b.time, b.clone())).collect();
+        assert!(!sh.hist_1m.read().await.iter().is_sorted_by_key(|b| b.time), "late corrections append");
+        let mut coverage = overlay_cov_full(&canonical.values().cloned().collect::<Vec<_>>());
+        for (time, row) in coverage.iter_mut() {
+            match (time / 60) % 4 {
+                0 => row.clear(),
+                1 => row.values_mut().for_each(|seen| *seen -= 60),
+                _ => {}
+            }
+        }
+
+        for case in 0..150 {
+            let from = rng.below(CLOSED + 4);
+            let len = [0, 1, 5, 50, 400, CLOSED + 4][rng.below(6)];
+            let mut rows = Vec::new();
+            let mut invalid = Vec::new();
+            for i in from..(from + len).min(CLOSED + 4) {
+                match rng.below(20) {
+                    0 => {} // bucket unknown to the page
+                    1 => invalid.push(t(i)),
+                    2 => rows.push(db_row(t(i), -1.0, 5.0)), // lagging basis
+                    3..=9 => rows.push(db_row(t(i), i as f64, 6.0)),
+                    _ => {
+                        let mut row = canonical.get(&t(i)).cloned().unwrap_or_else(|| db_row(t(i), i as f64, 7.0));
+                        row.quality = None;
+                        row.aggregate_cvd_usdt = 1234.5;
+                        rows.push(row);
+                    }
+                }
+            }
+            let (mut lo, mut hi) = (Some(t(from)), Some(t(from + len) - 1));
+            match case % 6 {
+                0 => lo = None,
+                1 => hi = None,
+                2 => (lo, hi) = (None, None),
+                3 => (lo, hi) = (Some(t(from + len / 2)), Some(t(from + len / 2 + 3))), // narrower than the rows
+                4 if rng.one_in(2) => (lo, hi) = (Some(t(from) + 1), Some(t(from))),
+                _ => {}
+            }
+            let make = || {
+                let mut page = db_page(rows.clone(), lo, hi);
+                page.invalid_times = invalid.iter().rev().copied().collect();
+                page
+            };
+            let (before, mut full, mut bounded) = (make(), make(), make());
+            overlay_shard_validity_full_snapshot(sh, Tf::M1, &mut full, &coverage).await;
+            overlay_shard_validity(sh, Tf::M1, &mut bounded, &coverage).await;
+            assert_eq!(
+                serde_json::to_string(&bounded).unwrap(),
+                serde_json::to_string(&full).unwrap(),
+                "seed {seed} case {case} coverage {lo:?}..={hi:?}"
+            );
+            withdrawn += usize::from(full.bars.len() < before.bars.len());
+            certified += full.validity.iter().filter(|m| m.valid && !canonical.contains_key(&m.time)).count();
+            replaced += full.bars.iter().filter(|b| b.quality.is_some()).count();
+            empty_unbounded += usize::from(len == 0 && lo.is_none() && hi.is_none());
+            inverted += usize::from(lo > hi && hi.is_some());
+        }
+    }
+    // The generator really reaches each branch it claims to cover.
+    for reached in [withdrawn, certified, replaced, empty_unbounded, inverted] {
+        assert!(reached > 0, "{:?}", (withdrawn, certified, replaced, empty_unbounded, inverted));
+    }
+}
+
+/// A closing/correcting publisher holds the publication lock; the snapshot
+/// still waits for it instead of reading a half-published revision.
+#[tokio::test]
+async fn bounded_snapshot_waits_for_the_publication_lock() {
+    let state = state().await;
+    let sh = pick_shard(&state, EX, MK, SY);
+    publish_n(&state, 2).await;
+    let mut page = db_page(vec![db_row(t(1), 1.0, 1.0)], Some(t(1)), None);
+    let published = sh.published_for(Tf::M1).lock().await;
+    let coverage = HashMap::new();
+    {
+        let overlay = overlay_shard_validity(sh, Tf::M1, &mut page, &coverage);
+        tokio::pin!(overlay);
+        assert!(futures::poll!(overlay.as_mut()).is_pending());
+        sh.mark_validity(Tf::M1, t(1), 99, false);
+        drop(published);
+        overlay.await;
+    }
+    assert!(page.bars.is_empty());
+    assert_eq!(page.validity, vec![models::ValidityMark { time: t(1), rev: 99, valid: false }]);
 }

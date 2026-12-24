@@ -93,9 +93,7 @@ const server = http.createServer((req, res) => {
   }
   let file = path.resolve(STATIC, '.' + decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname))
   if (!file.startsWith(STATIC + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { log.other404.push(url.pathname); res.writeHead(404); return res.end() }
-  let data = fs.readFileSync(file)
-  // External font links only (offline run); the app itself is served unmodified.
-  if (file.endsWith('index.html')) data = data.toString().replace(/<link[^>]*fonts\.(googleapis|gstatic)[^>]*>/g, '')
+  const data = fs.readFileSync(file)
   res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' }); res.end(data)
 })
 server.on('upgrade', (req, socket) => {

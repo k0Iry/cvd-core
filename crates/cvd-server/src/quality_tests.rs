@@ -14,7 +14,7 @@ fn expected_scope_and_time_boundary_are_not_completeness() {
     assert_eq!(forming.present_sources, 1);
     assert_eq!(forming.bar_state, BarState::Forming);
     assert_eq!(forming.coverage, Coverage::Unverified);
-    assert!(forming.sources.iter().all(|s| s.market != "spot"));
+    assert!(forming.sources.iter().all(|s| s.market != Market::Spot));
     let elapsed = BarQuality::observe(
         Symbol::Btc,
         MarketCategory::Spot,
@@ -27,7 +27,7 @@ fn expected_scope_and_time_boundary_are_not_completeness() {
     assert!(elapsed
         .sources
         .iter()
-        .any(|s| s.market == "spot_usdc" && s.contribution == quality::Contribution::Missing));
+        .any(|s| s.market == Market::SpotUsdc && s.contribution == quality::Contribution::Missing));
     assert_eq!(elapsed.bar_state, BarState::Elapsed);
     assert_eq!(elapsed.coverage, Coverage::Unverified);
 }
@@ -66,7 +66,7 @@ async fn delivery_status_is_best_effort_and_does_not_expose_errors() {
     )
     .await
     .unwrap();
-    let source = current.quality.as_ref().unwrap().sources.iter().find(|s| s.exchange == "coinbase").unwrap();
+    let source = current.quality.as_ref().unwrap().sources.iter().find(|s| s.exchange == Exchange::Coinbase).unwrap();
     assert_eq!(source.recovery, quality::SourceState::Unavailable);
     assert!(source.last_trade_ms.is_none());
     assert!(!serde_json::to_string(&current).unwrap().contains("internal-debug-detail"));
@@ -74,14 +74,14 @@ async fn delivery_status_is_best_effort_and_does_not_expose_errors() {
     other.recovery.write().await.state = "recovering".into();
     quality::enrich_delivery(&state, Symbol::Btc, &mut current).await;
     assert_eq!(
-        current.quality.as_ref().unwrap().sources.iter().find(|s| s.exchange == "coinbase").unwrap().recovery,
+        current.quality.as_ref().unwrap().sources.iter().find(|s| s.exchange == Exchange::Coinbase).unwrap().recovery,
         quality::SourceState::Recovering
     );
     let recovery_guard = other.recovery.write().await;
     quality::enrich_delivery(&state, Symbol::Btc, &mut current).await;
     // Error is independently known, so unavailable is still a truthful outcome.
     assert_ne!(
-        current.quality.as_ref().unwrap().sources.iter().find(|s| s.exchange == "coinbase").unwrap().recovery,
+        current.quality.as_ref().unwrap().sources.iter().find(|s| s.exchange == Exchange::Coinbase).unwrap().recovery,
         quality::SourceState::Live
     );
     drop(recovery_guard);
@@ -155,4 +155,146 @@ fn historical_rows_never_inherit_current_source_health() {
     let rebuilt = Bar::from(models::BarRow::from(&bar));
     let encoded = serde_json::to_value(rebuilt).unwrap();
     assert!(encoded.get("quality").is_none_or(serde_json::Value::is_null));
+}
+
+/// Verbatim String-keyed evidence builder of 5bbedc0: wire-format oracle.
+mod string_ids {
+    use super::super::{get_market_symbol_pairs, quality::*, Exchange, Market, MarketCategory, Symbol};
+    use serde::Serialize;
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize)]
+    pub struct SourceQuality {
+        pub exchange: String,
+        pub market: String,
+        pub bar_time: Option<i64>,
+        pub contribution: Contribution,
+        pub recovery: SourceState,
+        pub last_trade_ms: Option<i64>,
+    }
+    #[derive(Serialize)]
+    pub struct BarQuality {
+        pub observed_at_ms: i64,
+        pub status_observed_at_ms: Option<i64>,
+        pub bar_state: BarState,
+        pub coverage: Coverage,
+        pub expected_sources: usize,
+        pub present_sources: usize,
+        pub sources: Vec<SourceQuality>,
+    }
+
+    pub fn observe(
+        symbol: Symbol,
+        category: MarketCategory,
+        bar_time: i64,
+        observations: Vec<(Exchange, Market, Option<i64>)>,
+        observed_at_ms: i64,
+    ) -> BarQuality {
+        let mut entries = BTreeMap::new();
+        for exchange in Exchange::ALL {
+            for (market, s) in get_market_symbol_pairs(exchange) {
+                if s == symbol && category.matches_market(market) {
+                    entries.insert((exchange.as_str().to_string(), market.as_str().to_string()), None);
+                }
+            }
+        }
+        for (exchange, market, time) in observations {
+            entries.insert((exchange.as_str().to_string(), market.as_str().to_string()), time);
+        }
+        let sources: Vec<_> = entries
+            .into_iter()
+            .map(|((exchange, market), time)| SourceQuality {
+                exchange,
+                market,
+                bar_time: time,
+                contribution: match time {
+                    Some(t) if t == bar_time => Contribution::SameBucket,
+                    Some(_) => Contribution::Carried,
+                    None => Contribution::Missing,
+                },
+                recovery: SourceState::Unknown,
+                last_trade_ms: None,
+            })
+            .collect();
+        BarQuality {
+            observed_at_ms,
+            status_observed_at_ms: None,
+            bar_state: if observed_at_ms.div_euclid(1000) <= bar_time { BarState::Forming } else { BarState::Elapsed },
+            coverage: Coverage::Unverified,
+            expected_sources: sources.len(),
+            present_sources: sources.iter().filter(|s| s.contribution == Contribution::SameBucket).count(),
+            sources,
+        }
+    }
+}
+
+const ALL_MARKETS: [Market; 6] =
+    [Market::Spot, Market::SpotUsdc, Market::Usdm, Market::UsdmUsdc, Market::Usdc, Market::Coinm];
+
+/// Every subset of the twelve possible sources, in rotated arrival order with a
+/// repeated (last-wins) observation, serializes byte-identically to the String
+/// version: field order, source order, ids, counts and contributions.
+#[test]
+fn typed_source_ids_serialize_byte_identically_to_string_ids() {
+    let all: Vec<(Exchange, Market)> =
+        Exchange::ALL.into_iter().flat_map(|e| ALL_MARKETS.into_iter().map(move |m| (e, m))).collect();
+    for symbol in [Symbol::Btc, Symbol::Eth, Symbol::Sol] {
+        for category in [MarketCategory::Spot, MarketCategory::Contract] {
+            for mask in 0..1usize << all.len() {
+                let mut observed: Vec<(Exchange, Market, Option<i64>)> = (0..all.len())
+                    .map(|i| (i + mask) % all.len())
+                    .filter(|i| (mask >> i) % 2 == 1)
+                    .map(|i| (all[i].0, all[i].1, [Some(119), Some(59), None][(i + mask) % 3]))
+                    .collect();
+                if let Some(&(e, m, _)) = observed.first() {
+                    observed.push((e, m, Some(119)));
+                }
+                let now = if mask % 2 == 0 { 119_999 } else { 120_000 };
+                let typed = quality::BarQuality::observe(symbol, category, 119, observed.clone(), now);
+                let strings = string_ids::observe(symbol, category, 119, observed, now);
+                assert_eq!(serde_json::to_string(&typed).unwrap(), serde_json::to_string(&strings).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn quality_wire_format_is_pinned() {
+    let q = quality::BarQuality::observe(
+        Symbol::Btc,
+        MarketCategory::Contract,
+        119,
+        vec![(Exchange::Coinbase, Market::Usdc, Some(119)), (Exchange::Binance, Market::Usdm, Some(59))],
+        120_000,
+    );
+    let source = |exchange: &str, market: &str, time: &str, contribution: &str| {
+        format!(
+            r#"{{"exchange":"{exchange}","market":"{market}","bar_time":{time},"contribution":"{contribution}","recovery":"unknown","last_trade_ms":null}}"#
+        )
+    };
+    let sources = [
+        source("binance", "coinm", "null", "missing"),
+        source("binance", "usdm", "59", "carried"),
+        source("binance", "usdm_usdc", "null", "missing"),
+        source("coinbase", "usdc", "119", "same_bucket"),
+    ];
+    let expected = format!(
+        r#"{{"observed_at_ms":120000,"status_observed_at_ms":null,"bar_state":"elapsed","coverage":"unverified","expected_sources":4,"present_sources":1,"sources":[{}]}}"#,
+        sources.join(",")
+    );
+    assert_eq!(serde_json::to_string(&q).unwrap(), expected);
+}
+
+#[test]
+fn stored_source_ids_round_trip_exactly_or_are_unknown() {
+    for exchange in Exchange::ALL {
+        for market in ALL_MARKETS {
+            assert_eq!(storage_source(exchange.as_str(), market.as_str()), Some((exchange, market)));
+        }
+    }
+    // `Market::from_str` falls back to spot and `Exchange::from_str` folds case;
+    // coverage must not credit a known source with such a row.
+    for (exchange, market) in [("binance", "SPOT"), ("binance", "future"), ("Binance", "spot"), ("bybit", "spot"), ("", "")] {
+        assert_eq!(storage_source(exchange, market), None, "{exchange}:{market}");
+    }
 }

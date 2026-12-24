@@ -5,10 +5,10 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-26"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-26"
-import { composeScreenshot } from "./screenshot.js?v=local-wasm-26"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-26"
+import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-27"
+import { composeScreenshot } from "./screenshot.js?v=local-wasm-27"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-27"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -1148,26 +1148,36 @@ function setImportNotice(kind, text) {
     renderIndicatorMenu()
 }
 
+// Trusted runtime modules carry the shared frontend asset version in their URL
+// (like every script/style); a rebuilt module needs a new version.
+const fetchTrustedWasm = async file => (await fetch(`/wasm-host/${file}?v=local-wasm-27`)).arrayBuffer()
+
 let localInit = null
+let localStarting = false   // host start + restore pending: no menu yet, state badge says so
 let localUnavailable = ""   // sticky: host/storage start failure (actionable, no server fallback)
-function loadIndicators() { return localInit ??= initLocalPlugins() }
-async function initLocalPlugins() {
+function loadIndicators(configured) { return localInit ??= initLocalPlugins(configured) }
+// Runs beside the market feed, which never waits for it. The runtime download
+// starts at once; stored records are restored only after `configured` (source
+// selection + preferences applied), then warm from the bars already cached.
+async function initLocalPlugins(configured = null) {
+    localStarting = true
+    renderPluginState()
+    let compute = null
     try {
-        const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
-        localCoord = await createCoordinator(coordBytes)
-        const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-26", location.origin) })
+        const coordBytes = fetchTrustedWasm("cvd_browser_coordinator.wasm")
+        const hostBytes = fetchTrustedWasm("cvd_browser_host.wasm")
+        hostBytes.catch(() => {})   // reported by the await below, unless the coordinator failed first
+        localCoord = await createCoordinator(await coordBytes)
+        localHost = await WasmPluginHost.create(await hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-27", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
-        localCompute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
-        // Adopt the CURRENT page lifecycle before any plugin/demand admission:
-        // visibilitychange/pagehide may already have fired during the awaits above.
-        syncLocalComputeLifecycle()
+        compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
     } catch (error) {
         console.warn("local plugin host unavailable", error)
         localUnavailable = "local plugin host unavailable (unsupported or failed to load)"
     }
+    await configured
     try {
         localDb = await openPluginDb()
         let invalidRestored = 0
@@ -1188,10 +1198,17 @@ async function initLocalPlugins() {
     } catch (error) {
         localUnavailable ||= `local plugins unavailable: ${importMessage(error).text}`
     }
+    // Published together with the restored records (no await from here on), so
+    // live ticks during startup cannot post a demand the restore supersedes.
+    localCompute = compute
+    localStarting = false
+    // Adopt the CURRENT page lifecycle before any plugin/demand admission:
+    // visibilitychange/pagehide may already have fired during the awaits above.
+    syncLocalComputeLifecycle()
     window.__cvdLocal = { book: () => bookPanel, compute: () => localCompute, host: () => localHost, values: () => localValues, records: () => localRecords, revision: () => dataRevision }
     registryFromRecords()
     syncLocalCompute()
-    // Seed demand from an already-loaded page (quiet feed after late init).
+    // Seed demand from the bars that arrived first (also on a quiet feed).
     if (page.bars.length) noteDataChanged()
 }
 
@@ -1312,8 +1329,9 @@ function pluginStateSummary() {
 function renderPluginState() {
     if (!pluginStateEl) return
     const notes = pluginStateSummary()
-    setText(pluginStateEl, "textContent", notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
-    setText(pluginStateEl, "title", notes.join("\n"))
+    const loading = localStarting && !notes.length
+    setText(pluginStateEl, "textContent", loading ? "Indicators loading…" : notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
+    setText(pluginStateEl, "title", loading ? "Loading the indicator runtime and saved indicators; price data does not wait for them." : notes.join("\n"))
     setText(pluginStateEl.dataset, "state", notes.length ? "attention" : "quiet")
 }
 
@@ -1327,6 +1345,8 @@ function renderPluginControls() {
 }
 
 function renderIndicatorMenu() {
+    // Before the restore an empty menu would claim that nothing is imported.
+    if (localStarting) return
     if (!pluginControlsEl || !pluginMenuEl || typeof document.createElement !== "function") return
     indicatorMenu ??= createIndicatorMenu({ container: pluginControlsEl, popup: pluginMenuEl, onToggle: setPluginEnabled,
         onImport: file => importLocalFile(file), onUninstall: id => uninstallLocalPlugin(id),
@@ -3316,14 +3336,21 @@ window.addEventListener("pagehide", () => {
     cancelVisualWork()
 })
 
-async function init() {
+async function configure() {
     const prefs = loadPrefs()
     await loadMeta()
     applyPrefs(prefs)
     if (!prefs) updateOptionsForExchange()
-    await loadIndicators()
     prefsHydrated = true
     savePrefs()
+}
+
+// Market data needs only metadata + preferences. Indicators load in parallel
+// and may be slow, fail or never finish without delaying it.
+async function init() {
+    const configured = configure()
+    loadIndicators(configured).catch(error => console.warn("local plugin startup failed", error))
+    await configured
     reload()
 }
 

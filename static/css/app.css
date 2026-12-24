@@ -31,7 +31,7 @@ body {
         radial-gradient(circle at 80% 0%, #14303a, transparent 40%),
         var(--bg);
     color: var(--text);
-    font-family: "Space Grotesk", "SF Pro Display", "Segoe UI", sans-serif;
+    font-family: system-ui, -apple-system, "SF Pro Display", "Segoe UI", sans-serif;
 }
 
 .bar {

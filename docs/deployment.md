@@ -9,7 +9,7 @@ registry login is needed.
 ## Upgrade
 
 Use your **existing** Compose directory and the same `-f` / `-p` options, if any.
-Keep your `.env`, service names, networks and PostgreSQL/outbox mounts. Back up
+Keep your `.env`, service names, networks and PostgreSQL/outbox mounts. [Back up](#back-up-and-restore)
 your configuration and data first; never run `docker compose down -v`.
 
 ```bash
@@ -77,7 +77,8 @@ Check locally on the server:
 curl -fsS http://127.0.0.1:8080/health && echo OK
 ```
 
-`OK` only means the server answers; check the toolbar for each source's status.
+`OK` only means the server answers; check the toolbar for each source's status
+(see [Health checks](#health-checks)).
 
 Use your existing reverse-proxy URL. Otherwise, run this on your computer and
 keep it open, then visit `http://127.0.0.1:8080`:
@@ -88,3 +89,70 @@ ssh -N -L 8080:127.0.0.1:8080 user@server
 
 After an upgrade, hard-refresh the page (Ctrl+Shift+R / Cmd+Shift+R).
 For indicators, follow [Import and enable](../README.md#use-indicators).
+
+## Health checks
+
+| Endpoint | Meaning | Use it for |
+| --- | --- | --- |
+| `/livez` | The process answers HTTP. Reads no database, outbox or source state. | Container health, restart decisions |
+| `/health` | JSON with source, recovery and pending-write state. | Monitoring and alerts |
+
+`/health` returns HTTP 200 even when `"healthy"` is `false`, so alert on that field,
+not on the status code. It is normally `false` during startup, source recovery or
+while bars wait to be written; do not restart the container for that.
+
+The image's built-in health check uses `/livez`. Older images have no `/livez`, so
+do not copy that check into a Compose file that may run one.
+
+## Reverse proxy and caching
+
+The server already gzips HTML, CSS and JavaScript and sets `Cache-Control`. Pass
+both through; do not override them with `expires` or your own cache rules.
+
+If nginx does the compression, `gzip_types` must include `text/javascript`, the type
+this server sends; `application/javascript` alone does not match it:
+
+```nginx
+gzip_types text/css text/javascript;
+```
+
+The origin serves WASM uncompressed. Keep any existing proxy compression for
+WASM and JSON; add the JavaScript MIME type to your list rather than replacing
+it. Check the decoded module bytes against the manifest.
+
+**When changing static files:** every asset URL carries one shared token, currently
+`?v=local-wasm-27`. URLs with the token used by `index.html` are cached for a year
+as `immutable`; HTML, API responses and any other URL revalidate. Therefore:
+
+- If any byte of a JS, CSS, Worker, vendored library or trusted `.wasm` file changes,
+  increase the number. Never reuse a published token for different bytes.
+- Change it everywhere at once: `index.html` (including the import map), module
+  imports, the Worker URL and both `.wasm` URLs. If `index.html` contains mixed
+  tokens, long-term caching is turned off.
+- The server reads the token at startup; restart it after replacing `index.html`.
+
+## Back up and restore
+
+PostgreSQL holds the stored bars. The SQLite outbox holds closed bars that have not
+reached PostgreSQL yet. They are one data set: back up and restore them **together**.
+
+**Back up**
+
+1. Stop `cvd` and any other collector writing to this database. Wait until it has
+   exited. PostgreSQL can keep running for a logical dump; stop it too if you copy
+   its data volume.
+2. While collectors are stopped, back up PostgreSQL **and** the whole outbox
+   directory (`/app/data`), including any `outbox.sqlite-wal` and `-shm` files.
+3. Label both with the same time, keep `.env` with them in a private place, then
+   start `cvd` again. Market data is not collected while it is stopped.
+
+**Restore**
+
+1. Keep `cvd` stopped, and keep a copy of the current data.
+2. Restore PostgreSQL and the outbox directory from the **same** backup. Replace the
+   directory's contents, so no newer `-wal` or `-shm` file remains, and keep it
+   writable by UID 10001. A copied PostgreSQL volume needs the same major version.
+3. Start PostgreSQL first, then `cvd`, and watch `/health` and the toolbar.
+
+Do not mix backups from different times: bars already cleared from a newer outbox
+can be missing from an older database.

@@ -256,12 +256,8 @@ try {
   check('no_page_exceptions', exceptions.length === 0, exceptions.join('\n'))
   const keyed = seen.filter(u => { try { return new URL(u).searchParams.has('key') || u.includes(LEGACY) } catch { return true } })
   check('no_legacy_key_transmitted', keyed.length === 0 && seen.some(u => u.includes('/history?')) && seen.some(u => /^wss?:.*\/ws\?/.test(u)), JSON.stringify(keyed))
-  check('fresh_local_wasm_26_urls', seen.some(u => u.includes('v=local-wasm-26')) && !seen.some(u => u.includes('local-wasm-25') || u.includes('local-wasm-24') || u.includes('local-wasm-23') || u.includes('local-wasm-22') || u.includes('local-wasm-21')))
-  // Narrow allowlist: only the existing product Google Fonts stylesheet/font GETs.
-  const allowed = e => e.method === 'GET' && ((e.url.startsWith('https://fonts.googleapis.com/css2?') && e.type === 'Stylesheet') || (e.url.startsWith('https://fonts.gstatic.com/') && e.type === 'Font'))
-  const ext = external.filter(e => !allowed(e))
-  console.log(`NOTE allowlisted Google Fonts GET requests: ${external.length - ext.length} (existing product typography; not plugin/data traffic)`)
-  check('no_external_requests_outside_font_allowlist', ext.length === 0, JSON.stringify(ext))
+  check('fresh_local_wasm_27_urls', seen.some(u => u.includes('v=local-wasm-27')) && !seen.some(u => u.includes('local-wasm-26') || u.includes('local-wasm-25') || u.includes('local-wasm-24') || u.includes('local-wasm-23') || u.includes('local-wasm-22') || u.includes('local-wasm-21')))
+  check('no_external_requests', external.length === 0, JSON.stringify(external))
   exit = checks.every(c => c.ok) ? 0 : 1
 } catch (e) { console.log('FAIL harness', e.stack); exit = 1 } finally {
   try { if (info) await bounded(mailbox({ op: 'stop' }), 15000, 'stop') } catch (e) { console.log('FAIL stop mailbox', e.message); exit = 1 }

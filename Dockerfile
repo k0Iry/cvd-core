@@ -23,5 +23,9 @@ COPY LICENSE NOTICE THIRD_PARTY_LICENSES.txt ./
 USER 10001:10001
 ENV CVD_OUTBOX_PATH=/app/data/outbox.sqlite
 EXPOSE 8080
+# Process liveness only (GET /livez); database and source state are in /health.
+# The start period covers the PostgreSQL connection and schema checks that run
+# before the port opens.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 CMD ["cvd", "livez"]
 # Defaults: HTTP 0.0.0.0:8080, static dir ./static (= /app/static). No config file.
 CMD ["cvd"]

@@ -7,6 +7,9 @@ mod binance;
 mod coinbase;
 mod coinbase_perp;
 mod config;
+mod edge;
+#[cfg(test)]
+mod edge_tests;
 mod ingestion;
 mod models;
 mod orderbook;
@@ -24,6 +27,8 @@ mod usdc_tests;
 mod live_access_tests;
 #[cfg(test)]
 mod overlay_validity_tests;
+#[cfg(test)]
+mod history_alloc_tests;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
@@ -52,7 +57,6 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::time::{sleep, Duration};
 use tokio::try_join;
 use tokio_tungstenite::connect_async;
-use tower_http::services::ServeDir;
 
 use models::{Bar, WsAction, WsPayload};
 use types::{Exchange, Market, Symbol, Tf};
@@ -210,8 +214,17 @@ struct AggregateSeedTimeRow {
 
 /// Source/time coverage of a DB-recomputed aggregate: per (exchange, market),
 /// the time of the latest committed row at or before the bar time that the
-/// page snapshot's recompute included.
-pub type SourceCoverage = BTreeMap<(String, String), i64>;
+/// page snapshot's recompute included. Lookup only, never served: the key
+/// order (enum declaration) carries no meaning.
+pub type SourceCoverage = BTreeMap<(Exchange, Market), i64>;
+
+/// Typed id of a stored (exchange, market) pair; None unless it round-trips
+/// exactly, so an unknown spelling never aliases a known source.
+fn storage_source(exchange: &str, market: &str) -> Option<(Exchange, Market)> {
+    let exchange = Exchange::ALL.into_iter().find(|e| e.as_str() == exchange)?;
+    let known = Market::from_str(market);
+    (known.as_str() == market).then_some((exchange, known))
+}
 
 #[derive(sqlx::FromRow)]
 struct CvdSeedRow {
@@ -787,7 +800,10 @@ async fn apply_aggregate_cvd_cov_in(
             .bind(&active_markets)
             .fetch_all(&mut *conn)
             .await?;
-        covered = seed_times.into_iter().map(|row| ((row.exchange, row.market), row.time)).collect();
+        covered = seed_times
+            .into_iter()
+            .filter_map(|row| Some((storage_source(&row.exchange, &row.market)?, row.time)))
+            .collect();
     }
 
     let rows: Vec<AggregateCvdRow> = sqlx::query_as(AGGREGATE_CVD_INTERVAL_SQL)
@@ -807,7 +823,9 @@ async fn apply_aggregate_cvd_cov_in(
             let row = &rows[next_row];
             states.insert((row.exchange.clone(), row.market.clone()), row.cvd_usdt);
             if coverage.is_some() {
-                covered.insert((row.exchange.clone(), row.market.clone()), row.time);
+                if let Some(source) = storage_source(&row.exchange, &row.market) {
+                    covered.insert(source, row.time);
+                }
             }
             next_row += 1;
         }
@@ -1394,7 +1412,7 @@ fn db_aggregate_covers_snapshot(bar: &Bar, db: Option<&SourceCoverage>) -> bool 
     quality.sources.iter().all(|s| match s.bar_time {
         None => true,
         Some(seen) => db
-            .and_then(|c| c.get(&(s.exchange.clone(), s.market.clone())))
+            .and_then(|c| c.get(&(s.exchange, s.market)))
             .is_some_and(|&committed| committed >= seen),
     })
 }
@@ -1478,22 +1496,45 @@ pub fn overlay_live_validity_with_coverage(
 
 /// Production /history overlay: snapshot marks, evicted basis, closed history
 /// and the open bar coherently under the tf publication lock, then overlay.
+///
+/// Only the evidence the overlay can act on is copied out of the lock: every
+/// invalid mark in the page coverage, and each valid mark whose bucket the page
+/// knows (as a row or an invalid time) with its evicted basis, cached bars and
+/// open bar. A valid mark for a bucket the page does not know changes nothing.
+/// The cache is scanned, not bisected: late corrections append out of order.
 async fn overlay_shard_validity(
     sh: &Shard,
     tf: Tf,
     payload: &mut models::HistoryPayload,
     coverage: &HashMap<i64, SourceCoverage>,
 ) {
+    let (lo, hi) = (payload.coverage_from.unwrap_or(i64::MIN), payload.coverage_to.unwrap_or(i64::MAX));
+    if lo > hi {
+        return; // empty coverage: nothing to overlay
+    }
+    let mut known: Vec<i64> = Vec::with_capacity(payload.bars.len() + payload.invalid_times.len());
+    known.extend(payload.bars.iter().map(|b| b.time).chain(payload.invalid_times.iter().copied()));
+    known.sort_unstable();
     let (marks, evicted, hist, live) = {
         let _published = sh.published_for(tf).lock().await;
-        let marks = sh.validity_marks.lock().unwrap().get(&tf).cloned().unwrap_or_default();
-        let (lo, hi) = (payload.coverage_from.unwrap_or(i64::MIN), payload.coverage_to.unwrap_or(i64::MAX));
-        let evicted: BTreeMap<i64, (u64, BarBasis)> = match sh.evicted_basis.lock().unwrap().get(&tf) {
-            Some(all) if lo <= hi => all.range(lo..=hi).map(|(&t, &v)| (t, v)).collect(),
-            _ => BTreeMap::new(),
+        let marks: BTreeMap<i64, (u64, bool)> = match sh.validity_marks.lock().unwrap().get(&tf) {
+            Some(all) => all
+                .range(lo..=hi)
+                .filter(|&(time, &(_, valid))| !valid || known.binary_search(time).is_ok())
+                .map(|(&time, &mark)| (time, mark))
+                .collect(),
+            None => BTreeMap::new(),
         };
-        let live = sh.live_bar_for_tf(tf).read().await.clone();
-        (marks, evicted, sh.for_tf(tf).0.read().await.clone(), live)
+        let needed = |time: i64| marks.get(&time).is_some_and(|&(_, valid)| valid);
+        let evicted: BTreeMap<i64, (u64, BarBasis)> = match sh.evicted_basis.lock().unwrap().get(&tf) {
+            Some(all) => all.range(lo..=hi).filter(|&(&t, _)| needed(t)).map(|(&t, &v)| (t, v)).collect(),
+            None => BTreeMap::new(),
+        };
+        let live = sh.live_bar_for_tf(tf).read().await.as_ref().filter(|b| needed(b.time)).cloned();
+        let cached = sh.for_tf(tf).0.read().await;
+        let mut hist = VecDeque::with_capacity(cached.iter().filter(|b| needed(b.time)).count());
+        hist.extend(cached.iter().filter(|b| needed(b.time)).cloned());
+        (marks, evicted, hist, live)
     };
     overlay_live_validity_with_coverage(payload, &marks, &evicted, &hist, live.as_ref(), Some(coverage));
 }
@@ -1709,6 +1750,9 @@ async fn main() -> Result<()> {
         return backfill_cli::run_cli(&std::env::args().skip(1).collect::<Vec<_>>()).await;
     }
     let settings = config::Settings::from_env()?;
+    if std::env::args().nth(1).as_deref() == Some("livez") {
+        return edge::probe_livez(settings.http_addr);
+    }
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
     let db = PgPoolOptions::new().max_connections(DB_CONNECTIONS).connect(&database_url).await?;
@@ -1762,18 +1806,13 @@ async fn main() -> Result<()> {
 fn app_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/meta", get(meta))
+        .route("/livez", get(edge::livez))
         .route("/health", get(health))
         .route("/history", get(history))
         .route("/ws", get(ws_upgrade))
         .route("/book", get(book_upgrade))
-        .fallback_service(ServeDir::new(state.static_dir.clone()))
-        .layer(axum::middleware::map_response(|mut response: axum::response::Response| async move {
-            // Revalidate HTML/module metadata across venue-policy upgrades.
-            response
-                .headers_mut()
-                .insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
-            response
-        }))
+        .fallback_service(edge::static_files(&state.static_dir))
+        .layer(axum::middleware::map_response(edge::default_headers))
         .with_state(state)
 }
 
@@ -2917,7 +2956,7 @@ mod aggregate_sql_tests {
     }
 
     fn cov(rows: &[(&str, &str, i64)]) -> SourceCoverage {
-        rows.iter().map(|&(e, m, t)| ((e.to_string(), m.to_string()), t)).collect()
+        rows.iter().map(|&(e, m, t)| (storage_source(e, m).unwrap(), t)).collect()
     }
 
     #[test]
