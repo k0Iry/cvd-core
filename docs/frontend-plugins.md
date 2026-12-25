@@ -71,6 +71,23 @@ the viewport.
 * Missing value (absent, `null`, non-finite) = whitespace; true zero stays
   zero. Faulted/unavailable/disabled outputs are cleared and labelled.
 
+### Layout budget and price scale
+
+* Limits: 3 separate panes per bar indicator, 5 for all installed ones, 96 chart
+  series. Disabled indicators count (their panes and series exist); host series and
+  order-book plugins do not. The 3 is a ceiling, not a reservation.
+* Pane cost = distinct separate panes, including `readout_only` ones; outputs of
+  one indicator with the same `pane_group` share a pane. Series cost = 2 per
+  `segmented_lines` layer, 2 per price-pane `dual_range`, 0 for `readout_only`, else 1.
+* An import that does not fit is not stored; a rejected replacement keeps the
+  previous version, an accepted one keeps its place in import order.
+* Stored indicators are admitted in import order. One that can never fit is skipped;
+  the first to overflow the page also holds all later ones. Held rows show why, keep
+  file and settings, and can only be removed. Each removal re-checks the rest.
+* This bounds chart layout, not whole-browser memory or CPU.
+* Price overlays extend autoscale by at most one visible candle high-low span per
+  side. Levels beyond it may be off-screen; their data and drawing are not deleted.
+
 ## Lightweight Charts integration (pinned 5.3.0)
 
 Application invariants (not workarounds; keep on upgrade): stable backbone
@@ -88,6 +105,7 @@ Remaining library-dependent assumptions, each with its retirement check:
 | Pane labels are laid out synchronously in our `ResizeObserver` | 5.3 autoSize RO (created first by `createChart`) repaints synchronously | Upgrade changes autosize: `pane_label_resize` scenario must stay green |
 | Steady state: one post-paint frame after programmatic pane changes; first layout: a second frame after the initial `setHeight` shares | Pane heights update only at LWC's next paint | A synchronous pane-size API/event lands |
 | `drawSegmentHistory` mirrors native line stroke (butt cap, round join) | Pixel parity with the native tail | `lwc-segmented-hover-browser.mjs` 11/11 |
+| Each autoscale pass calls the series providers in insertion order; the host adds candles first | Overlay limits need the candle range of the same pass | Any upgrade: the display regression below must stay green |
 
 Removed on 5.3 (do not reintroduce): manual `chart.resize()` under autoSize
 (ignored by LWC), the extra frame before steady-state label layout and on
@@ -152,6 +170,14 @@ builds the host/coordinator and core-owned **TEST-ONLY** plugins, then exercises
 real app and Worker through the file input. It does not validate an author's own
 plugin; use the [authoring guide](https://github.com/k0Iry/cvd-indicators/blob/master/docs/authoring.md#4-test)
 for that.
+
+Optional display regression. `CVD_WASM_DIR` needs the `FILES` modules of the harness;
+`static/wasm-host/` needs the built `cvd_browser_coordinator.wasm`:
+
+```sh
+CVD_LOCAL_SUITE=external CVD_EXTERNAL_SUITE="$PWD/tests/display-budget.browser.mjs" \
+  CVD_WASM_DIR=/path/to/wasm CVD_LOCAL_OUT=../cvd-display-check node tests/local-wasm-browser.mjs
+```
 
 The order-book gate also needs PostgreSQL binaries and an order-book module:
 

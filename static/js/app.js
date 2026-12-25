@@ -5,7 +5,7 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, createDisplayTimes, displayTimeZone, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
+import { activeGroupOutput, buildRegistry, heldByLayout, readoutText, createOutputRenderer, createPriceAutoscale, createTimeLabelFormatters, createDisplayTimes, displayTimeZone, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
 import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-27"
 import { composeScreenshot } from "./screenshot.js?v=local-wasm-27"
 import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-27"
@@ -684,6 +684,8 @@ applyTheme(mq.matches ? "night" : "day")
 onMediaQueryChange(mq, e => applyTheme(e.matches ? "night" : "day"))
 
 
+const priceAutoscale = createPriceAutoscale()
+// Added before every overlay: see createPriceAutoscale.
 const priceSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
     upColor: PRICE_UP_COLOR,
     downColor: PRICE_DOWN_COLOR,
@@ -696,6 +698,7 @@ const priceSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
     priceLineStyle: LightweightCharts.LineStyle.Dashed,
     priceLineVisible: true,
     lastValueVisible: true,
+    autoscaleInfoProvider: priceAutoscale.candles,
 }, 0)
 // Host-owned stable timeline backbone: one hidden native series in the price
 // pane holding a hidden numerical-zero point for EVERY cached timestamp.
@@ -717,6 +720,7 @@ const backboneSeries = chart.addSeries(LightweightCharts.LineSeries, {
 // ------------------------------------------------------------ indicator plugins
 let registry = buildRegistry([])
 let renderers = new Map()          // output key -> renderer
+let reservedPanes = []             // native panes kept open while they hold no series
 let pluginPrefs = { enabled: {}, modes: {} }
 let indicatorsUnavailable = ""
 let paneSummaryEls = []
@@ -759,7 +763,7 @@ function baseSuperseded(time, rev) {
 function pruneBaseRevs(time) {
     if (Number.isSafeInteger(time)) for (const t of [...baseRevs.keys()]) if (t < time) baseRevs.delete(t)
 }
-const renderDeps = { LightweightCharts, createDualRangeHistogramSeries, outputValue: storeValue }
+const renderDeps = { LightweightCharts, createDualRangeHistogramSeries, outputValue: storeValue, overlayAutoscale: priceAutoscale.overlay }
 
 function sanitizePluginPrefs(raw) {
     const clean = { enabled: {}, modes: {} }
@@ -816,6 +820,8 @@ function forEachRenderer(callback) {
 // Replace the whole registry only when the descriptor signature changes;
 // renderers for removed/changed plugins are destroyed so nothing stale stays.
 // readout_only outputs get no renderer (never drawn, no native series).
+// LWC only keeps panes that hold a series, so a pane whose outputs may have none
+// (readouts, segmented lines) is reserved; panes are created in registry order.
 function applyPluginDescriptors(descriptors, error = "") {
     indicatorsUnavailable = error
     const next = buildRegistry(descriptors)
@@ -826,8 +832,11 @@ function applyPluginDescriptors(descriptors, error = "") {
     }
     forEachRenderer(renderer => renderer.destroy())
     renderers = new Map()
+    for (const pane of reservedPanes) chart.removePane(pane.paneIndex())
+    reservedPanes = []
     registry = next
     for (const pane of registry.panes) {
+        if (pane.index > 0 && pane.outputs.every(o => o.readoutOnly || o.kind === "segmented_lines")) reservedPanes.push(chart.addPane(true))
         for (const output of pane.outputs) {
             if (!output.readoutOnly) renderers.set(output.key, createOutputRenderer(chart, renderDeps, output, pane.index))
         }
@@ -1057,6 +1066,18 @@ function invalidateLocalAt(times) {
 // plugins only through the coordinator. Neither path ever sees the other kind.
 let bookPanel = null
 const isBookRecord = r => isBookDescriptor(r?.descriptor)
+// Stored bar plugins over the layout budget (id -> reason): kept in storage and
+// removable, but never registered, drawn or run. Records are in import order,
+// in this session and after a reload. Recomputed only by registryFromRecords.
+let heldBars = new Map()
+const heldAmong = records => heldByLayout([...records.values()].filter(r => !isBookRecord(r)).map(r => r.descriptor))
+const barRuns = r => !!r?.enabled && !isBookRecord(r) && !heldBars.has(r.id)
+// Why this import (new or replacement) cannot be laid out: it would be held
+// itself, or would push out an indicator that is laid out now. "" = fits.
+function importLayoutIssue(descriptor) {
+    const held = heldAmong(new Map(localRecords).set(descriptor.id, { descriptor }))
+    return [...held].find(([id]) => id === descriptor.id || !heldBars.has(id))?.[1] ?? ""
+}
 function bookSource() { return { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value } }
 function syncBookPanel() {
     if (!bookPanel) return
@@ -1076,7 +1097,7 @@ function bookRequires(r) {
 function syncLocalCompute() {
     syncBookPanel()
     if (!localCompute) return
-    localCompute.setPlugins([...localRecords.values()].filter(r => r.enabled && !isBookRecord(r)).map(r => ({
+    localCompute.setPlugins([...localRecords.values()].filter(barRuns).map(r => ({
         id: r.id, bytes: r.bytes, params: r.params, loadKey: `${r.sha256}|${JSON.stringify(r.params)}`,
         // Content hash only (the driver keeps a 12-hex prefix for fault diagnostics).
         digest: r.sha256,
@@ -1148,10 +1169,15 @@ function approveMeta(descriptor, params, strict = false) {
 }
 
 function registryFromRecords() {
-    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r)).map(r => r.descriptor), localUnavailable)
+    heldBars = heldAmong(localRecords)
+    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && !heldBars.has(r.id)).map(r => r.descriptor), localUnavailable)
 }
 
+// Notices are bounded to 160 code points; the middle goes, so both the subject
+// and the trailing error/outcome stay readable.
 function setImportNotice(kind, text) {
+    const chars = [...text]
+    if (chars.length > 160) text = `${chars.slice(0, 80).join("")}…${chars.slice(-79).join("")}`
     importNotice = { kind, text, seq: importNotice.seq + 1, op: currentOp }
     renderIndicatorMenu()
 }
@@ -1239,6 +1265,8 @@ async function importLocalFileNow(file) {
         const decision = classifyImport([...localRecords.values()], { id: approved.descriptor.id, sha256 })
         if (decision.action === "same" && sameBytes(decision.previous.bytes, bytes)) { setImportNotice("info", `${desc.name || desc.id} ${desc.version} is already imported`); return }
         const previous = decision.previous
+        const issue = importLayoutIssue(approved.descriptor)
+        if (issue) { setImportNotice("error", `${file.name}: ${issue} — ${previous ? "previous version kept" : "not imported"}`); return }
         // Replacement: validate the ACTUAL migrated params against the new
         // package (plugin create) BEFORE the durable swap; on rejection the
         // previous package stays installed and running unchanged.
@@ -1288,8 +1316,9 @@ async function uninstallLocalPluginNow(id) {
     localRecords.delete(id)
     incarnations.delete(id); latestToggle.delete(id); committedEnabled.delete(id)
     dropLocalValues(id)
-    syncLocalCompute()
+    // Registry first: the freed space may admit held plugins, which then start.
     registryFromRecords()
+    syncLocalCompute()
     setImportNotice("ok", `Removed ${record.name}`)
 }
 
@@ -1327,6 +1356,7 @@ function pluginStateSummary() {
     const notes = []
     if (indicatorsUnavailable) notes.push(`Indicators unavailable: ${indicatorsUnavailable}`)
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
+    for (const [id, reason] of heldBars) notes.push(`${localRecords.get(id)?.name ?? id} not running: ${reason}`)
     for (const plugin of registry.plugins) {
         const fault = pluginFault(plugin)
         if (fault && pluginEnabled(plugin)) { const dt = pluginDiagText(plugin); notes.push(`${plugin.label} ${faultText(fault)}${dt ? ` · diagnostic: ${dt}` : ""}`) }
@@ -1371,6 +1401,14 @@ function renderIndicatorMenu() {
                 title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record?.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}`,
                 checked: pluginEnabled(plugin), disabled: false, fault: !!fault, diag: dt,
                 params: (record?.descriptor?.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
+        }),
+        // Over the layout budget: removable row, saved enabled/params untouched.
+        ...[...heldBars].map(([id, reason]) => {
+            const { descriptor, fileName } = localRecords.get(id)
+            const name = descriptor.name || id
+            return { id, name, meta: `${descriptor.version} · not running: ${reason}`,
+                title: `${name} ${descriptor.version} · local file ${fileName ?? ""} · not running: ${reason}. File and settings are kept.`,
+                checked: false, disabled: true }
         }),
         // Order-book plugins: same import/enable/params/uninstall row, panel status as meta.
         ...[...localRecords.values()].filter(isBookRecord).map(record => {
@@ -2640,7 +2678,7 @@ function patchInteriorBars(patches) {
 function maxWarmupContext() {
     let need = 0
     for (const record of localRecords.values()) {
-        const bars = Number(record?.enabled ? record.descriptor?.context?.bars : 0)
+        const bars = Number(record?.enabled && !heldBars.has(record.id) ? record.descriptor?.context?.bars : 0)
         if (Number.isFinite(bars) && bars > need) need = Math.ceil(bars)
     }
     for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && Number.isFinite(c.needBefore)) need = Math.max(need, Math.ceil(c.needBefore))
@@ -2650,7 +2688,7 @@ function maxWarmupContext() {
 // Enabled bar (non-book) plugins compute from canonical requested origins
 // (localRequestedFrom, user older pages); window-origin-sensitive results are
 // only stable for the same origin, so those origins are never advanced.
-const hasOriginDependentPlugins = () => [...localRecords.values()].some(r => r?.enabled && !isBookRecord(r))
+const hasOriginDependentPlugins = () => [...localRecords.values()].some(barRuns)
 
 // Long sessions: drop the oldest cached side once over the cap. Never while
 // an older/warm-up page is being merged, never inside the viewport, its render

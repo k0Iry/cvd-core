@@ -140,6 +140,41 @@ export function buildRegistry(descriptors) {
     return { plugins, rejected, panes, signature }
 }
 
+// Layout budget of the installed bar indicators. Disabled ones count too: their
+// panes and series are allocated as well. Series are the most a renderer can
+// create (a segmented layer has a history and a tail; a price band two edges).
+const LAYOUT_LIMITS = { pluginPanes: 3, panes: 5, series: 96 }
+
+function layoutCost(plugin) {
+    const panes = new Set(plugin.outputs.map(o => o.paneId).filter(id => id !== "price"))
+    const series = plugin.outputs.reduce((n, o) => n + (o.readoutOnly ? 0
+        : o.kind === "segmented_lines" ? o.layers.length * 2
+        : o.kind === "dual_range" && o.paneId === "price" ? 2 : 1), 0)
+    return { panes: panes.size, series }
+}
+
+// Which descriptors (in import order) must stay out of the registry: id ->
+// reason. One that can never fit is held alone. The first that overflows the
+// page holds everything after it too, so removing an indicator can only admit
+// more and never stops a running one.
+export function heldByLayout(descriptors) {
+    const max = LAYOUT_LIMITS
+    const held = new Map()
+    let panes = 0, series = 0, blocker = ""
+    for (const plugin of buildRegistry(descriptors).plugins) {
+        const cost = layoutCost(plugin)
+        if (cost.panes > max.pluginPanes) { held.set(plugin.id, `needs ${cost.panes} panes (limit ${max.pluginPanes} per indicator)`); continue }
+        if (cost.series > max.series) { held.set(plugin.id, `needs ${cost.series} chart series (limit ${max.series})`); continue }
+        const reason = blocker ? `waits behind ${blocker}, which is over the page limit`
+            : panes + cost.panes > max.panes ? `page would need ${panes + cost.panes} indicator panes (limit ${max.panes})`
+            : series + cost.series > max.series ? `page would need ${series + cost.series} chart series (limit ${max.series})` : ""
+        if (reason) { held.set(plugin.id, reason); blocker ||= plugin.label; continue }
+        panes += cost.panes
+        series += cost.series
+    }
+    return held
+}
+
 // The active output of an exclusive group: persisted choice, else first declared.
 export function activeGroupOutput(group, choice) {
     return group.outputs.find(o => o.key === choice) ?? group.outputs[0]
@@ -180,6 +215,38 @@ export function readoutText(output, value) {
 //                      the descriptor sets tail_marker.
 // Missing values (absent key, null, non-finite) are whitespace, never zero.
 // Gaps are never bridged. No per-gap series fan-out.
+
+// Price-pane autoscale: candles own the range. An overlay may extend it by at
+// most OVERLAY_REACH visible high-low spans per side, so candles keep at least
+// 1 / (1 + 2 * OVERLAY_REACH) = 1/3 of the raw linear price range, before LWC
+// adds visual margins; this is not a share of pane pixels. A series wholly beyond
+// that reach does not move the scale; its data, readout and drawing are untouched.
+// Ordering assumption of the pinned Lightweight Charts (recheck on upgrade):
+// each autoscale pass calls one provider per series, in insertion order,
+// and the host adds candles first: overlays always read this pass's range.
+const OVERLAY_REACH = 1
+
+export function createPriceAutoscale() {
+    let candles = null
+    return {
+        candles(base) {
+            const info = base()
+            candles = info?.priceRange ?? null
+            return info
+        },
+        overlay(base) {
+            const info = base(), range = info?.priceRange
+            if (!candles || !range) return info
+            const reach = OVERLAY_REACH * (candles.maxValue - candles.minValue)
+            const minValue = Math.max(range.minValue, candles.minValue - reach)
+            const maxValue = Math.min(range.maxValue, candles.maxValue + reach)
+            return minValue <= maxValue ? { ...info, priceRange: { minValue, maxValue } } : null
+        },
+    }
+}
+
+// Separate panes keep LWC's own autoscale.
+const autoscaleOptions = (deps, output) => output.paneId === "price" ? { autoscaleInfoProvider: deps.overlayAutoscale } : {}
 
 function compactPriceFormat() {
     return {
@@ -242,7 +309,7 @@ function seriesRenderer(chart, deps, output, paneIndex) {
     const style = output.style
     // Lines keep LWC's native last-value label + price line (as the original
     // CVD pane did); bar-type outputs suppress both.
-    const common = { priceLineVisible: output.kind === "line", lastValueVisible: output.kind === "line", visible: false }
+    const common = { priceLineVisible: output.kind === "line", lastValueVisible: output.kind === "line", visible: false, ...autoscaleOptions(deps, output) }
     let series
     let toPoint
     if (output.kind === "line") {
@@ -277,7 +344,7 @@ function seriesRenderer(chart, deps, output, paneIndex) {
 
 function bandRenderer(chart, deps, output, paneIndex) {
     const { LightweightCharts: LWC, outputValue } = deps
-    const options = { color: output.style.upColor, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false }
+    const options = { color: output.style.upColor, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false, ...autoscaleOptions(deps, output) }
     const edges = [chart.addSeries(LWC.LineSeries, options, paneIndex), chart.addSeries(LWC.LineSeries, { ...options, color: output.style.downColor }, paneIndex)]
     let shown = false
     let last = null
@@ -313,7 +380,7 @@ function segmentedRenderer(chart, deps, output, paneIndex) {
         }
         if (!entry) {
             const marker = kind === "tail" && output.tailMarker
-            const options = { color: line.color, lineWidth: line.lineWidth, priceLineVisible: false, lastValueVisible: marker }
+            const options = { color: line.color, lineWidth: line.lineWidth, priceLineVisible: false, lastValueVisible: marker, ...autoscaleOptions(deps, output) }
             const series = kind === "tail"
                 ? chart.addSeries(LWC.LineSeries, { ...options, crosshairMarkerVisible: marker }, paneIndex)
                 : chart.addCustomSeries(createSegmentHistoryView(LWC.customSeriesDefaultOptions), options, paneIndex)
