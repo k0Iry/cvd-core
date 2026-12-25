@@ -141,7 +141,7 @@ const { exchangeSel, symbolSel, marketSel, tfSel, displayTzSel, aggToggle, plugi
 // items: [{ id, name, meta, title, checked, disabled, fault?, params? }]
 // Local packages: an always-present "Import .wasm…" control (trusted native
 // file input, nothing uploaded), a status notice, and per-row Params/Remove.
-function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUninstall = null, onParams = null, parseParam = null, label = "Indicators" }) {
+function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUninstall = null, onParams = null, parseParam = null, onPick = null, label = "Indicators" }) {
     const doc = globalThis.document
     const win = globalThis.window ?? {}
     const make = (tag, className) => { const el = doc.createElement(tag); if (className) el.className = className; return el }
@@ -230,6 +230,15 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         }
         r.id = item.id
         r.item = item
+        // A replacement package with a different parameter schema invalidates the
+        // draft. Held rows carry no params at all and keep theirs.
+        if (r.fields && item.params && r.schema !== paramSchema(item.params)) {
+            if (!r.panel.hidden && item.params.length) {
+                const focused = r.panel.contains?.(doc.activeElement)
+                fillParams(r, "Parameters changed with the new version; unsaved edits were discarded.")
+                if (focused) r.paramsBtn.focus?.()
+            } else { r.panel.hidden = true; r.panel.replaceChildren(); r.fields = null }
+        }
         if (r.panel && !r.panel.hidden) refreshOptions(r)
         if (r.paramsBtn) r.paramsBtn.hidden = !(item.params?.length)
         if (r.removeBtn) r.removeBtn.setAttribute("aria-label", `Remove ${item.name} from this browser`)
@@ -248,10 +257,121 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         return r.el
     }
 
-    // Generic parameter form from descriptor ParamSpec (int/float/bool/choice).
-    function fillParams(r) {
+    const paramSchema = specs => JSON.stringify(specs.map(s => [s.key, s.type, s.label, s.min, s.max, s.options, s.default]))
+
+    // Inline feedback only; Rust stays the validator on Apply.
+    function timeNote(text) {
+        const t = String(text).trim() === "" ? NaN : Number(text)
+        if (!Number.isFinite(t)) return { error: "Enter UTC seconds" }
+        if (!Number.isInteger(t)) return { error: "Time must be whole seconds" }
+        if (t < 0 || t > 253402300799) return { error: "Time must be within 1970–9999 UTC" }
+        return { text: `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC` }
+    }
+    function priceNote(text) {
+        const v = String(text).trim() === "" ? NaN : Number(text)
+        if (!Number.isFinite(v)) return { error: "Enter a price" }
+        return v > 0 ? { text: "" } : { error: "Price must be above 0" }
+    }
+
+    // time / price / color / anchor_point: labelled inputs, a live note (UTC
+    // preview or the reason a value is invalid) and one Pick button.
+    function chartField(r, spec) {
+        const name = spec.label || spec.key
+        const anchor = spec.type === "anchor_point"
+        const wrap = make("span", "plugin-param plugin-param-chart")
+        // The row is a <label> for the enable checkbox: clicks on plain text
+        // or gaps in here must not toggle the indicator.
+        wrap.onclick = ev => { if (!ev.target?.closest?.(".plugin-param-part, button")) ev.preventDefault?.() }
+        const note = make("span", "plugin-param-note")
+        note.id = `${popup.id || "plugin-menu"}-${r.id}-${spec.key}-note`
+        const parts = []
+        const part = (type, text, value) => {
+            const box = make("label", "plugin-param-part")
+            const caption = make("span"); caption.textContent = text
+            const input = make("input")
+            input.type = type === "color" ? "color" : "number"
+            if (type !== "color") { input.min = "0"; input.step = type === "time" ? "1" : "any"; input.setAttribute("aria-describedby", note.id) }
+            if (type === "time") input.max = "253402300799"
+            input.value = String(value ?? "")
+            input.dataset.param = spec.key
+            if (anchor) { input.dataset.part = type; input.setAttribute("aria-label", `${name} ${type === "time" ? "time (UTC seconds)" : "price"}`) }
+            input.oninput = sync
+            box.append(caption, input)
+            wrap.append(box)
+            parts.push({ type, input })
+            return input
+        }
+        function sync() {
+            const notes = parts.filter(p => p.type !== "color").map(p => {
+                const n = p.type === "time" ? timeNote(p.input.value) : priceNote(p.input.value)
+                p.input.setAttribute("aria-invalid", String(!!n.error))
+                return n
+            })
+            note.textContent = notes.map(n => n.error ?? n.text).filter(Boolean).join(" · ")
+            note.dataset.invalid = String(notes.some(n => n.error))
+            note.hidden = !note.textContent
+        }
+        if (anchor) {
+            wrap.setAttribute("role", "group")
+            wrap.setAttribute("aria-label", name)
+            const title = make("span", "plugin-param-title"); title.textContent = name
+            wrap.append(title)
+            part("time", "Time", spec.value?.time)
+            part("price", "Price", spec.value?.price)
+        } else part(spec.type, name, spec.value)
+        const field = { spec, input: parts[0].input, wrap }
+        if (onPick && spec.type !== "color") {
+            const pick = make("button", "plugin-menu-action plugin-param-pick")
+            pick.type = "button"; pick.textContent = "Pick"
+            pick.title = "Pick on the chart"
+            pick.setAttribute("aria-label", `Pick ${name} on the chart`)
+            pick.dataset.action = "pick"; pick.dataset.param = spec.key
+            pick.onclick = ev => { ev.preventDefault?.(); startPick(r, spec) }
+            wrap.append(pick)
+            field.pick = pick
+        }
+        wrap.append(note)
+        const read = p => parseParam({ ...spec, type: p.type }, p.input.value)
+        field.read = () => anchor ? Object.fromEntries(parts.map(p => [p.type, read(p)])) : read(parts[0])
+        field.set = point => { for (const p of parts) p.input.value = String(point[p.type]); sync() }
+        sync()
+        return field
+    }
+
+    // Close, let the controller pick one point, then reopen the same draft.
+    // Only the draft changes; Apply commits. A cancelled pick, or one whose
+    // indicator was removed or got another schema meanwhile, changes nothing.
+    function startPick(r, spec) {
+        const schema = r.schema
+        let settled = false
+        const done = point => {
+            if (settled) return
+            settled = true
+            if (!point) {
+                const at = doc.activeElement
+                if (!open && (!at || at === doc.body || at.closest?.(".chart-pick-hint"))) trigger.focus?.()
+                return
+            }
+            const field = rows.get(r.id) === r && r.schema === schema ? r.fields?.find(f => f.spec.key === spec.key) : null
+            if (!field) return
+            field.set(point)
+            r.panel.hidden = false
+            setOpen(true)
+            field.pick?.focus?.()   // not the input: no touch keyboard
+        }
+        setOpen(false)
+        try { onPick(r.id, spec, done) } catch (e) {
+            settled = true
+            r.err.textContent = String(e?.message ?? e)
+            setOpen(true)
+        }
+    }
+
+    // Generic parameter form from descriptor ParamSpec.
+    function fillParams(r, message = "") {
         const specs = r.item?.params ?? []
         const fields = specs.map(spec => {
+            if (["time", "price", "color", "anchor_point"].includes(spec.type)) return chartField(r, spec)
             const wrap = make("label", "plugin-param")
             const caption = make("span"); caption.textContent = spec.label || spec.key
             let input
@@ -279,17 +399,17 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             return { spec, input, wrap }
         })
         const apply = make("button", "plugin-menu-action"); apply.type = "button"; apply.textContent = "Apply"; apply.dataset.action = "apply"
-        const err = make("span", "plugin-param-error"); err.setAttribute("role", "alert")
+        const err = make("span", "plugin-param-error"); err.setAttribute("role", "alert"); err.textContent = message
         apply.onclick = ev => {
             ev.preventDefault?.()
             const values = {}
-            for (const { spec, input } of fields) values[spec.key] = parseParam(spec, spec.type === "bool" ? input.checked : input.value)
+            for (const { spec, input, read } of fields) values[spec.key] = read ? read() : parseParam(spec, spec.type === "bool" ? input.checked : input.value)
             // onParams approves synchronously (Rust, strict) and throws on rejection.
             try { onParams?.(r.id, values) } catch (e) { err.textContent = String(e?.message ?? e); return }
             err.textContent = ""
         }
         r.panel.replaceChildren(...fields.map(f => f.wrap), apply, err)
-        r.fields = fields
+        Object.assign(r, { fields, err, schema: paramSchema(specs) })
     }
 
     // In-place availability refresh of an OPEN form's choice options (metadata
@@ -724,6 +844,7 @@ let reservedPanes = []             // native panes kept open while they hold no 
 let pluginPrefs = { enabled: {}, modes: {} }
 let indicatorsUnavailable = ""
 let paneSummaryEls = []
+let priceReadout = null // { button, panel } while the Price pane has readouts
 let pluginLayoutGeneration = 0
 const currentMode = () => useAggregateMode() ? "aggregate" : "source"
 // Renderers read results by canonical bar time; base bars are never modified.
@@ -1168,9 +1289,44 @@ function approveMeta(descriptor, params, strict = false) {
     return localCoord.approve(descriptor, params, strict)
 }
 
+// What the chart draws: an output bound to a declared colour parameter takes the
+// stored colour as its first one. A copy; the stored descriptor never changes.
+function descriptorView({ descriptor, params }) {
+    if (!descriptor?.outputs?.some(o => o.color_param)) return descriptor
+    const chosen = key => {
+        const spec = descriptor.params?.find(p => p.key === key && p.type === "color")
+        return spec && [params?.[key], spec.default].find(v => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v))?.toLowerCase()
+    }
+    return { ...descriptor, outputs: descriptor.outputs.map(o => {
+        const color = o.color_param ? chosen(o.color_param) : null
+        return color ? { ...o, colors: [color, ...(o.colors ?? []).slice(1)] } : o
+    }) }
+}
+
 function registryFromRecords() {
     heldBars = heldAmong(localRecords)
-    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && !heldBars.has(r.id)).map(r => r.descriptor), localUnavailable)
+    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && !heldBars.has(r.id)).map(descriptorView), localUnavailable)
+    // Uninstalled or replaced: the form that asked for the pick is gone.
+    if (chartPick && localRecords.get(chartPick.id)?.descriptor !== chartPick.descriptor) cancelChartPick()
+}
+
+// A saved parameter can only change bound colours: recolour that indicator's live
+// series in place, so panes, heights, scales and the viewport stay as they are.
+// A renderer keeps its own style object; the registry takes the new signature,
+// so a later replacement still compares against what is drawn.
+function recolorFromRecords(id) {
+    const next = buildRegistry([...localRecords.values()].filter(r => !isBookRecord(r) && !heldBars.has(r.id)).map(descriptorView))
+    if (next.signature !== registry.signature) {
+        for (const { key, style } of next.plugins.find(p => p.id === id)?.outputs ?? []) {
+            const renderer = renderers.get(key)
+            if (!renderer || JSON.stringify(renderer.output.style) === JSON.stringify(style)) continue
+            Object.assign(renderer.output.style, style)
+            const { color, upColor, downColor, fillColor } = style
+            renderer.seriesHandle().applyOptions(fillColor ? { color, upColor, downColor, fillColor } : { color })
+        }
+        registry = next
+    }
+    renderPluginControls()
 }
 
 // Notices are bounded to 160 code points; the middle goes, so both the subject
@@ -1347,6 +1503,7 @@ async function setLocalParamsNow(id, values) {
     committedEnabled.set(id, writtenEnabled)
     dropLocalValues(id)
     localCompute?.clearFault(id)
+    recolorFromRecords(id)
     syncLocalCompute()
     refreshPluginOutputs(new Set([id]), true)
     setImportNotice("ok", `${record.name}: parameters saved`)
@@ -1389,7 +1546,7 @@ function renderIndicatorMenu() {
     indicatorMenu ??= createIndicatorMenu({ container: pluginControlsEl, popup: pluginMenuEl, onToggle: setPluginEnabled,
         onImport: file => importLocalFile(file), onUninstall: id => uninstallLocalPlugin(id),
         onParams: (id, values) => { const record = localRecords.get(id); if (record) setLocalParams(id, approveMeta(record.descriptor, values, true).params) },
-        parseParam: parseParamInput })
+        parseParam: parseParamInput, onPick: beginChartPick })
     const items = [
         ...registry.plugins.map(plugin => {
             const fault = pluginFault(plugin)
@@ -1425,16 +1582,122 @@ function renderIndicatorMenu() {
     indicatorMenu.render(items, registry.plugins.filter(pluginEnabled).length + [...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).length, importNotice)
 }
 
+// ------------------------------------------------- chart pick (form drafts)
+// One pick at a time, for a parameter form that closed its menu. done(result)
+// runs exactly once, after all cleanup: null on cancellation, otherwise the
+// clicked candle canonical time and the unrounded price under the pointer.
+// Listeners exist only while a pick is active and never prevent defaults, so
+// the chart still pans and zooms. Pointer events, not LWC clicks: LWC 5.3 drops
+// a second click elsewhere within 500 ms of the first.
+let chartPick = null
+function cancelChartPick() { chartPick?.finish(null) }
+
+// The price pane's own canvas; null for axes, other panes and overlays.
+function pricePaneCanvas(target) {
+    const canvas = target?.closest?.("canvas")
+    if (!canvas || !priceSeries.getPane().getHTMLElement()?.contains(canvas)) return null
+    // Axis canvases share the row; only the plot is as wide as the time scale.
+    return Math.abs(canvas.getBoundingClientRect().width - chart.timeScale().width()) <= 1 ? canvas : null
+}
+
+function pickedPoint(canvas, event) {
+    const rect = canvas.getBoundingClientRect(), timeScale = chart.timeScale()
+    const x = event.clientX - rect.left, y = event.clientY - rect.top
+    if (!(x >= 0 && x < timeScale.width() && y >= 0 && y < priceSeries.getPane().getHeight())) return null
+    const time = timeScale.coordinateToTime(x)
+    if (time == null) return null
+    // The slot may be whitespace or belong to an indicator: require a loaded
+    // bar and a drawn candle at exactly this time.
+    const bar = page.bars[barIndexByTime(page.bars, time)]
+    const index = timeScale.timeToIndex(time, false)
+    if (!bar || index === null || !Number.isFinite(priceSeries.dataByIndex(index)?.close)) return null
+    const price = priceSeries.coordinateToPrice(y)
+    return Number.isFinite(price) && price > 0 ? { time: bar.time, price } : null
+}
+
+function beginChartPick(id, spec, done) {
+    cancelChartPick()
+    const record = localRecords.get(id)
+    if (!record) { done(null); return }
+    const hint = document.createElement("div")
+    hint.className = "chart-pick-hint"
+    hint.setAttribute("role", "status")
+    const text = document.createElement("span")
+    text.id = "chart-pick-text"
+    const cancel = document.createElement("button")
+    cancel.type = "button"
+    cancel.className = "toolbar-btn"
+    cancel.dataset.action = "cancel-pick"
+    cancel.textContent = "Cancel"
+    cancel.setAttribute("aria-describedby", text.id)
+    cancel.onclick = cancelChartPick
+    hint.append(text, cancel)
+
+    // One primary press that stays put. LWC pans from 5 px (|dx| + |dy|), so a
+    // press that ever got that far is a drag, even if it comes back.
+    let press = null
+    const onPointerDown = event => {
+        const single = event.isPrimary && event.button === 0 && (!press || press.id === event.pointerId)
+        const canvas = single ? pricePaneCanvas(event.target) : null
+        press = canvas && { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, canvas }
+    }
+    const onPointerMove = event => {
+        if (press?.id === event.pointerId && Math.abs(event.clientX - press.x) + Math.abs(event.clientY - press.y) >= 5) press = null
+    }
+    const onPointerCancel = event => { if (press?.id === event.pointerId) press = null }
+    const onPointerUp = event => {
+        onPointerMove(event)
+        if (press?.id !== event.pointerId) return
+        // LWC 5.3 turns a touch held for 240 ms into its tracking crosshair, not a tap.
+        if (event.pointerType === "touch" && event.timeStamp - press.at >= 240) { press = null; return }
+        const point = pickedPoint(press.canvas, event)
+        press = null
+        if (point) finish(point)
+        else setText(text, "textContent", "No candle there. Select a candle in the price pane.")
+    }
+    // An open popup handles Escape first and marks the event as handled.
+    const onKeydown = event => {
+        if (event.key !== "Escape" || event.defaultPrevented) return
+        event.preventDefault()
+        cancelChartPick()
+    }
+    // On document: a second finger anywhere ends the press.
+    const pointerListeners = [["pointerdown", onPointerDown], ["pointermove", onPointerMove], ["pointerup", onPointerUp], ["pointercancel", onPointerCancel]]
+    function finish(point) {
+        if (chartPick?.finish !== finish) return
+        chartPick = null
+        for (const [type, listener] of pointerListeners) document.removeEventListener(type, listener, true)
+        document.removeEventListener("keydown", onKeydown)
+        pluginControlsEl?.removeEventListener("click", cancelChartPick, true)
+        const refocus = !point && (document.activeElement === document.body || hint.contains(document.activeElement))
+        hint.remove()
+        if (refocus) indicatorMenu?.trigger.focus({ preventScroll: true })
+        done(point)
+    }
+    chartPick = { id, descriptor: record.descriptor, finish }
+    for (const [type, listener] of pointerListeners) document.addEventListener(type, listener, true)
+    document.addEventListener("keydown", onKeydown)
+    // Capture: the pick ends before the trigger reopens the menu.
+    pluginControlsEl?.addEventListener("click", cancelChartPick, true)
+    chartEl.append(hint)
+    // Written after insertion so the live region announces it.
+    const what = spec.type === "time" ? "time" : spec.type === "price" ? "price" : "time and price"
+    text.textContent = `Pick ${what} on a candle`
+    cancel.focus({ preventScroll: true })
+}
+
 // Pane labels: one per pane; exclusive groups get a generic <select>.
 function renderPaneLabels() {
     if (!paneLabels || typeof document.createElement !== "function") return
     paneSummaryEls = []
+    priceReadout = null
     paneLabels.replaceChildren(...registry.panes.map(pane => {
         const el = document.createElement("div")
         el.className = "pane-label"
         el.dataset.pane = pane.id
-        if (pane.id === "price") { el.textContent = "Price"; return el }
-        el.classList.add("plugin-pane-label")
+        const price = pane.id === "price"
+        if (price && !pane.outputs.some(isPriceReadout)) { el.textContent = "Price"; return el }
+        el.classList.add(price ? "price-pane-label" : "plugin-pane-label")
         const title = document.createElement("span")
         title.className = "pane-title"
         title.textContent = pane.label
@@ -1458,9 +1721,52 @@ function renderPaneLabels() {
         summary.dataset.paneSummary = pane.id
         paneSummaryEls.push(summary)
         el.append(summary)
+        if (price) appendPriceReadout(el)
         return el
     }))
     updateFlowReadout()
+}
+
+// The Price summary may be ellipsized; this native popover shows it in full,
+// one line per output. The browser owns Escape, outside dismissal and focus
+// return, and every listener dies with its element on rebuild.
+function appendPriceReadout(el) {
+    const button = document.createElement("button"), panel = document.createElement("div")
+    if (!("popover" in panel)) return
+    button.type = "button"
+    button.className = "price-readout-toggle"
+    button.textContent = "⋯"
+    button.title = "Show all Price readouts"
+    button.setAttribute("aria-label", button.title)
+    button.hidden = true
+    panel.className = "price-readout-panel"
+    panel.popover = "auto"
+    panel.tabIndex = 0 // Keyboard scrolling.
+    panel.setAttribute("role", "group")
+    panel.setAttribute("aria-label", "Price readouts")
+    button.popoverTargetElement = panel
+    panel.addEventListener("beforetoggle", event => {
+        if (event.newState !== "open") return
+        const box = el.getBoundingClientRect()
+        panel.style.setProperty("--readout-x", `${Math.max(8, box.left)}px`)
+        panel.style.setProperty("--readout-y", `${Math.max(8, Math.min(box.bottom + 4, innerHeight - 160))}px`)
+    })
+    el.addEventListener("focusout", event => {
+        if (event.relatedTarget && !el.contains(event.relatedTarget)) panel.hidePopover()
+    })
+    el.append(button, panel)
+    priceReadout = { button, panel }
+}
+
+function updatePriceReadout(parts) {
+    if (!priceReadout) return
+    const { button, panel } = priceReadout
+    const empty = !parts.some(Boolean)
+    if (empty) panel.hidePopover()
+    if (button.hidden !== empty) button.hidden = empty
+    while (panel.children.length > parts.length) panel.lastElementChild.remove()
+    while (panel.children.length < parts.length) panel.append(document.createElement("div"))
+    parts.forEach((text, index) => setText(panel.children[index], "textContent", text))
 }
 
 // Toggle applies immediately (stop/release on disable is never delayed by
@@ -1932,31 +2238,37 @@ function restartSourceStatus() {
     sourceTimer = setInterval(() => { if (!pageAway && !document.hidden) pollSourceStatus() }, SOURCE_POLL_MS)
 }
 
+// The Price pane reads out only channels declared for it: its lines are drawn.
+function isPriceReadout(output) { return output.kind === "readout" || output.readoutOnly }
+
 // Per-pane readout of the hovered (or latest) bar for the pane's active
 // outputs, from descriptor readout channels. Faulted outputs say so instead
 // of showing stale or zero values.
-function paneSummaryText(pane, bar) {
+function paneSummaryParts(pane, bar) {
     const parts = []
-    for (const output of pane.outputs) {
+    const outputs = pane.id === "price" ? pane.outputs.filter(isPriceReadout) : pane.outputs
+    for (const output of outputs) {
         const plugin = registry.plugins.find(p => p.id === output.pluginId)
         if (!plugin || !pluginEnabled(plugin) || output.kind === "segmented_lines") continue
         const fault = pluginFault(plugin)
         if (fault) { parts.push(`${output.label} unavailable (${fault.state})`); continue }
         parts.push(readoutText(output, bar ? storeValue(bar, output.key, useAggregateMode()) : undefined))
     }
-    const text = parts.join(" · ")
     const quote = SOURCE_INSTRUMENTS[sourceKey(exchangeSel.value, marketSel.value, symbolSel.value)]?.quote_asset
-    if (!text || !quote || !pane.outputs.some(output => ["cvd", "flow"].includes(output.pluginId))) return text
-    const unit = useAggregateMode() ? "nominal USD/USDT/USDC quote · no FX conversion" : `${quote} quote turnover`
-    return `${text} · ${unit}`
+    if (!parts.join(" · ") || !quote || !outputs.some(output => ["cvd", "flow"].includes(output.pluginId))) return parts
+    parts.push(useAggregateMode() ? "nominal USD/USDT/USDC quote · no FX conversion" : `${quote} quote turnover`)
+    return parts
 }
+function paneSummaryText(pane, bar) { return paneSummaryParts(pane, bar).join(" · ") }
 
 function updateFlowReadout() {
     startQualityTimer()
     const bar = hoveredBar()
     for (const el of paneSummaryEls) {
         const pane = registry.panes.find(p => p.id === el.dataset.paneSummary)
-        if (pane) setText(el, "textContent", paneSummaryText(pane, bar))
+        if (!pane) continue
+        setText(el, "textContent", paneSummaryText(pane, bar))
+        if (pane.id === "price") updatePriceReadout(paneSummaryParts(pane, bar))
     }
     updateQualityReadout(bar)
 }
@@ -2029,6 +2341,7 @@ function scheduleSegmentedRefresh() {
 }
 
 function refreshModeData(keepRange = null) {
+    cancelChartPick()
     // Indicator health is per mode (source/aggregate): relabel on mode change.
     renderPluginControls()
     noteDataChanged("meta")   // data basis bumps only if scope/mode/cache actually changed
@@ -3256,6 +3569,7 @@ async function loadInitialFor(generation, attempt) {
 }
 
 async function reload() {
+    cancelChartPick()
     // A hover belongs to the old source/timeframe, not the new dataset. This
     // state reset is safe while hidden; the visual crosshair clears on paint.
     hoveredFlowTime = null
@@ -3373,6 +3687,7 @@ window.addEventListener("pageshow", () => {
 
 window.addEventListener("pagehide", () => {
     pageAway = true
+    cancelChartPick()
     syncLocalComputeLifecycle()
     stopSourceStatus()
     clearInterval(qualityTimer)

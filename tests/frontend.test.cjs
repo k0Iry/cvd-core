@@ -150,7 +150,7 @@ function harness() {
     const context = vm.createContext({
         URL, AbortController, DOMException, console, Map, Date,
         document: { hidden: false }, chartNeedsRender: false, fullWrites: 0, readoutWrites: 0, timeReads: 0,
-        pendingChartRange: null, initialViewportPending: false, cancelVisualWork: noop,
+        pendingChartRange: null, initialViewportPending: false, cancelVisualWork: noop, cancelChartPick: noop,
         renderedWindow: { start: 0, bars: [] }, refreshRenderWindow: noop,
         currentChartRange: () => null,
         visualWorkSuspended: () => false,

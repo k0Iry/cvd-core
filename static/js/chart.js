@@ -27,9 +27,16 @@
 //    one per layer for segmented_lines.
 //  * readout_only line outputs are never drawn: they only appear in their
 //    pane's readout (e.g. a Total next to whichever visual mode is active).
+//    readout outputs are the same with a fixed number of decimals.
+//  * styled_line [stroke], marker [fill], band [upper, lower, fill]; a missing
+//    band colour falls back to the first. widths[0] is the stroke width
+//    (default 1), or the marker radius in CSS px (default 4, clamped 2..8).
 
 const COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9., ]+\))$/
 const DEFAULT_COLORS = ["#56ccf2", "#f2994a", "#bb6bd9", "#27ae60", "#eb5757", "#f2c94c"]
+const STROKES = ["solid", "dotted", "dashed"]   // index = LWC LineStyle
+const MARKER_SHAPES = ["circle", "square", "diamond", "arrow_up", "arrow_down"]
+const intIn = (value, min, max, fallback) => Number.isInteger(value) && value >= min && value <= max ? value : fallback
 
 function text(value, fallback, max = 80) {
     return typeof value === "string" && value.trim() ? value.trim().slice(0, max) : fallback
@@ -46,7 +53,7 @@ function colorAt(colors, index, fallback) {
 export function normalizeOutput(plugin, raw, order) {
     const group = raw.pane_group == null ? null : String(raw.pane_group)
     const colors = raw.colors
-    const readoutOnly = raw.readout_only === true
+    const readoutOnly = raw.readout_only === true || raw.type === "readout"
     const output = {
         key: `${plugin.id}/${raw.key}`,
         pluginId: plugin.id,
@@ -74,6 +81,22 @@ export function normalizeOutput(plugin, raw, order) {
             index, color: colorAt(colors, index, DEFAULT_COLORS[index % DEFAULT_COLORS.length]), lineWidth: widthAt(raw.widths, index, 1),
         }))
     }
+    const style = output.style
+    if (raw.type === "styled_line" || raw.type === "band") {
+        style.lineWidth = widthAt(raw.widths, 0, 1)
+        style.stroke = STROKES.includes(raw.style) ? raw.style : "solid"
+    }
+    if (raw.type === "band") {
+        style.upColor = style.color
+        style.downColor = colorAt(colors, 1, style.color)
+        style.fillColor = colorAt(colors, 2, style.color)
+        style.fillOpacity = intIn(raw.fill_opacity, 0, 100, 0)
+    }
+    if (raw.type === "marker") {
+        style.shape = MARKER_SHAPES.includes(raw.shape) ? raw.shape : "circle"
+        style.radius = Math.min(8, Math.max(2, widthAt(raw.widths, 0, 4)))
+    }
+    if (raw.type === "readout") output.precision = intIn(raw.precision, 0, 8, 2)
     return output
 }
 
@@ -136,13 +159,14 @@ export function buildRegistry(descriptors) {
         }
     }
     panes.forEach((pane, index) => { pane.index = index })
-    const signature = JSON.stringify(plugins.map(p => [p.id, p.version, p.outputs.map(o => [o.id, o.kind, o.paneId, o.readoutOnly, o.layers, o.style])]))
+    const signature = JSON.stringify(plugins.map(p => [p.id, p.version, p.outputs.map(o => [o.id, o.kind, o.label, o.paneId, o.readoutOnly, o.precision, o.layers, o.style])]))
     return { plugins, rejected, panes, signature }
 }
 
 // Layout budget of the installed bar indicators. Disabled ones count too: their
 // panes and series are allocated as well. Series are the most a renderer can
-// create (a segmented layer has a history and a tail; a price band two edges).
+// create (a segmented layer has a history and a tail; a price dual_range two
+// edges; band, marker and styled_line one each; readouts none).
 const LAYOUT_LIMITS = { pluginPanes: 3, panes: 5, series: 96 }
 
 function layoutCost(plugin) {
@@ -194,7 +218,10 @@ function formatCompact(value) {
 export function readoutText(output, value) {
     const num = v => formatCompact(typeof v === "number" ? v : NaN)
     if (output.kind === "segmented_lines") return ""
-    if (output.kind === "dual_range") {
+    if (output.kind === "readout") return `${output.label} ${scalarOf(value) === null ? "unavailable" : value.toFixed(output.precision)}`
+    // No marker on this bar is a normal answer, not missing data.
+    if (output.kind === "marker" && scalarOf(value) === null) return `${output.label} —`
+    if (output.kind === "dual_range" || output.kind === "band") {
         const ok = value && typeof value === "object"
         return `${output.label} ${num(ok ? value.upper : NaN)} / ${num(ok ? value.lower : NaN)}`
     }
@@ -213,6 +240,8 @@ export function readoutText(output, value) {
 //                      earlier segments + one native tail series that alone
 //                      carries the last-value label / crosshair marker when
 //                      the descriptor sets tail_marker.
+//   styled_line, band, marker -> 1 custom series each (a native line would
+//                      join its neighbours across whitespace)
 // Missing values (absent key, null, non-finite) are whitespace, never zero.
 // Gaps are never bridged. No per-gap series fan-out.
 
@@ -284,6 +313,12 @@ export function dualRangePoint(time, value) {
     return { time, values: [upper === 0 ? 0 : upper, 0, lower === 0 ? 0 : lower, 0] }
 }
 
+// band value { upper, lower }: either edge missing makes the whole bar a gap.
+export function bandPoint(time, value) {
+    const upper = scalarOf(value?.upper), lower = scalarOf(value?.lower)
+    return upper === null || lower === null ? { time } : { time, upper, lower }
+}
+
 function bandPoints(time, value) {
     const upper = scalarOf(value?.upper), lower = scalarOf(value?.lower)
     return [upper === null ? { time } : { time, value: upper }, lower === null ? { time } : { time, value: lower }]
@@ -309,6 +344,8 @@ function seriesRenderer(chart, deps, output, paneIndex) {
     const style = output.style
     // Lines keep LWC's native last-value label + price line (as the original
     // CVD pane did); bar-type outputs suppress both.
+    // A styled_line suppresses both too: its tail can be null, and LWC would
+    // keep a stale axis label and price line at the last non-null value.
     const common = { priceLineVisible: output.kind === "line", lastValueVisible: output.kind === "line", visible: false, ...autoscaleOptions(deps, output) }
     let series
     let toPoint
@@ -319,13 +356,25 @@ function seriesRenderer(chart, deps, output, paneIndex) {
     } else if (output.kind === "histogram") {
         series = chart.addSeries(LWC.HistogramSeries, { ...common, priceFormat: { type: "volume" } }, paneIndex)
         toPoint = (bar, aggregate) => histogramPoint(bar.time, outputValue(bar, output.key, aggregate), style)
+    } else if (output.kind === "styled_line") {
+        const view = createCustomView(drawStyledLine, item => [item?.value], LWC.customSeriesDefaultOptions)
+        series = chart.addCustomSeries(view, { ...common, color: style.color, lineWidth: style.lineWidth,
+            stroke: style.stroke, lineStyle: STROKES.indexOf(style.stroke), priceFormat: { type: "volume" } }, paneIndex)
+        toPoint = (bar, aggregate) => linePoint(bar.time, outputValue(bar, output.key, aggregate))
+    } else if (output.kind === "band" || output.kind === "marker") {
+        const band = output.kind === "band"
+        const view = band ? createCustomView(drawBand, item => [item?.upper, item?.lower], LWC.customSeriesDefaultOptions)
+            : createCustomView(drawMarkers, item => [item?.value], LWC.customSeriesDefaultOptions)
+        series = chart.addCustomSeries(view, { ...common, ...style, priceFormat: { type: "volume" } }, paneIndex)
+        const point = band ? bandPoint : linePoint
+        toPoint = (bar, aggregate) => point(bar.time, outputValue(bar, output.key, aggregate))
     } else {
         series = createDualRangeHistogramSeries(chart, { ...common, scaleMode: "price", baseValue: 0,
             colors: { upOuter: style.upColor, upInner: style.upColor, downOuter: style.downColor, downInner: style.downColor },
             borderColor: null, highlightHovered: false, priceFormat: { type: "volume" } }, paneIndex)
         toPoint = (bar, aggregate) => dualRangePoint(bar.time, outputValue(bar, output.key, aggregate))
     }
-    if (output.kind !== "line") zeroLine(series)
+    if (output.kind === "histogram" || output.kind === "dual_range") zeroLine(series)
     let shown = false
     let last = null
     return {
@@ -510,21 +559,172 @@ export function drawSegmentHistory(scope, frame, options, priceToCoordinate) {
     ctx.stroke()
 }
 
+// Same patterns as native LWC lines; `width` is in bitmap pixels.
+function strokeDash(stroke, width) {
+    return stroke === "dashed" ? [2 * width, 2 * width] : stroke === "dotted" ? [width, width] : []
+}
+
+// LWC drops whitespace items before a custom renderer sees them, but bar.time
+// is the time-scale index: consecutive items whose index jumps have a gap.
+// One neighbour per side is included so lines are clipped at the pane edges.
+export function drawStyledLine(scope, frame, options, priceToCoordinate) {
+    const { bars, visibleRange, barSpacing } = frame
+    if (!bars.length || !visibleRange || visibleRange.from >= visibleRange.to) return
+    const { context: ctx, horizontalPixelRatio: h, verticalPixelRatio: v } = scope
+    const ref = bars[visibleRange.from]
+    const hi = Math.min(bars.length, visibleRange.to + 1)
+    const width = options.lineWidth * v
+    const dots = []   // x, y of visible bars with a gap on both sides
+    let count = 0, previous = null, lastX = 0, lastY = 0, lastVisible = false
+    const endRun = () => { if (count === 1 && lastVisible) dots.push(lastX, lastY); count = 0 }
+    ctx.save()
+    ctx.lineCap = "butt"
+    ctx.lineJoin = "round"
+    ctx.lineWidth = width
+    ctx.strokeStyle = options.color
+    ctx.setLineDash(strokeDash(options.stroke, width))
+    ctx.beginPath()
+    for (let j = Math.max(0, visibleRange.from - 1); j < hi; j++) {
+        const { time, originalData: item } = bars[j]
+        const x = (ref.x + (time - ref.time) * barSpacing) * h
+        const y = coordinate(priceToCoordinate, item?.value) * v
+        if (!Number.isFinite(x + y)) { endRun(); continue }
+        if (count && time !== previous + 1) endRun()
+        if (count) ctx.lineTo(x, y)
+        else ctx.moveTo(x, y)
+        count += 1
+        previous = time
+        lastX = x
+        lastY = y
+        lastVisible = j >= visibleRange.from && j < visibleRange.to
+    }
+    endRun()
+    ctx.stroke()
+    // A lone bar has no line to stroke; a dot shows it without widening it.
+    if (dots.length) {
+        const radius = (options.lineWidth / 2 + 1) * v
+        ctx.fillStyle = options.color
+        ctx.beginPath()
+        for (let i = 0; i < dots.length; i += 2) {
+            ctx.moveTo(dots[i] + radius, dots[i + 1])
+            ctx.arc(dots[i], dots[i + 1], radius, 0, 2 * Math.PI)
+        }
+        ctx.fill()
+    }
+    ctx.restore()
+}
+
+// Gaps as in drawStyledLine.
+export function drawBand(scope, frame, options, priceToCoordinate) {
+    const { bars, visibleRange, barSpacing } = frame
+    if (!bars.length || !visibleRange || visibleRange.from >= visibleRange.to) return
+    const { context: ctx, horizontalPixelRatio: h, verticalPixelRatio: v } = scope
+    const ref = bars[visibleRange.from]
+    const runs = []
+    let run = null, previous = null
+    for (let j = Math.max(0, visibleRange.from - 1); j < Math.min(bars.length, visibleRange.to + 1); j++) {
+        const { time, originalData: item } = bars[j]
+        const x = (ref.x + (time - ref.time) * barSpacing) * h
+        const upper = coordinate(priceToCoordinate, item?.upper) * v, lower = coordinate(priceToCoordinate, item?.lower) * v
+        if (!Number.isFinite(x + upper + lower)) { run = null; continue }
+        if (!run || time !== previous + 1) runs.push(run = [])
+        run.push([x, upper, lower])
+        previous = time
+    }
+    if (!runs.length) return
+    // A lone bar between gaps is drawn one bar wide instead of vanishing.
+    const half = barSpacing * h / 2
+    for (const points of runs) if (points.length === 1) {
+        const [x, upper, lower] = points[0]
+        points.splice(0, 1, [x - half, upper, lower], [x + half, upper, lower])
+    }
+    ctx.save()
+    if (options.fillOpacity > 0) {
+        ctx.globalAlpha = options.fillOpacity / 100
+        ctx.fillStyle = options.fillColor
+        ctx.beginPath()
+        for (const points of runs) {
+            points.forEach(([x, upper], i) => i ? ctx.lineTo(x, upper) : ctx.moveTo(x, upper))
+            for (let i = points.length - 1; i >= 0; i--) ctx.lineTo(points[i][0], points[i][2])
+            ctx.closePath()
+        }
+        ctx.fill()
+        ctx.globalAlpha = 1
+    }
+    const width = options.lineWidth * v
+    ctx.lineCap = "butt"
+    ctx.lineJoin = "round"
+    ctx.lineWidth = width
+    ctx.setLineDash(strokeDash(options.stroke, width))
+    for (const [edge, color] of [[1, options.upColor], [2, options.downColor]]) {
+        ctx.strokeStyle = color
+        ctx.beginPath()
+        for (const points of runs) points.forEach((p, i) => i ? ctx.lineTo(p[0], p[edge]) : ctx.moveTo(p[0], p[edge]))
+        ctx.stroke()
+    }
+    ctx.restore()
+}
+
+// NaN for a missing price or one the scale cannot place.
+function coordinate(priceToCoordinate, price) {
+    return Number.isFinite(price) ? priceToCoordinate(price) ?? NaN : NaN
+}
+
+const MAX_MARKERS = 256
+// Unit outlines (y down), scaled by the radius and centred on the value.
+const MARKER_OUTLINES = {
+    square: [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+    diamond: [[0, -1], [1, 0], [0, 1], [-1, 0]],
+    arrow_up: [[0, -1], [1, 0.1], [0.4, 0.1], [0.4, 1], [-0.4, 1], [-0.4, 0.1], [-1, 0.1]],
+    arrow_down: [[0, 1], [1, -0.1], [0.4, -0.1], [0.4, -1], [-0.4, -1], [-0.4, -0.1], [-1, -0.1]],
+}
+
+export function drawMarkers(scope, frame, options, priceToCoordinate) {
+    const { bars, visibleRange } = frame
+    if (!bars.length || !visibleRange || visibleRange.from >= visibleRange.to) return
+    const { context: ctx, horizontalPixelRatio: h, verticalPixelRatio: v, bitmapSize } = scope
+    const r = options.radius * v
+    const maxX = (bitmapSize?.width ?? Infinity) + r, maxY = (bitmapSize?.height ?? Infinity) + r
+    const outline = MARKER_OUTLINES[options.shape]
+    ctx.save()
+    ctx.fillStyle = options.color
+    ctx.beginPath()
+    let drawn = 0
+    for (let j = visibleRange.to - 1; j >= visibleRange.from && drawn < MAX_MARKERS; j--) {
+        const x = bars[j].x * h, y = coordinate(priceToCoordinate, bars[j].originalData?.value) * v
+        if (!Number.isFinite(x + y)) continue
+        // Only markers that reach into the pane count towards MAX_MARKERS.
+        if (bitmapSize && (x <= -r || x >= maxX || y <= -r || y >= maxY)) continue
+        if (outline) outline.forEach(([dx, dy], i) => i ? ctx.lineTo(x + dx * r, y + dy * r) : ctx.moveTo(x + dx * r, y + dy * r))
+        else { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 2 * Math.PI) }
+        ctx.closePath()
+        drawn += 1
+    }
+    if (drawn) ctx.fill()
+    ctx.restore()
+}
+
 export function createSegmentHistoryView(defaultOptions = {}) {
+    return createCustomView(drawSegmentHistory, item => [item?.value], { ...defaultOptions, color: "#eb5757", lineWidth: 1 })
+}
+
+// LWC custom-series view around one draw function. `valuesOf(item)` lists the
+// prices of an item; any non-finite one makes the item whitespace.
+function createCustomView(draw, valuesOf, defaultOptions = {}) {
     let frame = null
     let seriesOptions = null
     const renderer = {
         draw(target, priceToCoordinate) {
             if (!frame || !seriesOptions) return
-            target.useBitmapCoordinateSpace(scope => drawSegmentHistory(scope, frame, seriesOptions, priceToCoordinate))
+            target.useBitmapCoordinateSpace(scope => draw(scope, frame, seriesOptions, priceToCoordinate))
         },
     }
     return {
         renderer: () => renderer,
         update(data, options) { frame = data; seriesOptions = options },
-        priceValueBuilder: item => [item.value],
-        isWhitespace: item => !Number.isFinite(item?.value),
-        defaultOptions: () => ({ ...defaultOptions, color: '#eb5757', lineWidth: 1 }),
+        priceValueBuilder: valuesOf,
+        isWhitespace: item => !valuesOf(item).every(Number.isFinite),
+        defaultOptions: () => ({ ...defaultOptions }),
         destroy() { frame = null; seriesOptions = null },
     }
 }

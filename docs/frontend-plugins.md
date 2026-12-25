@@ -16,7 +16,7 @@ See the [WASM contract](plugin-wasm-v1.md) for plugin authoring and ABI limits.
 | `crates/browser-coordinator/src/book.rs` | Book: one compute in flight per plugin, latest-frame planning, result fencing and staleness. |
 | `static/wasm-host/host-bridge.js` | Worker calls (op 1–3 bars, op 4/5 book), coordinator binding and IndexedDB storage; descriptor/parameter approval is delegated to Rust. |
 | `static/wasm-host/plugin-worker.js` | Validate before compile, instantiate and execute one request at a time. |
-| `static/js/app.js` | Controls, preferences, base-data transport and application of coordinator view diffs. |
+| `static/js/app.js` | Controls, parameter forms, chart picking, preferences, base-data transport and application of coordinator view diffs. |
 | `static/js/chart.js` | Generic bar rendering by output kind, panes, readouts and display-only time labels. |
 | `static/js/book-panel.js` | Moves `/book` frames to the coordinator, runs planned computes and draws admitted `price_levels` rows. |
 
@@ -49,6 +49,37 @@ stays inside the viewport. Tab/Shift+Tab navigate it; Escape closes it and retur
 focus to the trigger. Toggling an indicator does not reload market data or move
 the viewport.
 
+## Parameters and chart picking
+
+**Params** opens a form generated from the descriptor. Edits are a draft: nothing
+is computed, drawn or saved until **Apply**, which validates and commits all
+fields together. Closing and reopening the form with **Params** discards the draft.
+
+A `color` field is a swatch that opens the browser color picker. `time`, `price`
+and `anchor_point` fields have a **Pick** button:
+
+1. The menu closes and a prompt with **Cancel** appears on the chart.
+2. Click or tap a candle in the price pane. Dragging still pans.
+3. The menu reopens with the picked fields filled in and other edits kept.
+4. Press **Apply**.
+
+Cancel, Escape, the Indicators button, a source/timeframe/mode change or leaving
+the page ends the pick without changing the draft. The menu stays closed unless
+the Indicators button was used; reopening it shows the draft.
+
+* The time is the candle's canonical time, the **last second** of its bucket. The
+  field holds UTC epoch seconds with a UTC preview, while the chart labels candles
+  by **open** time in the display time zone. A 1m candle labelled 12:00 in UTC
+  gives 12:00:59.
+* The price is the one under the pointer, unrounded, not the candle's close. It is
+  a plain number in the charted quote: no currency is stored and USD, USDT and USDC
+  are not converted.
+* Applied values are stored in this browser, once per indicator, and shared by all
+  sources, symbols, timeframes and modes. Pick again after changing symbol.
+* Replacing a plugin keeps values that are still valid; others return to defaults.
+  Removing it deletes them.
+* Picking or applying an old time does not load more history.
+
 ## Rendering rules
 
 * Price pane is host-owned (candles + hidden whitespace **backbone** series
@@ -61,24 +92,37 @@ the viewport.
   `lower` signed); price pane: two band-edge lines; `segmented_lines` → per
   layer ≤ 2 series (one custom history series + one native tail carrying the
   last-value label when `tail_marker`). No per-gap series.
+* `styled_line` → 1 custom line (solid, dashed or dotted), no price line or
+  last-value label; `null` breaks it and a lone value draws as a dot. `band` → 1
+  custom series, continuous fill + both edges, in either pane; `marker` → 1 custom
+  series with up to 256 most recent visible glyphs; `readout` → text only, no series.
+  Fields and limits: [chart vocabulary](plugin-api-v1.md#chart-vocabulary).
 * Two or more bar-type outputs (histogram/dual_range) in one separate pane are
-  alternatives → generated mode `<select>`; lines always draw.
+  alternatives → generated mode `<select>`; the other drawn kinds always draw.
 * `readout_only` lines are never drawn; they appear in the pane readout (Flow
   `Total` in both modes).
+* The **Price** label expands to list every enabled `readout` and `readout_only`
+  value of the price pane, separated by ` · `. Drawn price outputs are not listed.
 * `colors`: line [stroke]; histogram [up, down]; dual_range [upper, lower];
-  segmented one per layer. `widths`: empty = native default (segmented 1),
-  one value = whole output, one per layer for segmented.
+  segmented one per layer; styled_line [stroke]; marker [fill]; band [upper,
+  lower, fill], missing ones use the first. A `color_param` replaces the first
+  color with the applied parameter value, for drawing only.
+* `widths`: empty = native default (segmented, styled_line and band 1), one value =
+  whole output, one per layer for segmented. For a marker it is the radius (default
+  4, drawn within 2..8 px).
 * Missing value (absent, `null`, non-finite) = whitespace; true zero stays
-  zero. Faulted/unavailable/disabled outputs are cleared and labelled.
+  zero. A `band` bar missing either edge is a gap. Faulted/unavailable/disabled
+  outputs are cleared and labelled.
 
 ### Layout budget and price scale
 
 * Limits: 3 separate panes per bar indicator, 5 for all installed ones, 96 chart
   series. Disabled indicators count (their panes and series exist); host series and
   order-book plugins do not. The 3 is a ceiling, not a reservation.
-* Pane cost = distinct separate panes, including `readout_only` ones; outputs of
-  one indicator with the same `pane_group` share a pane. Series cost = 2 per
-  `segmented_lines` layer, 2 per price-pane `dual_range`, 0 for `readout_only`, else 1.
+* Pane cost = distinct separate panes, including those with only `readout_only` or
+  `readout` outputs; outputs of one indicator with the same `pane_group` share a
+  pane. Series cost = 2 per `segmented_lines` layer, 2 per price-pane `dual_range`,
+  0 for `readout_only` and `readout`, else 1 (`styled_line`, `band`, `marker`).
 * An import that does not fit is not stored; a rejected replacement keeps the
   previous version, an accepted one keeps its place in import order.
 * Stored indicators are admitted in import order. One that can never fit is skipped;
@@ -178,6 +222,54 @@ Optional display regression. `CVD_WASM_DIR` needs the `FILES` modules of the har
 CVD_LOCAL_SUITE=external CVD_EXTERNAL_SUITE="$PWD/tests/display-budget.browser.mjs" \
   CVD_WASM_DIR=/path/to/wasm CVD_LOCAL_OUT=../cvd-display-check node tests/local-wasm-browser.mjs
 ```
+
+### Anchor Lab
+
+[Anchor Lab](../tests/fixtures/wasm/chart-vocab/src/lib.rs) is a public teaching
+example of the [chart vocabulary](plugin-api-v1.md#chart-vocabulary), not a trading
+signal. Build it from the repository root (Rust with the `wasm32-unknown-unknown`
+target):
+
+```sh
+cargo build --locked --manifest-path tests/fixtures/wasm/chart-vocab/Cargo.toml \
+  --target wasm32-unknown-unknown --release --target-dir ../anchor-lab
+```
+
+Cargo reads the required memory limit from the root `.cargo/config.toml`. Building
+from outside the repository, or with `RUSTFLAGS` set, drops it and the import fails.
+
+Then, in a current CVD page:
+
+1. **Indicators → Import .wasm…** and choose
+   `../anchor-lab/wasm32-unknown-unknown/release/chart_vocab_demo.wasm`.
+2. Enable **Anchor Lab**. The channel appears around price; the ray and diamond stay
+   hidden until an anchor is set.
+3. Open **Params**, press **Pick** beside **Anchor** and click a candle. The form
+   reopens with its time and the clicked price.
+4. Press **Pick** beside **Level** and click a price near the candles; the default
+   30000 may be off-screen. Optionally pick **Level since** and change **Ray color**.
+5. Press **Apply**. The dashed ray and the diamond start at the anchor, the dotted
+   level at **Level since**, and the price readout shows close minus level.
+6. Change timeframe. The values stay; the diamond shows only where a bar has exactly
+   the anchor time.
+
+To review the controls: **Level since** (time), **Level** (price) and **Anchor**
+(both) each have their own **Pick**; **Ray color** is a swatch without one. Check
+that a pick fills only its own field and nothing redraws before **Apply**.
+
+Optional browser check of the same flow:
+
+```sh
+CVD_LOCAL_SUITE=external CVD_EXTERNAL_SUITE="$PWD/tests/chart-vocab.browser.mjs" \
+  CVD_DEMO_WASM="$PWD/../anchor-lab/wasm32-unknown-unknown/release/chart_vocab_demo.wasm" \
+  CVD_WASM_DIR=/path/to/wasm CVD_LOCAL_OUT=../cvd-chart-check node tests/local-wasm-browser.mjs
+```
+
+It has the same prerequisites as the display regression above: Node 22, Chromium
+(`CVD_CHROMIUM` if not `/usr/bin/chromium`), all `FILES` modules in `CVD_WASM_DIR`,
+and the built `cvd_browser_coordinator.wasm` in `static/wasm-host/`.
+
+### Order-book gate
 
 The order-book gate also needs PostgreSQL binaries and an order-book module:
 

@@ -617,7 +617,7 @@ const MAX_LOCAL_PLUGINS = 32
 // approval is the coordinator's `approve` (SDK resolve_params), never here.
 export function parseParamInput(spec, text) {
     if (spec.type === "bool") return text === true || text === "true"
-    if (spec.type === "choice") return String(text)
+    if (spec.type === "choice" || spec.type === "color") return String(text)
     const v = String(text).trim() === "" ? NaN : Number(text)
     return Number.isFinite(v) ? v : null
 }
