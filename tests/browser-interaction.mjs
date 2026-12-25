@@ -1482,20 +1482,22 @@ const scenarios = {
             for (const id of realIds) await click(row(id))
             const mid = await state()
             const visOff = Object.fromEntries(await Promise.all(realIds.map(async id => [id, await evaluate(`__cvd.pluginSeries(${JSON.stringify(id)})`)])))
+            const panesOff = await evaluate('__cvd.chart.panes().length')
             await click(row(realIds[0]))
             const after = await state()
             await evaluate('__cvd.settle()') // re-enable recomputes in the plugin Worker (async)
             const visOn = await evaluate(`__cvd.pluginSeries(${JSON.stringify(realIds[0])})`)
             await sleep(400); await frames(4)
             const end = { time: await evaluate('__cvd.timeRange()'), logical: await evaluate('__cvd.range()'), requests: control.requests.length, ws: control.wsUpgrades, sockets: sockets.size }
-            return { before, end, mid, after, visBefore, visOff, visOn }
+            return { before, end, mid, after, visBefore, visOff, panesOff, visOn }
         })
         const t = m.extra
         check('stays_open_multi_select', t.mid.open && t.after.open, { mid: t.mid.open, after: t.after.open })
         check('all_unchecked_count_zero', t.mid.rows.every(r => !r.checked) && t.mid.label.includes('Indicators · 0'), t.mid)
         check('recheck_count_one', t.after.label.includes('Indicators · 1') && t.after.rows.find(r => r.id === realIds[0]).checked, t.after.label)
         check('real_series_visible_before', realIds.every(id => t.visBefore[id].some(s => s.visible && s.points > 0)), t.visBefore)
-        check('real_series_hidden_after_uncheck', realIds.every(id => t.visOff[id].length && t.visOff[id].every(s => !s.visible)), t.visOff)
+        // Unchecked indicators release their series AND panes (only price is left), not merely hide them.
+        check('real_series_hidden_after_uncheck', realIds.every(id => t.visOff[id].length === 0) && t.panesOff === 1, { series: t.visOff, panes: t.panesOff })
         check('real_series_visible_after_recheck', t.visOn.some(s => s.visible && s.points > 0), t.visOn)
         check('time_range_unchanged', JSON.stringify(t.before.time) === JSON.stringify(t.end.time) && JSON.stringify(t.before.logical) === JSON.stringify(t.end.logical) && !(m.calls.setVisibleLogicalRange > 0), { before: t.before, end: t.end, calls: m.calls })
         check('no_history_or_ws_activity', t.end.requests === t.before.requests && t.end.ws === t.before.ws && t.end.sockets === t.before.sockets && m.requests.length === 0, { before: t.before, end: t.end })
@@ -1650,6 +1652,22 @@ const scenarios = {
                 check(`${name}_escape_closed`, !closed.open && closed.active === 'trigger', closed.active)
             }
         }
+        // Disabled indicators own no pane: the layout guards below need every real
+        // indicator on. Select through the menu at an ordinary size,
+        // and wait for each one's real output and pane before shrinking the viewport.
+        const selectRows = async ids => {
+            await call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 1, mobile: false })
+            await frames(4)
+            await click(S)
+            for (const r of (await state()).rows) if (r.checked !== ids.includes(r.id)) await click(row(r.id))
+            await key('Escape', 'Escape', 27)
+            await waitFor(`__cvd.localCompute().idle() && ${JSON.stringify(realIds)}.every(id => { const s = __cvd.pluginSeries(id); return ${JSON.stringify(ids)}.includes(id) ? s.some(q => q.visible && q.points > 0) : s.length === 0 })`)
+            await frames(4)
+            return (await state()).rows.filter(r => r.checked).map(r => r.id)
+        }
+        const layoutIds = await selectRows(realIds)
+        const layoutPanes = await evaluate('__cvd.chart.panes().length')
+        check('layout_all_indicators_enabled', JSON.stringify(layoutIds) === JSON.stringify(realIds) && layoutPanes === EXPECTED_PANES, { layoutIds, layoutPanes })
         // short viewport: toolbar scroll repositions the open popup
         await call('Emulation.setDeviceMetricsOverride', { width: 520, height: 360, deviceScaleFactor: 1, mobile: false })
         await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
@@ -1723,14 +1741,45 @@ const scenarios = {
         await frames(4)
         const tg = await evaluate(geom)
         const paneTiny = await evaluate(paneReach)
+        // Trusted vertical swipe over the price plot centre must scroll #wrap, while a
+        // price-axis touch keeps LWC vertical drags (axis scaling).
+        const touch = (type, points) => call('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y]) => ({ x, y, id: 0 })) })
+        let touchDrag
+        await call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
+        try {
+            await frames(4)
+            touchDrag = await evaluate(`(() => { document.getElementById('wrap').scrollTop = 0; scrollTo(0, 0)
+                addEventListener('touchstart', e => { window.__touchTrusted = e.isTrusted }, { capture: true, passive: true, once: true })
+                const c = document.getElementById('chart').getBoundingClientRect(), w = __cvd.chart.timeScale().width()
+                const x = c.left + w / 2, y = c.top + __cvd.chart.panes()[0].getHeight() / 2
+                return { x, y, axisX: c.left + w + 20, hit: document.elementFromPoint(x, y)?.tagName } })()`)
+            const { x: px, y: py, axisX } = touchDrag
+            await touch('touchStart', [[px, py]])
+            for (let i = 1; i <= 10; i++) { await touch('touchMove', [[px, py - i * 10]]); await frames(2) }
+            await touch('touchEnd', [])
+            await frames(4)
+            Object.assign(touchDrag, await evaluate(`({ trusted: window.__touchTrusted, wrapTop: document.getElementById('wrap').scrollTop, docX: scrollX, docY: scrollY })`))
+            await evaluate(`document.getElementById('wrap').scrollTop = 0`)
+            await frames(2)
+            await touch('touchStart', [[axisX, py]])
+            touchDrag.axisDrag = await evaluate('__cvd.chart.options().handleScroll.vertTouchDrag')
+            await touch('touchEnd', [])
+        } finally {
+            await evaluate('delete window.__touchTrusted').catch(() => {})
+            await call('Emulation.setTouchEmulationEnabled', { enabled: false })
+            await frames(4)
+        }
         await evaluate(`(() => { document.querySelector('.bar').scrollTop = 0; document.getElementById('wrap').scrollTop = 0; scrollTo(0, 0) })()`)
-        x.details.tiny_layout = { geometry: tg, paneReach: paneTiny }
+        x.details.tiny_layout = { geometry: tg, paneReach: paneTiny, touchDrag }
         check('tiny_document_never_scrolls', docStill(tg.doc) && tg.bar.top >= -1, tg.doc)
         check('tiny_chart_min_height', tg.chart.height >= tg.chartMin - 1, { min: tg.chartMin, h: tg.chart.height })
         check('tiny_wrap_scrolls_internally', tg.wrap.sh > tg.wrap.ch + 1 && paneTiny.wrapTop > 0, { wrap: tg.wrap, wrapTop: paneTiny.wrapTop })
+        check('tiny_touch_drag_scrolls_wrap', touchDrag.hit === 'CANVAS' && touchDrag.trusted === true && touchDrag.wrapTop > 0
+            && Math.abs(touchDrag.docX) <= 1 && Math.abs(touchDrag.docY) <= 1 && touchDrag.axisDrag === true, touchDrag)
         check('tiny_pane_controls_reachable', paneTiny.bad.length === 0 && !paneTiny.rootMoved, paneTiny)
         await call('Emulation.setDeviceMetricsOverride', { width: 520, height: 360, deviceScaleFactor: 1, mobile: false })
         await frames(4)
+        await selectRows(onIds) // back to the persisted selection from step 5
         // Visual viewport (Chromium pinch-zoom via trusted CDP gesture): the
         // open popup must lie inside the VISIBLE region incl. its offset.
         // Real browser coverage in headless Chromium only (not Safari/iOS).

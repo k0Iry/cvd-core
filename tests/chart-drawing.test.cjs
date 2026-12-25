@@ -281,11 +281,11 @@ test('panes: a pane_group is shared, and drawings never become exclusive modes',
 })
 
 test('series cost: band, marker and styled_line 1 each, readout 0', () => {
-    const base = entry([out('segmented_lines', { layers: 47 })], 'base')   // 94 of 96
+    const base = entry([out('segmented_lines', { layers: 31 })], 'base')   // 62 of 64
     const held = (...types) => [...call('heldByLayout', [base, entry(types.map((type, i) => out(type, { key: `k${i}` })))]).values()]
     for (const type of ['band', 'marker', 'styled_line']) {
         assert.deepEqual(held(type, type, 'readout', 'readout'), [], type)
-        assert.deepEqual(held(type, type, type), ['page would need 97 chart series (limit 96)'], type)
+        assert.deepEqual(held(type, type, type), ['page would need 65 chart series (limit 64)'], type)
     }
 })
 

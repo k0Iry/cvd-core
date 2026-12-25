@@ -39,6 +39,22 @@ fn admit<T>(r: Result<T, PluginError>) -> Result<T, HostError> {
     r.map_err(|e| HostError::new("invalid_input", e.message))
 }
 
+/// Closed reason for the chart limits an author can simply fix. The input is
+/// the fixed text of the host's own [`Descriptor::validate`]; anything else has
+/// no reason and stays a generic `bad_descriptor`.
+fn descriptor_reason(message: &str) -> Option<&'static str> {
+    Some(match message {
+        "descriptor must declare 1..=64 outputs" => "output_count",
+        "descriptor must declare at most 8 marker outputs" => "marker_outputs",
+        "widths must be within 1..=16" => "line_width",
+        "segmented_lines layers must be 1..=32" => "segmented_layers",
+        "band fill_opacity must be 0..=100" => "fill_opacity",
+        "readout precision must be 0..=8" => "readout_precision",
+        "declared context exceeds host maximum" => "context_bars",
+        _ => return None,
+    })
+}
+
 /// Validate a plugin-reported `(ptr, len)` against the live memory size.
 /// All arithmetic is u64 so wasm32 values cannot overflow.
 pub fn check_region(mem_len: u64, ptr: u64, len: u64, max: u64) -> Result<(), HostError> {
@@ -156,7 +172,8 @@ impl PluginSession {
             Err(_) => return Err(self.fail(HostError::new("bad_descriptor", "descriptor is not valid JSON"))),
         };
         if let Err(e) = d.validate() {
-            return Err(self.fail(HostError::new("bad_descriptor", e.message)));
+            let reason = descriptor_reason(&e.message);
+            return Err(self.fail(HostError::new("bad_descriptor", e.message).with_reason(reason)));
         }
         self.desc = Some(d);
         self.stage = Stage::Described;

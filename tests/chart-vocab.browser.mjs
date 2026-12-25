@@ -69,7 +69,9 @@ export async function runExternalCases({ call, check, evaluate, waitFor, sleep, 
     if (await evaluate(`document.querySelector('${row} .plugin-menu-params').hidden`)) await click(`${row} [data-action=params]`)
     await waitFor(`!!document.querySelector('${field('anchor', 'time')}')`)
   }
-  const draft = () => evaluate(`(() => { const v = s => document.querySelector(s).value
+  // What Apply would send: a picked price is shown short, its exact number is
+  // in data-raw until the field is edited.
+  const draft = () => evaluate(`(() => { const v = s => (e => e.dataset.raw ?? e.value)(document.querySelector(s))
     return { anchor: { time: Number(v('${field('anchor', 'time')}')), price: Number(v('${field('anchor', 'price')}')) }, since: Number(v('${field('since')}')), level: Number(v('${field('level')}')), ink: v('${field('ink')}') } })()`)
   async function type(selector, value) {
     await evaluate(`(() => { const e = document.querySelector(${j(selector)}); e.focus(); e.select() })()`)
@@ -117,6 +119,9 @@ export async function runExternalCases({ call, check, evaluate, waitFor, sleep, 
     // Exactly the bar's own time; the price under the pointer, not rounded.
     if (key !== 'level') check(`${name}_uses_bar_time`, time === at.time, j({ at, got }))
     if (key !== 'since') check(`${name}_uses_clicked_price`, price > 0 && Math.abs(price - at.price) <= at.pixel && price !== Number(price.toFixed(2)), j({ at, got }))
+    const shown = await evaluate(`(e => ({ price: e.value, note: e.closest('.plugin-param-chart').querySelector('.plugin-param-note').textContent }))(document.querySelector('${key === 'anchor' ? field('anchor', 'price') : field(key)}'))`)
+    if (key !== 'since') check(`${name}_shows_short_price`, shown.price === price.toFixed(2), j({ shown, got }))
+    if (key !== 'level') check(`${name}_shows_candle_interval`, /^Candle \d{4}-\d\d-\d\d \d\d:\d\d:00.*–.*\d\d:59 .* · .* UTC$/.test(shown.note), j(shown))
     const want = key === 'anchor' ? { ...before, anchor: got.anchor } : { ...before, [key]: got[key] }
     check(`${name}_keeps_other_edits`, same(got, want), j({ before, got }))
     return got
@@ -180,6 +185,9 @@ export async function runExternalCases({ call, check, evaluate, waitFor, sleep, 
   try {
     guard = (await call('Page.addScriptToEvaluateOnNewDocument', { source: GUARD })).identifier
     await call('Page.setDownloadBehavior', { behavior: 'deny' })
+    // The shared fixture stamps 1m bars at their open second; real bars carry the
+    // inclusive end second, which the candle interval note requires.
+    for (const b of ds()) b.time += 59
     await viewport(1440, 900, false); await reopen(); await quiet()
     const bare = await evaluate(SERIES)
 
@@ -222,6 +230,13 @@ export async function runExternalCases({ call, check, evaluate, waitFor, sleep, 
     await apply(want)
     const saved = await state()
     check('apply_commits_all_fields', same(saved.params, want) && same(saved.stored, want), j({ want, saved }))
+    // Rebuild the form from the record, then Apply without touching anything.
+    await click(`${row} [data-action=params]`); await openForm()
+    const level = await evaluate(`document.querySelector('${field('level')}').value`)
+    check('reopened_form_keeps_exact_price', level === want.level.toFixed(2) && same(await draft(), want), j({ level, want, draft: await draft() }))
+    await apply(want)
+    const again = await state()
+    check('untouched_reapply_is_exact', same(again.params, want) && same(again.stored, want), j({ want, again }))
     await closeMenu(); await park(); await outputs('applied', want); await drawn('applied', want); await shot('vocab-applied')
 
     const old = await spot(0.4, 0.5); check('hover_bar_is_reachable', old.onChart && old.onBar, j(old)); await mouse('mouseMoved', old.x, old.y); await frames()
@@ -233,7 +248,7 @@ export async function runExternalCases({ call, check, evaluate, waitFor, sleep, 
     await reopen(); await ready(); await zoom(150); await park()
     check('reload_keeps_parameters', same((await state()).params, want) && await evaluate(`__cvd.records().get('${ID}').enabled`), j(await state()))
     await outputs('reloaded', want); await drawn('reloaded', want)
-    const live = makeBar(ds().length); pushLive(live)
+    const next = makeBar(ds().length), live = { ...next, time: next.time + 59 }; pushLive(live)
     await waitFor(`__cvd.values().get('${ID}/gap|source')?.has(${live.time}) && ${settled}`); await frames()
     await outputs('live_bar', want)
 

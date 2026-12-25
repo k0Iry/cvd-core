@@ -87,26 +87,28 @@ test('quality and source status use the display zone and bar open', () => {
 
 // The real wiring block with a stub select and storage.
 function wiring({ stored = null, broken = false, select = { value: '' } } = {}) {
-    const saved = [], applied = []
+    const saved = [], applied = [], notes = []
     const context = vm.createContext({
         console: { warn() {} }, tfSel: { value: '1h' }, displayTzSel: select, sourceEvidence: null,
         localStorage: { getItem() { if (broken) throw new Error('denied'); return stored }, setItem(...args) { if (broken) throw new Error('denied'); saved.push(args) } },
         displayTimeZone: value => value === 'utc' ? 'UTC' : 'Europe/Dublin', createTimeLabelFormatters, createDisplayTimes,
         chart: { applyOptions: o => applied.push(o), timeScale: () => ({ applyOptions: o => applied.push(o) }) }, updateQualityReadout() {},
+        indicatorMenu: { refreshNotes: () => notes.push(vm.runInContext('displayZone', context)) },
     })
     const from = APP.indexOf('let labelTf = null'), to = APP.indexOf('function onMediaQueryChange')
     assert.ok(from > 0 && to > from)
     vm.runInContext(APP.slice(from, to), context)
-    return { select, saved, applied, zone: () => vm.runInContext('displayZone', context) }
+    return { select, saved, applied, notes, zone: () => vm.runInContext('displayZone', context) }
 }
 
 test('select defaults to local, restores and persists UTC, and tolerates missing DOM or storage', () => {
     const w = wiring()
     assert.equal(w.select.value, 'local'); assert.equal(w.zone(), 'Europe/Dublin')
-    w.applied.length = 0
+    w.applied.length = 0; w.notes.length = 0
     w.select.value = 'utc'; w.select.onchange()
     assert.equal(w.zone(), 'UTC')
     assert.deepEqual(w.saved, [['cvd_display_tz', 'utc']])
+    assert.deepEqual(w.notes, ['UTC'], 'menu notes refresh once, in the new zone')
     assert.deepEqual(w.applied.map(o => Object.keys(o)), [['localization', 'timeScale']])
     assert.deepEqual(Object.keys(w.applied[0].timeScale), ['tickMarkFormatter'], 'no spacing, offset or range option')
     assert.equal(wiring({ stored: 'utc' }).select.value, 'utc')

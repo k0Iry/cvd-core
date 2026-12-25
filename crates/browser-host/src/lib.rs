@@ -22,11 +22,20 @@ use serde::Serialize;
 pub struct HostError {
     pub code: String,
     pub message: String,
+    /// Closed host-chosen refinement of `code`, safe to map to fixed UI text.
+    /// Never derived from plugin-supplied text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 impl HostError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self { code: code.to_string(), message: message.into() }
+        Self { code: code.to_string(), message: message.into(), reason: None }
+    }
+
+    pub(crate) fn with_reason(mut self, reason: Option<&'static str>) -> Self {
+        self.reason = reason;
+        self
     }
 }
 

@@ -51,6 +51,25 @@ The SDK enables `serde_json/float_roundtrip` for bit-exact finite `f64` values.
     label and pane (e.g. a quote-volume Total). Only valid with `type: line`.
   Invalid descriptors are rejected; browser-host errors are defined in the
   [WASM contract](plugin-wasm-v1.md#6-runtime-failures-and-isolation).
+* The import notice starts with `invalid plugin descriptor`. For these limits it
+  adds a fixed host text; only the first problem found is reported:
+
+  | Field | Limit |
+  |---|---|
+  | `outputs` | 1..=64 |
+  | `marker` outputs | at most 8 |
+  | `widths` entries | 1..=16 |
+  | `segmented_lines` `layers` | 1..=32 |
+  | `band` `fill_opacity` | 0..=100 |
+  | `readout` `precision` | 0..=8 |
+  | `context.bars` | at most 8192 |
+
+  Other faults keep the generic text. Plugin-supplied text is never shown there.
+* A valid descriptor can still be refused by the
+  [layout budget](frontend-plugins.md#layout-budget): 3 separate panes
+  per indicator, 5 panes and 64 series for all enabled ones. One over a limit by itself
+  cannot be imported; otherwise the page budget applies on enabling. Use `pane_group`
+  to share a pane.
 
 ### Chart vocabulary
 
@@ -96,6 +115,10 @@ Bar descriptors only. Fragment (the other descriptor fields are unchanged):
   `colors[0]` when drawing; it does not change the descriptor or the results.
 * At most 8 `marker` outputs per descriptor. Each draws up to its 256 most recent
   visible points.
+* `precision` formats the readout text only; send the unrounded value.
+* `pane: "price"` outputs do not control the scale. The viewer's
+  [price scale](frontend-plugins.md#price-scale) mode decides how far they may extend
+  it, so a distant level can be off-screen.
 * `dual_range` is not a continuous band and keeps its old drawing. Use `band` for
   a fill. `readout_only` still applies to `line` only; `readout` is separate.
 
@@ -108,6 +131,8 @@ last second of its bucket, not its open and not local time.
 * One value applies to every source, symbol, timeframe and mode. Nothing is
   converted: a price picked on one symbol or in USDT stays the same number on the
   next symbol or in USDC.
+* The form may show a picked price shortened; the plugin receives the exact number.
+  Time labels in the form are display only, too.
 * A time parameter never requests history. The plugin sees only the requested bars
   and its declared `context`. If the anchor is older than that, a sum "since the
   anchor" is incomplete; output `null` rather than a partial total.

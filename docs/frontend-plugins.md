@@ -28,9 +28,10 @@ CVD plugin projects the server's cumulative CVD; it does not re-accumulate it.
 - **Import:** check file/name/size, hash and validate in a bounded Worker.
   A new plugin starts disabled. Identical bytes are a no-op; replacing a plugin
   is atomic and keeps enable intent and compatible parameters.
-- **Enable / disable / remove:** enable starts computation; disable terminates
-  the Worker and clears results but retains the file and settings; remove also
-  deletes the stored package. No server restart is needed.
+- **Enable / disable / remove:** enable adds the indicator's panes and series and
+  starts computation; disable terminates the Worker and releases results, panes and
+  series but retains the file and settings; remove also deletes the stored package.
+  No server restart is needed.
 - **Bar data:** the Rust coordinator selects stateless History or bounded
   LiveInit/LiveUpdate work and accepts only current results. Source/timeframe/mode
   changes withdraw old-scope values. Missing warm-up uses the shared history path.
@@ -47,7 +48,7 @@ CVD plugin projects the server's cumulative CVD; it does not re-accumulate it.
 The indicator popup uses native checkboxes, preserves focus during updates and
 stays inside the viewport. Tab/Shift+Tab navigate it; Escape closes it and returns
 focus to the trigger. Toggling an indicator does not reload market data or move
-the viewport.
+the viewport. Pane proportions are kept unless the set of separate panes changes.
 
 ## Parameters and chart picking
 
@@ -71,9 +72,16 @@ the Indicators button was used; reopening it shows the draft.
   field holds UTC epoch seconds with a UTC preview, while the chart labels candles
   by **open** time in the display time zone. A 1m candle labelled 12:00 in UTC
   gives 12:00:59.
+* If a loaded candle ends at exactly that second, the preview also shows
+  `Candle <open>–<end>` in the display time zone. The label follows timeframe and
+  zone; the value does not change. No label means no such candle is loaded.
 * The price is the one under the pointer, unrounded, not the candle's close. It is
   a plain number in the charted quote: no currency is stored and USD, USDT and USDC
   are not converted.
+* The form shortens a price of more than ten significant digits to two decimals, or
+  to five significant digits if that shows more. This is display only, not a tick
+  size: the exact number is in the tooltip and is what **Apply** saves. Editing the
+  field replaces it with the typed number.
 * Applied values are stored in this browser, once per indicator, and shared by all
   sources, symbols, timeframes and modes. Pick again after changing symbol.
 * Replacing a plugin keeps values that are still valid; others return to defaults.
@@ -114,23 +122,55 @@ the Indicators button was used; reopening it shows the draft.
   zero. A `band` bar missing either edge is a gap. Faulted/unavailable/disabled
   outputs are cleared and labelled.
 
-### Layout budget and price scale
+### Layout budget
 
-* Limits: 3 separate panes per bar indicator, 5 for all installed ones, 96 chart
-  series. Disabled indicators count (their panes and series exist); host series and
-  order-book plugins do not. The 3 is a ceiling, not a reservation.
+* Limits: 3 separate panes per bar indicator; 5 separate panes and 64 chart series
+  for all **enabled** bar indicators together. Disabled ones have no panes or series
+  and do not count, nor do host series and order-book plugins. An indicator whose
+  toggle is still being saved keeps its share until the write settles.
 * Pane cost = distinct separate panes, including those with only `readout_only` or
   `readout` outputs; outputs of one indicator with the same `pane_group` share a
   pane. Series cost = 2 per `segmented_lines` layer, 2 per price-pane `dual_range`,
   0 for `readout_only` and `readout`, else 1 (`styled_line`, `band`, `marker`).
-* An import that does not fit is not stored; a rejected replacement keeps the
-  previous version, an accepted one keeps its place in import order.
-* Stored indicators are admitted in import order. One that can never fit is skipped;
-  the first to overflow the page also holds all later ones. Held rows show why, keep
-  file and settings, and can only be removed. Each removal re-checks the rest.
-* This bounds chart layout, not whole-browser memory or CPU.
-* Price overlays extend autoscale by at most one visible candle high-low span per
-  side. Levels beyond it may be off-screen; their data and drawing are not deleted.
+* 64 series fit one `segmented_lines` output of 32 layers, the SDK maximum. The limit
+  is structural: it does not bound paint latency, browser memory or CPU.
+
+The budget applies at different moments:
+
+| When | Result |
+|---|---|
+| Import of an indicator over a limit by itself | Refused, although a new import starts disabled. Nothing is stored. |
+| Import of any other new indicator | Stored disabled, even if the page is full. |
+| Replacing an enabled indicator | The new version must also fit the page; otherwise the previous version is kept. |
+| Enabling one that does not fit | Refused with `<reason> — not enabled`. Nothing is saved and running indicators are unaffected. Disable another one first. |
+| Stored enabled set that does not fit, e.g. saved under a higher limit | Admitted in import order. One that can never fit is skipped; the first to overflow the page also holds all later ones. |
+
+A held row stays ticked and shows `not running: <reason>`. It can be unticked, edited
+or removed, and starts by itself once disabling or removing others makes room.
+
+Suspension is separate: a hidden page pauses bar computation and painting, but
+enabled indicators keep their share. Layout changes made meanwhile are applied at
+the next visible paint.
+
+### Price scale
+
+The **↕** button beside the **Price** label sets how far price overlays may extend
+the automatic scale beyond the visible candles, on each side:
+
+| Mode | Reach, in visible candle high-low spans | Candles keep at least |
+|---|---|---|
+| **Balanced** (default) | 1 | 1/3 of the range |
+| **Fit Indicators** | 8 | 1/17 of the range |
+| **Price Only** | none, overlays are ignored | all of it |
+
+* The shares are of the raw price range, before chart margins, not of pane pixels.
+* An overlay wholly beyond the reach does not move the scale, so **Fit Indicators**
+  does not guarantee that every level is visible. Off-screen overlays keep their
+  data, readouts and drawing.
+* The span is that of the visible candles; panning or zooming changes the reach.
+* Changing the mode returns a manually dragged price scale to automatic. It does not
+  move the time range or affect separate panes.
+* The mode is one browser-wide preference for all sources, symbols and timeframes.
 
 ## Lightweight Charts integration (pinned 5.3.0)
 
@@ -268,6 +308,67 @@ CVD_LOCAL_SUITE=external CVD_EXTERNAL_SUITE="$PWD/tests/chart-vocab.browser.mjs"
 It has the same prerequisites as the display regression above: Node 22, Chromium
 (`CVD_CHROMIUM` if not `/usr/bin/chromium`), all `FILES` modules in `CVD_WASM_DIR`,
 and the built `cvd_browser_coordinator.wasm` in `static/wasm-host/`.
+
+### Layout, scale and paint checks
+
+These suites run the real app in Chromium. Build every module from the **same
+checkout**: the harness serves `static/` from the checkout but takes
+`cvd_browser_host.wasm` from `CVD_WASM_DIR`, so an older host there gives false
+results (for example, no descriptor reasons). It also requires all six modules
+below, even those a suite does not use. From the repository root, in bash, with the
+`wasm32-unknown-unknown` target installed and `RUSTFLAGS` unset:
+
+```sh
+W=$(cd .. && pwd)/cvd-layout-check T=wasm32-unknown-unknown
+mkdir -p "$W/modules" "$W/paint"
+
+cargo build --locked --profile wasm-release --target $T --target-dir "$W/host" \
+  -p cvd-browser-host -p sample-indicator -p stateful-indicator -p hostile-wasm-plugin
+cp "$W/host/$T/wasm-release/"{cvd_browser_host,sample_indicator,stateful_indicator,hostile_wasm_plugin}.wasm "$W/modules/"
+
+cargo build --locked --release --target $T --target-dir "$W/coordinator" \
+  --manifest-path crates/browser-coordinator/Cargo.toml
+cp "$W/coordinator/$T/release/cvd_browser_coordinator.wasm" static/wasm-host/
+
+# TEST-ONLY stand-ins; the public CVD and Flow modules work too.
+for f in cvd flow; do
+  cargo build --locked --release --target $T --target-dir "$W/$f" --features $f \
+    --manifest-path tests/fixtures/wasm/interaction-plugin/Cargo.toml
+  cp "$W/$f/$T/release/interaction_fixture.wasm" "$W/modules/cvd_indicator_$f.wasm"
+done
+
+# One module per PAINT_CASE, a build-time variable.
+for c in pane1a pane1b pane1c pane1d pane3 pane4 marker9 mixed49; do
+  PAINT_CASE=$c cargo build --locked --release --target $T --target-dir "$W/paint-build" \
+    --manifest-path tests/fixtures/wasm/paint-load/Cargo.toml
+  cp "$W/paint-build/$T/release/paint_load.wasm" "$W/paint/$c.wasm"
+done
+```
+
+`pane4` and `marker9` are deliberately over a limit. All cases are listed in the
+[fixture](../tests/fixtures/wasm/paint-load/src/lib.rs); an unknown one fails the
+build. The scale suite also needs the [Anchor Lab](#anchor-lab) module. Then, with
+Node 22 and Chromium (`CVD_CHROMIUM` if not `/usr/bin/chromium`):
+
+```sh
+export CVD_LOCAL_SUITE=external CVD_WASM_DIR="$W/modules"
+
+CVD_EXTERNAL_SUITE="$PWD/tests/active-layout.browser.mjs" CVD_PAINT_DIR="$W/paint" \
+  CVD_LOCAL_OUT="$W/out-layout" node tests/local-wasm-browser.mjs
+
+CVD_EXTERNAL_SUITE="$PWD/tests/scale-modes.browser.mjs" \
+  CVD_DEMO_WASM="$PWD/../anchor-lab/wasm32-unknown-unknown/release/chart_vocab_demo.wasm" \
+  CVD_LOCAL_OUT="$W/out-scale" node tests/local-wasm-browser.mjs
+
+CVD_EXTERNAL_SUITE="$PWD/tests/paint-load.browser.mjs" CVD_PAINT_CASE=mixed49 \
+  CVD_PAINT_WASM="$W/paint/mixed49.wasm" CVD_LOCAL_OUT="$W/out-paint" \
+  node tests/local-wasm-browser.mjs
+```
+
+The paint suite checks function only and prints timings as `PAINT_RESULT` lines; it
+never judges them. Compare builds on the same machine with the same settings.
+`CVD_PAINT_CASE` is only the label in the result; `CVD_PAINT_WASM` selects the module,
+and without it the bare chart is measured. Further options are in the file header.
 
 ### Order-book gate
 

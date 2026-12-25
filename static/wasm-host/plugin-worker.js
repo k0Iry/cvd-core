@@ -41,10 +41,10 @@ function hostCall (fn, prefix, bytes) {
   let st
   try { st = host[fn](...prefix, p, n) } finally { if (n) host.host_free(p, n) }
   const r = hostResult()
-  if (st !== 0) throw Object.assign(new Error(r.message), { code: r.code })
+  if (st !== 0) throw Object.assign(new Error(r.message), { code: r.code, reason: r.reason })
   return r
 }
-function hostStatus (st) { const r = hostResult(); if (st !== 0) throw Object.assign(new Error(r.message), { code: r.code }); return r }
+function hostStatus (st) { const r = hostResult(); if (st !== 0) throw Object.assign(new Error(r.message), { code: r.code, reason: r.reason }); return r }
 function fail (code, message) { return Object.assign(new Error(message), { code }) }
 
 // Copy the plugin's result slot after bounds/limit checks in Rust. MUST run
@@ -135,7 +135,7 @@ self.onmessage = async (ev) => {
     const fatal = m.type !== 'compute' || !NONFATAL.includes(code)
     if (fatal && host) { try { hostCall('host_poison', [], enc.encode(code === 'memory_limit' ? code : 'trap')) } catch (_) {} }
     const diag = { bucket: (e && e.code) ? null : bucket(e), phase: m.type === 'compute' ? 'compute' : m.type === 'load' ? 'load' : null, build: BUILD }
-    self.postMessage({ type: 'error', ...ids, code, message: String((e && e.message) || e), fatal, diag })
+    self.postMessage({ type: 'error', ...ids, code, message: String((e && e.message) || e), reason: e && e.reason, fatal, diag })
     if (fatal) self.close()
   }
 }

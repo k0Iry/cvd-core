@@ -5,7 +5,7 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, heldByLayout, readoutText, createOutputRenderer, createPriceAutoscale, createTimeLabelFormatters, createDisplayTimes, displayTimeZone, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-27"
+import { activeGroupOutput, buildRegistry, describePlugin, heldByLayout, readoutText, createOutputRenderer, createPriceAutoscale, createTimeLabelFormatters, createDisplayTimes, displayTimeZone, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint, barOpenTime, TF_SECONDS } from "./chart.js?v=local-wasm-27"
 import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-27"
 import { composeScreenshot } from "./screenshot.js?v=local-wasm-27"
 import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-27"
@@ -141,7 +141,7 @@ const { exchangeSel, symbolSel, marketSel, tfSel, displayTzSel, aggToggle, plugi
 // items: [{ id, name, meta, title, checked, disabled, fault?, params? }]
 // Local packages: an always-present "Import .wasm…" control (trusted native
 // file input, nothing uploaded), a status notice, and per-row Params/Remove.
-function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUninstall = null, onParams = null, parseParam = null, onPick = null, label = "Indicators" }) {
+function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUninstall = null, onParams = null, parseParam = null, onPick = null, candleLabel = null, formatPrice = String, label = "Indicators" }) {
     const doc = globalThis.document
     const win = globalThis.window ?? {}
     const make = (tag, className) => { const el = doc.createElement(tag); if (className) el.className = className; return el }
@@ -231,7 +231,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         r.id = item.id
         r.item = item
         // A replacement package with a different parameter schema invalidates the
-        // draft. Held rows carry no params at all and keep theirs.
+        // draft. Rows without a params list keep theirs.
         if (r.fields && item.params && r.schema !== paramSchema(item.params)) {
             if (!r.panel.hidden && item.params.length) {
                 const focused = r.panel.contains?.(doc.activeElement)
@@ -265,7 +265,8 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         if (!Number.isFinite(t)) return { error: "Enter UTC seconds" }
         if (!Number.isInteger(t)) return { error: "Time must be whole seconds" }
         if (t < 0 || t > 253402300799) return { error: "Time must be within 1970–9999 UTC" }
-        return { text: `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC` }
+        const utc = `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC`
+        return { text: [candleLabel?.(t), utc].filter(Boolean).join(" · ") }
     }
     function priceNote(text) {
         const v = String(text).trim() === "" ? NaN : Number(text)
@@ -273,8 +274,11 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         return v > 0 ? { text: "" } : { error: "Price must be above 0" }
     }
 
-    // time / price / color / anchor_point: labelled inputs, a live note (UTC
-    // preview or the reason a value is invalid) and one Pick button.
+    // time / price / color / anchor_point: labelled inputs, a live note (the
+    // chart candle at that time, if any, and exact UTC, or the reason a value
+    // is invalid) and one Pick button.
+    // A price may be shown shortened. dataset.raw then holds the exact number,
+    // which is what Apply reads until the user edits the field.
     function chartField(r, spec) {
         const name = spec.label || spec.key
         const anchor = spec.type === "anchor_point"
@@ -285,6 +289,14 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         const note = make("span", "plugin-param-note")
         note.id = `${popup.id || "plugin-menu"}-${r.id}-${spec.key}-note`
         const parts = []
+        const show = (type, input, value) => {
+            const raw = String(value ?? "")
+            input.value = type === "price" && Number.isFinite(value) ? formatPrice(value) : raw
+            const short = input.value !== raw && type === "price"
+            if (short) input.dataset.raw = raw; else delete input.dataset.raw
+            input.title = short ? `Exact price: ${raw}` : ""
+        }
+        const exact = input => input.dataset.raw ?? input.value
         const part = (type, text, value) => {
             const box = make("label", "plugin-param-part")
             const caption = make("span"); caption.textContent = text
@@ -292,10 +304,10 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             input.type = type === "color" ? "color" : "number"
             if (type !== "color") { input.min = "0"; input.step = type === "time" ? "1" : "any"; input.setAttribute("aria-describedby", note.id) }
             if (type === "time") input.max = "253402300799"
-            input.value = String(value ?? "")
+            show(type, input, value)
             input.dataset.param = spec.key
             if (anchor) { input.dataset.part = type; input.setAttribute("aria-label", `${name} ${type === "time" ? "time (UTC seconds)" : "price"}`) }
-            input.oninput = sync
+            input.oninput = () => { delete input.dataset.raw; input.title = ""; sync() }
             box.append(caption, input)
             wrap.append(box)
             parts.push({ type, input })
@@ -303,11 +315,12 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         }
         function sync() {
             const notes = parts.filter(p => p.type !== "color").map(p => {
-                const n = p.type === "time" ? timeNote(p.input.value) : priceNote(p.input.value)
+                const n = p.type === "time" ? timeNote(p.input.value) : priceNote(exact(p.input))
                 p.input.setAttribute("aria-invalid", String(!!n.error))
                 return n
             })
-            note.textContent = notes.map(n => n.error ?? n.text).filter(Boolean).join(" · ")
+            const text = notes.map(n => n.error ?? n.text).filter(Boolean).join(" · ")
+            if (note.textContent !== text) note.textContent = text
             note.dataset.invalid = String(notes.some(n => n.error))
             note.hidden = !note.textContent
         }
@@ -331,9 +344,10 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             field.pick = pick
         }
         wrap.append(note)
-        const read = p => parseParam({ ...spec, type: p.type }, p.input.value)
+        const read = p => parseParam({ ...spec, type: p.type }, exact(p.input))
         field.read = () => anchor ? Object.fromEntries(parts.map(p => [p.type, read(p)])) : read(parts[0])
-        field.set = point => { for (const p of parts) p.input.value = String(point[p.type]); sync() }
+        field.set = point => { for (const p of parts) show(p.type, p.input, point[p.type]); sync() }
+        field.sync = sync
         sync()
         return field
     }
@@ -429,6 +443,12 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         }
     }
 
+    // Candle labels follow the loaded bars, timeframe and display zone. Notes
+    // only: values and unsaved edits are untouched.
+    function refreshNotes() {
+        for (const r of rows.values()) if (open && r.panel && !r.panel.hidden) for (const f of r.fields ?? []) f.sync?.()
+    }
+
     function render(items, selected, status = null) {
         if (status && notice.textContent !== (status.text ?? "")) { notice.textContent = status.text ?? ""; notice.dataset.kind = status.kind ?? "" }
         const ids = items.map(item => item.id)
@@ -447,6 +467,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         const text = `${label} · ${selected}`
         if (triggerText.textContent !== text) triggerText.textContent = text
         trigger.title = `${selected} of ${items.filter(item => !item.disabled).length} indicators selected`
+        refreshNotes()
         if (open) position()
     }
 
@@ -472,6 +493,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         popup.hidden = !open
         trigger.setAttribute("aria-expanded", String(open))
         trigger.classList.toggle?.("active", open)
+        refreshNotes()
         if (open) position()
         if (!open && focusTrigger) trigger.focus?.()
     }
@@ -528,7 +550,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
     win.visualViewport?.addEventListener?.("scroll", reposition) // pinch-zoom pan
     doc.addEventListener?.("scroll", reposition, true) // includes toolbar scroll
 
-    return { render, trigger, handleKeydown, handlePointer, isOpen: () => open, close: () => setOpen(false) }
+    return { render, refreshNotes, trigger, handleKeydown, handlePointer, isOpen: () => open, close: () => setOpen(false) }
 }
 
 // Pure placement math (unit-tested with synthetic viewports). rect: trigger
@@ -782,6 +804,7 @@ function setDisplayTz(value) {
     // Re-applying the same formatters drops the library's cached labels.
     chart.applyOptions({ localization: { timeFormatter: timeLabels.timeFormatter }, timeScale: { tickMarkFormatter: timeLabels.tickMarkFormatter } })
     updateQualityReadout()
+    indicatorMenu?.refreshNotes()
     if (sourceEvidence) renderSourceStatus(sourceStatusDisplay(...sourceEvidence, displayTimes))
 }
 if (displayTzSel) {
@@ -804,7 +827,17 @@ applyTheme(mq.matches ? "night" : "day")
 onMediaQueryChange(mq, e => applyTheme(e.matches ? "night" : "day"))
 
 
+// Price-pane scale mode: a global view preference, like the display zone.
+const PRICE_SCALE_KEY = "cvd_price_scale"
+const PRICE_SCALE_MODES = [["balanced", "Balanced"], ["fit", "Fit Indicators"], ["price", "Price Only"]]
 const priceAutoscale = createPriceAutoscale()
+let priceScaleMode = "balanced"
+let priceScaleToggle = null
+try {
+    priceScaleMode = priceAutoscale.setMode(localStorage.getItem(PRICE_SCALE_KEY))
+} catch (error) {
+    console.warn("price scale mode could not be read", error)
+}
 // Added before every overlay: see createPriceAutoscale.
 const priceSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
     upColor: PRICE_UP_COLOR,
@@ -846,6 +879,7 @@ let indicatorsUnavailable = ""
 let paneSummaryEls = []
 let priceReadout = null // { button, panel } while the Price pane has readouts
 let pluginLayoutGeneration = 0
+let layoutPending = false // enabled set changed while hidden: registry rebuilt at the next paint
 const currentMode = () => useAggregateMode() ? "aggregate" : "source"
 // Renderers read results by canonical bar time; base bars are never modified.
 // Browser-computed results ONLY (server indicator outputs are ignored).
@@ -943,7 +977,10 @@ function forEachRenderer(callback) {
 // readout_only outputs get no renderer (never drawn, no native series).
 // LWC only keeps panes that hold a series, so a pane whose outputs may have none
 // (readouts, segmented lines) is reserved; panes are created in registry order.
+// With the same panes as before (a price overlay came or went) their
+// proportions stay, including ones the user dragged.
 function applyPluginDescriptors(descriptors, error = "") {
+    layoutPending = false
     indicatorsUnavailable = error
     const next = buildRegistry(descriptors)
     if (next.signature === registry.signature) {
@@ -951,6 +988,8 @@ function applyPluginDescriptors(descriptors, error = "") {
         renderPluginControls()
         return false
     }
+    const samePanes = paneHeightsInitialized && next.panes.map(p => p.id).join() === registry.panes.map(p => p.id).join()
+    const stretch = samePanes ? chart.panes().map(p => p.getStretchFactor?.()) : []
     forEachRenderer(renderer => renderer.destroy())
     renderers = new Map()
     for (const pane of reservedPanes) chart.removePane(pane.paneIndex())
@@ -963,7 +1002,8 @@ function applyPluginDescriptors(descriptors, error = "") {
         }
     }
     pluginLayoutGeneration += 1
-    paneHeightsInitialized = false
+    paneHeightsInitialized = stretch.length > 0 && stretch.every(Number.isFinite)
+    if (paneHeightsInitialized) chart.panes().forEach((pane, index) => pane.setStretchFactor(stretch[index]))
     renderedMode = null
     renderPluginControls()
     syncPaneLayout()
@@ -1187,17 +1227,37 @@ function invalidateLocalAt(times) {
 // plugins only through the coordinator. Neither path ever sees the other kind.
 let bookPanel = null
 const isBookRecord = r => isBookDescriptor(r?.descriptor)
-// Stored bar plugins over the layout budget (id -> reason): kept in storage and
-// removable, but never registered, drawn or run. Records are in import order,
-// in this session and after a reload. Recomputed only by registryFromRecords.
+// Enabled bar plugins over the layout budget (id -> reason): kept as stored,
+// but not registered, drawn or run until there is space. Records are in import
+// order, in this session and after a reload.
 let heldBars = new Map()
-const heldAmong = records => heldByLayout([...records.values()].filter(r => !isBookRecord(r)).map(r => r.descriptor))
+// A toggle that is not stored yet may still be reverted, so its indicator keeps
+// its share of the budget (not its panes or Worker) until the write settles.
+const usesBudget = r => !isBookRecord(r) && (r.enabled || pendingToggles.has(incarnations.get(r.id)))
+const heldAmong = records => heldByLayout([...records.values()].filter(usesBudget).map(r => r.descriptor))
 const barRuns = r => !!r?.enabled && !isBookRecord(r) && !heldBars.has(r.id)
-// Why this import (new or replacement) cannot be laid out: it would be held
-// itself, or would push out an indicator that is laid out now. "" = fits.
+const laidOut = () => [...localRecords.values()].filter(barRuns).map(descriptorView)
+// Why these records (new or changed) cannot be laid out: one would be held
+// itself, or push out an indicator that is laid out now. "" = fits.
+function layoutIssue(...changed) {
+    const next = new Map(localRecords)
+    for (const r of changed) next.set(r.id, r)
+    return [...heldAmong(next)].find(([id]) => changed.some(r => r.id === id) || !heldBars.has(id))?.[1] ?? ""
+}
+// An import must fit on its own even when disabled; the page budget only
+// matters for replacing an enabled indicator.
 function importLayoutIssue(descriptor) {
-    const held = heldAmong(new Map(localRecords).set(descriptor.id, { descriptor }))
-    return [...held].find(([id]) => id === descriptor.id || !heldBars.has(id))?.[1] ?? ""
+    const { id } = descriptor
+    const alone = isBookDescriptor(descriptor) ? "" : heldByLayout([descriptor]).get(id)
+    return alone || layoutIssue({ ...localRecords.get(id), id, descriptor })
+}
+// Replacement already checked but not swapped in yet: whatever is enabled
+// meanwhile must fit beside both versions.
+let pendingSwap = null
+function enableLayoutIssue(record) {
+    const on = { ...record, enabled: true }
+    const swap = pendingSwap && { ...(pendingSwap.id === record.id ? on : localRecords.get(pendingSwap.id)), ...pendingSwap }
+    return layoutIssue(on) || (swap ? layoutIssue(on, swap) : "")
 }
 function bookSource() { return { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value } }
 function syncBookPanel() {
@@ -1305,9 +1365,18 @@ function descriptorView({ descriptor, params }) {
 
 function registryFromRecords() {
     heldBars = heldAmong(localRecords)
-    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r) && !heldBars.has(r.id)).map(descriptorView), localUnavailable)
+    applyPluginDescriptors(laidOut(), localUnavailable)
     // Uninstalled or replaced: the form that asked for the pick is gone.
     if (chartPick && localRecords.get(chartPick.id)?.descriptor !== chartPick.descriptor) cancelChartPick()
+}
+
+// The enabled set changed: only running indicators have panes, series and a
+// Worker. While hidden the chart part waits for the next visible paint.
+function relayout() {
+    if (visualWorkSuspended()) { heldBars = heldAmong(localRecords); layoutPending = true }
+    else registryFromRecords()
+    syncLocalCompute()
+    applyPluginVisibility()
 }
 
 // A saved parameter can only change bound colours: recolour that indicator's live
@@ -1315,8 +1384,8 @@ function registryFromRecords() {
 // A renderer keeps its own style object; the registry takes the new signature,
 // so a later replacement still compares against what is drawn.
 function recolorFromRecords(id) {
-    const next = buildRegistry([...localRecords.values()].filter(r => !isBookRecord(r) && !heldBars.has(r.id)).map(descriptorView))
-    if (next.signature !== registry.signature) {
+    const next = buildRegistry(laidOut())
+    if (!layoutPending && next.signature !== registry.signature) {
         for (const { key, style } of next.plugins.find(p => p.id === id)?.outputs ?? []) {
             const renderer = renderers.get(key)
             if (!renderer || JSON.stringify(renderer.output.style) === JSON.stringify(style)) continue
@@ -1331,10 +1400,10 @@ function recolorFromRecords(id) {
 
 // Notices are bounded to 160 code points; the middle goes, so both the subject
 // and the trailing error/outcome stay readable.
-function setImportNotice(kind, text) {
+function setImportNotice(kind, text, op = currentOp) {
     const chars = [...text]
     if (chars.length > 160) text = `${chars.slice(0, 80).join("")}…${chars.slice(-79).join("")}`
-    importNotice = { kind, text, seq: importNotice.seq + 1, op: currentOp }
+    importNotice = { kind, text, seq: importNotice.seq + 1, op }
     renderIndicatorMenu()
 }
 
@@ -1423,6 +1492,7 @@ async function importLocalFileNow(file) {
         const previous = decision.previous
         const issue = importLayoutIssue(approved.descriptor)
         if (issue) { setImportNotice("error", `${file.name}: ${issue} — ${previous ? "previous version kept" : "not imported"}`); return }
+        if (previous) pendingSwap = { id: previous.id, descriptor: approved.descriptor }
         // Replacement: validate the ACTUAL migrated params against the new
         // package (plugin create) BEFORE the durable swap; on rejection the
         // previous package stays installed and running unchanged.
@@ -1460,6 +1530,8 @@ async function importLocalFileNow(file) {
         try { localHost.disable(probe) } catch (_) {}
         const msg = importMessage(error)
         setImportNotice("error", `${file?.name ?? "file"}: ${msg.text}`)
+    } finally {
+        pendingSwap = null
     }
 }
 
@@ -1470,6 +1542,7 @@ async function uninstallLocalPluginNow(id) {
     // Durable delete first: on storage failure the row stays (truthful state).
     try { await localDb.delete(id) } catch (error) { setImportNotice("error", `${record.name}: removal not saved (${importMessage(error).text})`); return }
     localRecords.delete(id)
+    pendingToggles.delete(incarnations.get(id))
     incarnations.delete(id); latestToggle.delete(id); committedEnabled.delete(id)
     dropLocalValues(id)
     // Registry first: the freed space may admit held plugins, which then start.
@@ -1513,7 +1586,7 @@ function pluginStateSummary() {
     const notes = []
     if (indicatorsUnavailable) notes.push(`Indicators unavailable: ${indicatorsUnavailable}`)
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
-    for (const [id, reason] of heldBars) notes.push(`${localRecords.get(id)?.name ?? id} not running: ${reason}`)
+    for (const [id, reason] of heldBars) if (localRecords.get(id)?.enabled) notes.push(`${localRecords.get(id).name ?? id} not running: ${reason}`)
     for (const plugin of registry.plugins) {
         const fault = pluginFault(plugin)
         if (fault && pluginEnabled(plugin)) { const dt = pluginDiagText(plugin); notes.push(`${plugin.label} ${faultText(fault)}${dt ? ` · diagnostic: ${dt}` : ""}`) }
@@ -1546,26 +1619,22 @@ function renderIndicatorMenu() {
     indicatorMenu ??= createIndicatorMenu({ container: pluginControlsEl, popup: pluginMenuEl, onToggle: setPluginEnabled,
         onImport: file => importLocalFile(file), onUninstall: id => uninstallLocalPlugin(id),
         onParams: (id, values) => { const record = localRecords.get(id); if (record) setLocalParams(id, approveMeta(record.descriptor, values, true).params) },
-        parseParam: parseParamInput, onPick: beginChartPick })
+        parseParam: parseParamInput, onPick: beginChartPick, candleLabel, formatPrice: formatParamPrice })
+    const rejected = new Set(registry.rejected.map(r => r.id)), registered = new Set(registry.plugins.map(p => p.id))
     const items = [
-        ...registry.plugins.map(plugin => {
+        // Bar plugins in import order, laid out or not. One over the budget says
+        // why it is not running; it can still be unticked, edited or removed.
+        ...[...localRecords.values()].filter(r => !isBookRecord(r) && (registered.has(r.id) || !rejected.has(r.id))).map(record => {
+            const plugin = describePlugin(record.descriptor)
             const fault = pluginFault(plugin)
-            const record = localRecords.get(plugin.id)
+            const held = record.enabled ? heldBars.get(record.id) : undefined
             const state = localCompute?.runtime(plugin.id)?.state
-            const live = pluginEnabled(plugin) && !fault && state === "starting" ? " · starting" : ""
+            const live = held ? ` · not running: ${held}` : record.enabled && !fault && state === "starting" ? " · starting" : ""
             const dt = fault ? pluginDiagText(plugin) : ""
             return { id: plugin.id, name: plugin.label, meta: fault ? `${plugin.version} · ${faultText(fault)}` : `${plugin.version}${live}`,
-                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record?.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}`,
-                checked: pluginEnabled(plugin), disabled: false, fault: !!fault, diag: dt,
-                params: (record?.descriptor?.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
-        }),
-        // Over the layout budget: removable row, saved enabled/params untouched.
-        ...[...heldBars].map(([id, reason]) => {
-            const { descriptor, fileName } = localRecords.get(id)
-            const name = descriptor.name || id
-            return { id, name, meta: `${descriptor.version} · not running: ${reason}`,
-                title: `${name} ${descriptor.version} · local file ${fileName ?? ""} · not running: ${reason}. File and settings are kept.`,
-                checked: false, disabled: true }
+                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}${held ? `${live}. File and settings are kept.` : ""}`,
+                checked: record.enabled === true, disabled: false, fault: !!fault, diag: dt,
+                params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
         }),
         // Order-book plugins: same import/enable/params/uninstall row, panel status as meta.
         ...[...localRecords.values()].filter(isBookRecord).map(record => {
@@ -1579,7 +1648,7 @@ function renderIndicatorMenu() {
                 params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key], ...(avail[spec.key] ? { unavailable: avail[spec.key] } : {}) })) }
         }),
     ]
-    indicatorMenu.render(items, registry.plugins.filter(pluginEnabled).length + [...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).length, importNotice)
+    indicatorMenu.render(items, items.filter(item => item.checked).length, importNotice)
 }
 
 // ------------------------------------------------- chart pick (form drafts)
@@ -1613,6 +1682,27 @@ function pickedPoint(canvas, event) {
     if (!bar || index === null || !Number.isFinite(priceSeries.dataByIndex(index)?.close)) return null
     const price = priceSeries.coordinateToPrice(y)
     return Number.isFinite(price) && price > 0 ? { time: bar.time, price } : null
+}
+
+// Open–end of the loaded candle at exactly this canonical end second, in the
+// display zone. Null for any other instant: it is then only an absolute time.
+function candleLabel(time) {
+    const tf = tfSel.value, bar = page.bars[barIndexByTime(page.bars, time)]
+    if (!bar || !(barClose(bar, useAggregateMode()) > 0)) return null
+    const start = barOpenTime(time, tf)
+    if (start + TF_SECONDS[tf] - 1 !== time) return null
+    const from = displayTimes.stamp(start * 1000), to = displayTimes.stamp(time * 1000)
+    const [day, clock, offset] = from.split(" "), [endDay, endClock, endOffset] = to.split(" ")
+    return day === endDay && offset === endOffset ? `Candle ${day} ${clock}–${endClock} ${offset}` : `Candle ${from} – ${to}`
+}
+
+// Parameter price text. A pixel-derived price has some 16 digits: show the two
+// decimals of the price axis, or five significant digits where two would lose
+// a small price. This is not the market's tick size. Anything a person would
+// type (up to ten significant digits) is shown whole.
+function formatParamPrice(price) {
+    if (!(price > 0) || Number(price.toPrecision(10)) === price) return String(price)
+    return price.toFixed(Math.min(100, Math.max(2, 4 - Math.floor(Math.log10(price)))))
 }
 
 function beginChartPick(id, spec, done) {
@@ -1696,12 +1786,13 @@ function renderPaneLabels() {
         el.className = "pane-label"
         el.dataset.pane = pane.id
         const price = pane.id === "price"
-        if (price && !pane.outputs.some(isPriceReadout)) { el.textContent = "Price"; return el }
+        if (price && !pane.outputs.some(isPriceReadout)) { el.textContent = "Price"; appendPriceScale(el); return el }
         el.classList.add(price ? "price-pane-label" : "plugin-pane-label")
         const title = document.createElement("span")
         title.className = "pane-title"
         title.textContent = pane.label
         el.append(title)
+        if (price) appendPriceScale(el)
         for (const group of pane.groups.values()) {
             const select = document.createElement("select")
             select.setAttribute("aria-label", `${group.label} mode`)
@@ -1725,6 +1816,63 @@ function renderPaneLabels() {
         return el
     }))
     updateFlowReadout()
+}
+
+// An explicit choice returns the price pane to autoscale, even from a manual
+// scale. LWC recalculates an already automatic scale only on a range write, so
+// the current range is written back unchanged.
+function setPriceScaleMode(value) {
+    priceScaleMode = priceAutoscale.setMode(value)
+    try {
+        localStorage.setItem(PRICE_SCALE_KEY, priceScaleMode)
+    } catch (error) {
+        console.warn("price scale mode could not be saved", error)
+    }
+    priceSeries.priceScale().applyOptions({ autoScale: true })
+    const range = chart.timeScale().getVisibleLogicalRange()
+    if (!range) return
+    programmaticRangeChange = true
+    chart.timeScale().setVisibleLogicalRange(range)
+    releaseProgrammaticRangeChange()
+}
+
+// One button and popover, reused by every label rebuild. The panel lives outside
+// the labels, so a rebuild neither closes it nor adds a select to the pane.
+function appendPriceScale(el) {
+    if (!priceScaleToggle) {
+        const button = document.createElement("button"), panel = document.createElement("div")
+        if (!("popover" in panel)) return
+        const label = document.createElement("label"), select = document.createElement("select")
+        button.type = "button"
+        button.className = "price-scale-toggle"
+        button.title = "Price scale"
+        button.setAttribute("aria-label", button.title)
+        select.id = "price-scale-mode"
+        for (const [value, text] of PRICE_SCALE_MODES) {
+            const option = document.createElement("option")
+            option.value = value
+            option.textContent = text
+            select.append(option)
+        }
+        select.value = priceScaleMode
+        select.onchange = () => setPriceScaleMode(select.value)
+        label.htmlFor = select.id
+        label.textContent = "Price scale"
+        panel.className = "price-scale-panel"
+        panel.popover = "auto"
+        panel.append(label, select)
+        button.popoverTargetElement = panel
+        panel.addEventListener("beforetoggle", event => {
+            if (event.newState !== "open") return
+            const box = button.getBoundingClientRect()
+            panel.style.left = `${Math.max(8, Math.min(box.left, innerWidth - 248))}px`
+            panel.style.top = `${Math.max(8, Math.min(box.bottom + 4, innerHeight - 72))}px`
+        })
+        document.body.append(panel)
+        priceScaleToggle = button
+    }
+    el.classList.add("price-pane-label")
+    el.append(priceScaleToggle)
 }
 
 // The Price summary may be ellipsized; this native popover shows it in full,
@@ -1780,29 +1928,42 @@ function updatePriceReadout(parts) {
 // equality); a superseded failure never overrides newer intent. Every op ends
 // in a receipt: pending -> committed (IDB transaction complete) | failed |
 // superseded | dropped. The UI never claims durable success before commit.
-const toggleReceipts = []
+// Enabling over the layout budget is refused up front: no receipt, no write.
+const toggleReceipts = []         // diagnostics only: the last 200
+const pendingToggles = new Map()   // incarnation -> toggles not settled yet (absent = none)
 const latestToggle = new Map()     // id -> seq of latest toggle intent
 const committedEnabled = new Map() // id -> last durably stored enabled
 const incarnations = new Map()     // id -> token (kept by replacement, new on import/uninstall)
 let incarnationSeq = 0
 function incarnationOf(id) { if (!incarnations.has(id)) incarnations.set(id, ++incarnationSeq); return incarnations.get(id) }
 let toggleSeq = 0
+function settleToggle(receipt, state) {
+    if (receipt.state === "pending") {
+        const left = (pendingToggles.get(receipt.inc) ?? 0) - 1   // uninstall already cleared it
+        if (left > 0) pendingToggles.set(receipt.inc, left)
+        else pendingToggles.delete(receipt.inc)
+    }
+    receipt.state = state
+}
 function setPluginEnabled(pluginId, enabled) {
     const record = localRecords.get(pluginId)
     if (!record || record.enabled === enabled) return
+    const issue = enabled ? enableLayoutIssue(record) : ""
+    if (issue) { setImportNotice("error", `${record.name}: ${issue} — not enabled`, { type: "toggle", id: pluginId }); return }
     const receipt = { seq: ++toggleSeq, id: pluginId, inc: incarnationOf(pluginId), requested: enabled, state: "pending" }
     toggleReceipts.push(receipt)
     if (toggleReceipts.length > 200) toggleReceipts.splice(0, toggleReceipts.length - 200)
+    pendingToggles.set(receipt.inc, (pendingToggles.get(receipt.inc) ?? 0) + 1)
     latestToggle.set(pluginId, receipt.seq)
     applyEnabled(record, enabled)
     return registryOp({ type: "toggle", id: pluginId, seq: receipt.seq }, async () => {
         const current = () => incarnations.get(pluginId) === receipt.inc ? localRecords.get(pluginId) : undefined
         let target = current()
-        if (!localDb || !target) { receipt.state = "dropped"; return }
+        if (!localDb || !target) { settleToggle(receipt, "dropped"); return }
         try {
             await localDb.put({ ...target, enabled })
             committedEnabled.set(pluginId, enabled)
-            receipt.state = "committed"
+            settleToggle(receipt, "committed")
             // Same-plugin stale toggle failure no longer describes the current
             // outcome once a later toggle commits; other receipts untouched.
             if (importNotice.kind === "error" && importNotice.op?.type === "toggle" && importNotice.op.id === pluginId && latestToggle.get(pluginId) === receipt.seq)
@@ -1810,24 +1971,26 @@ function setPluginEnabled(pluginId, enabled) {
         } catch (error) {
             target = current()
             if (latestToggle.get(pluginId) === receipt.seq && target) {
-                receipt.state = "failed"
+                settleToggle(receipt, "failed")
                 const stored = committedEnabled.get(pluginId) ?? !enabled
                 if (target.enabled !== stored) applyEnabled(target, stored)
                 setImportNotice("error", `${record.name}: ${enabled ? "enable" : "disable"} not saved (${importMessage(error).text}) — reverted`)
             } else {
-                receipt.state = "superseded"
+                settleToggle(receipt, "superseded")
             }
+        } finally {
+            // This write settled, so its share may now go to a held indicator.
+            if (heldBars.size) relayout()
         }
     })
 }
 function applyEnabled(record, enabled) {
     record.enabled = enabled
-    // Disable = stop compute and release the Worker/instance now; row, file
-    // and params stay. Re-enable after a fault is the explicit user retry.
+    // Disable = stop compute and release the Worker, panes and series now; row,
+    // file and params stay. Re-enable after a fault is the explicit user retry.
     localCompute?.clearFault(record.id)
     if (!enabled) dropLocalValues(record.id)
-    syncLocalCompute()
-    applyPluginVisibility()
+    relayout()
 }
 
 function setGroupMode(groupKey, outputKey) {
@@ -2000,6 +2163,18 @@ new ResizeObserver(() => {
     if (!visualWorkSuspended()) layoutPaneLabels()
 }).observe(chartEl)
 
+// While #wrap overflows, vertical swipes over the plot must scroll it, not pan
+// the price. LWC reads vertTouchDrag live on touchmove and shares it with the
+// price axis, so decide per gesture: axis drags keep scaling, and content that
+// grows without resizing the chart (book panel) is still seen.
+chartEl.addEventListener("touchstart", event => {
+    if (event.touches.length !== 1) return
+    const wrap = chartEl.parentElement
+    const onPlot = event.touches[0].clientX < chartEl.getBoundingClientRect().left + chartEl.clientLeft + chart.timeScale().width()
+    const vertTouchDrag = !(onPlot && wrap.scrollHeight > wrap.clientHeight + 1)
+    if (chart.options().handleScroll.vertTouchDrag !== vertTouchDrag) chart.applyOptions({ handleScroll: { vertTouchDrag } })
+}, { capture: true, passive: true })
+
 function releaseProgrammaticRangeChange() {
     if (rangeReleaseFrame !== null) cancelAnimationFrame(rangeReleaseFrame)
     rangeReleaseFrame = requestAnimationFrame(() => {
@@ -2042,21 +2217,45 @@ function reanchorRange(previous, next, range) {
     return { from, to: from + (range.to - range.from) }
 }
 
+// Every window change resubmits every series, so the current window is kept
+// while it still covers the viewport:
+//  - size: nominal for narrow views. A view over half of nominal gets 2.5 more
+//    buffers, room to pan about half a screen each way; very wide views get one
+//    buffer per side.
+//  - floor: one buffer under the roomy size, or nominal for narrow views, or the
+//    whole cache when that is shorter, so a short first page is replaced once
+//    older history lands.
+//  - guard: half a buffer beyond each visible edge. Real cache edges need none
+//    (overscroll there is whitespace, not missing bars).
+//  - ceiling: one buffer over size, rising with the span to three buffers for
+//    very wide views. A whole cache already submitted for a wide view may stay up
+//    to two buffers over nominal: trimming its ends costs more than keeping it.
+// A roomy window stays roomy until the view falls below a third of nominal, so
+// zoom jitter cannot alternate between the two sizes. A roomy replacement is the
+// whole cache when it would leave out no more than two buffers in total.
 function selectRenderWindow(range) {
     const count = page.bars.length
-    const width = range ? Math.max(1, range.to - range.from + 1) : historyPageSize()
-    const size = Math.min(count, Math.max(CONFIG.RENDER_WINDOW_SIZE, Math.ceil(width) + 2 * CONFIG.RENDER_WINDOW_BUFFER))
-    const previousStart = renderedWindow.bars.length ? barIndexByTime(page.bars, renderedWindow.bars[0].time) : -1
-    const margin = CONFIG.RENDER_WINDOW_BUFFER / 2
-    const previousSize = renderedWindow.bars.length
-    if (range && previousStart >= 0 && previousSize >= size && previousSize <= size + CONFIG.RENDER_WINDOW_BUFFER &&
-        range.from >= previousStart + (previousStart > 0 ? margin : 0) &&
-        range.to <= previousStart + previousSize - 1 - (previousStart + previousSize < count ? margin : 0)) {
-        return { start: previousStart, end: previousStart + previousSize }
+    const nominal = CONFIG.RENDER_WINDOW_SIZE
+    const buffer = CONFIG.RENDER_WINDOW_BUFFER
+    const width = Math.ceil(range ? Math.max(1, range.to - range.from + 1) : historyPageSize())
+    const start = renderedWindow.bars.length ? barIndexByTime(page.bars, renderedWindow.bars[0].time) : -1
+    const end = start < 0 ? start : Math.min(count, start + renderedWindow.bars.length)
+    const kept = end - start
+    const roomyFloor = Math.min(count, nominal + 1.5 * buffer)
+    const roomy = !!range && width > nominal / (start >= 0 && kept >= roomyFloor ? 3 : 2)
+    const size = Math.min(count, Math.max(roomy ? nominal + 2.5 * buffer : nominal, width + 2 * buffer))
+    if (range && start >= 0) {
+        const guard = buffer / 2
+        const covered = (start === 0 || range.from >= start + guard) && (end === count || range.to <= end - 1 - guard)
+        const floor = roomy ? roomyFloor : Math.min(count, nominal)
+        const wholeLimit = renderedWindow.expanded && start === 0 && renderedWindow.bars.length === count ? nominal + 2 * buffer : 0
+        const ceiling = Math.max(size + buffer, width + 5 * buffer, wholeLimit)
+        if (covered && kept >= floor && kept <= ceiling) return { start, end }
     }
+    if (roomy && count <= size + 2 * buffer) return { start: 0, end: count }
     const center = range ? (range.from + range.to) / 2 : count - size / 2
-    const start = Math.max(0, Math.min(count - size, Math.floor(center - size / 2)))
-    return { start, end: start + size }
+    const next = Math.max(0, Math.min(count - size, Math.floor(center - size / 2)))
+    return { start: next, end: next + size }
 }
 
 function refreshRenderWindow(range) {
@@ -2545,6 +2744,7 @@ function setBars(bars, keepRange = null, dataKind = null) {
         queueChartRender(keepRange)
         return
     }
+    if (layoutPending) registryFromRecords()
     // Dataset reset (reload/source/timeframe; deferred to first visible paint
     // when hidden): clear the old dataset's native crosshair BEFORE its data is
     // removed. UI semantics, not a crash guard: on 5.3 without this clear the
@@ -2567,7 +2767,10 @@ function setBars(bars, keepRange = null, dataKind = null) {
     const mode = `${useAggregateMode()}:${tfSel.value}:${pluginLayoutGeneration}`
     const needsData = initialViewportPending || mode !== renderedMode || previousBar !== renderedPreviousBar ||
         visibleBars.length !== renderedWindow.bars.length || visibleBars.some((bar, index) => bar !== renderedWindow.bars[index])
-    renderedWindow = { start: next.start, bars: visibleBars }
+    // Marks a whole cache submitted above the narrow-view ceiling, as opposed to
+    // a default window that live bars grew; see selectRenderWindow.
+    const expanded = visibleBars.length === page.bars.length && visibleBars.length > CONFIG.RENDER_WINDOW_SIZE + CONFIG.RENDER_WINDOW_BUFFER
+    renderedWindow = { start: next.start, bars: visibleBars, expanded }
     renderedMode = mode
     labelTf = tfSel.value
     renderedPreviousBar = previousBar
@@ -2577,6 +2780,7 @@ function setBars(bars, keepRange = null, dataKind = null) {
         priceSeries.setData(pricePointsForBars(visibleBars, previousBar))
         clearScheduledSegmentedRefresh()
         syncPluginSeries(visibleBars, true, datasetReset)
+        indicatorMenu?.refreshNotes()
     }
     const timelineChanged = syncTimeline(page.bars)
     if (visualOptionsPending) {

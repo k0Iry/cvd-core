@@ -106,3 +106,85 @@ test('separate panes keep native autoscale, dual range included', () => {
     assert.deepEqual(separate.map(s => s.type).sort(), ['DualRange', 'Histogram', 'Line'])
     for (const series of separate) assert.equal('autoscaleInfoProvider' in series.options, false, series.type)
 })
+
+// Scale modes. pass() is one autoscale pass: candles first, then one overlay.
+// With candles at 100..110, balanced reaches 90..120 and fit reaches 20..190.
+const scaleIn = mode => h.run(`createPriceAutoscale(${mode === undefined ? '' : JSON.stringify(mode)})`)
+const pass = (scale, overlay, candles = info(100, 110)) => {
+    assert.equal(scale.candles(() => candles), candles, 'candle range is never changed')
+    return plain(scale.overlay(() => overlay))
+}
+
+test('scale modes: balanced reaches one span per side, fit eight, price ignores overlays', () => {
+    const cases = [
+        // overlay, balanced, fit
+        [[98, 112], [98, 112], [98, 112], 'near'],
+        [[0, 500], [90, 120], [20, 190], 'crosses both limits'],
+        [[0, 105], [90, 105], [20, 105], 'crosses below'],
+        [[105, 500], [105, 120], [105, 190], 'crosses above'],
+        [[20, 190], [90, 120], [20, 190], 'exactly at the fit reach'],
+        [[0, 30], null, [20, 30], 'below the candles, crossing the fit limit'],
+        [[180, 500], null, [180, 190], 'above the candles, crossing the fit limit'],
+        [[0, 19], null, null, 'wholly below'],
+        [[191, 500], null, null, 'wholly above'],
+    ]
+    const balanced = scaleIn('balanced'), fit = scaleIn('fit'), price = scaleIn('price')
+    for (const [range, inBalanced, inFit, name] of cases) {
+        assert.deepEqual(pass(balanced, info(...range)), inBalanced && info(...inBalanced), `balanced: ${name}`)
+        assert.deepEqual(pass(fit, info(...range)), inFit && info(...inFit), `fit: ${name}`)
+        assert.equal(pass(price, info(...range)), null, `price: ${name}`)
+    }
+    assert.deepEqual(pass(fit, { ...info(0, 500), margins: { above: 4, below: 2 } }),
+        { ...info(20, 190), margins: { above: 4, below: 2 } }, 'other autoscale fields survive in fit')
+})
+
+test('setMode returns the effective mode; unknown names mean balanced', () => {
+    const wide = info(0, 500), scale = scaleIn()
+    assert.deepEqual(pass(scale, wide), info(90, 120), 'balanced by default')
+    for (const [mode, expected] of [['fit', info(20, 190)], ['price', null], ['balanced', info(90, 120)]]) {
+        assert.equal(scale.setMode(mode), mode)
+        assert.deepEqual(pass(scale, wide), expected, mode)
+    }
+    // Inherited object keys must not pass for modes.
+    for (const unknown of [undefined, null, '', 'FIT', 'nope', 8, 'toString', 'constructor', '__proto__']) {
+        scale.setMode('fit')
+        assert.equal(scale.setMode(unknown), 'balanced', `setMode ${String(unknown)}`)
+        assert.deepEqual(pass(scale, wide), info(90, 120), `after setMode ${String(unknown)}`)
+        assert.deepEqual(pass(scaleIn(unknown), wide), info(90, 120), `initial ${String(unknown)}`)
+    }
+})
+
+test('each price scale keeps its own mode', () => {
+    const fit = scaleIn('fit'), other = scaleIn()
+    other.setMode('price')
+    assert.deepEqual(pass(fit, info(0, 500)), info(20, 190))
+    assert.equal(pass(other, info(0, 500)), null)
+})
+
+test('fit stays bounded for absurd overlay values and recovers on the next pass', () => {
+    const scale = scaleIn('fit')
+    assert.deepEqual(pass(scale, info(-1e300, 1e300)), info(20, 190))
+    assert.deepEqual(pass(scale, info(-1e300, 105)), info(20, 105))
+    assert.equal(pass(scale, info(1e300, 1e300)), null)
+    assert.equal(pass(scale, info(-1e300, -1e300)), null)
+    assert.deepEqual(pass(scale, info(98, 112)), info(98, 112), 'nothing absurd is remembered')
+})
+
+test('flat candles give no mode any reach, and reach returns with the candle span', () => {
+    const flat = info(100, 100)
+    for (const [mode, recovered] of [['balanced', info(90, 120)], ['fit', info(20, 190)]]) {
+        const scale = scaleIn(mode)
+        assert.deepEqual(pass(scale, info(90, 110), flat), flat, mode)
+        assert.equal(pass(scale, info(101, 102), flat), null, mode)
+        assert.deepEqual(pass(scale, info(0, 500)), recovered, `${mode} recovers`)
+    }
+    assert.equal(pass(scaleIn('price'), info(90, 110), flat), null)
+})
+
+test('the mode survives a pass without visible candles', () => {
+    const scale = scaleIn('fit'), far = info(5, 900)
+    assert.deepEqual(pass(scale, far), info(20, 190))
+    assert.deepEqual(pass(scale, far, null), far, 'native scaling without candles')
+    assert.equal(pass(scale, null), null, 'missing overlay data stays missing')
+    assert.deepEqual(pass(scale, far), info(20, 190), 'still fit when candles return')
+})

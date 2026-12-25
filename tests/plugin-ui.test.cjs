@@ -121,7 +121,9 @@ test('generic non-LEVELS descriptor-only plugin: own panes, toggle and widths wi
     h.run('__applyLocal("example.other", "source", { times: [120], series: { a: { type: "line", values: [0] }, b: { type: "histogram", values: [3] } } }); refreshPluginOutputs(new Set(["example.other"]), false)')
     assert.deepEqual(plain(a.data), [{ time: 60 }, { time: 120, value: 0 }])
     h.run('(() => { const i = __pluginRows().find(c => c.dataset.plugin === "example.other").children[0]; i.checked = false; i.onchange() })()')
-    assert.deepEqual(plain(a.data), [])
+    h.flushFrames()
+    assert.equal(a.removed, true, 'disabled: its series and panes are released')
+    assert.deepEqual(plain(h.run('registry.panes.map(p => p.id)')), ['price', 'cvd:cvd', 'flow:flow'])
 })
 
 // Base WS rev fence (connection epoch) and retired server indicator* frames,

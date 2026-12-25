@@ -655,3 +655,161 @@ for (const hidden of [false, true]) for (const [from, to] of [['flow/buy_sell', 
         assert.deepEqual(JSON.parse(h.run(`JSON.stringify(${other}.data.map(p => p.time))`)), [300, 600], 'revealed mode matches new cache')
     })
 }
+
+// Wide zoom (beyond the default window's spare capacity). `view` mimics a
+// native gesture: LWC moves its own range first, then notifies the app.
+const WIDE_CENTER = 8000
+const wideRange = (width, center = WIDE_CENTER) => ({ from: center - (width - 1) / 2, to: center + (width - 1) / 2 })
+function wideHarness(width, { count = 16000, initial = wideRange(width) } = {}) {
+    const h = harness()
+    const bars = Array.from({ length: count }, (_, index) => bar((index + 1) * 60))
+    h.run('modeConnectionsReady = true')
+    h.run(`setBars(${JSON.stringify(bars)}, ${JSON.stringify(initial)})`)
+    h.flushFrames()
+    h.run('page.reachedStart = true; page.reachedEnd = true')
+    const margin = h.run('CONFIG.RENDER_WINDOW_BUFFER') / 2
+    const size = () => h.run('renderedWindow.bars.length')
+    function view(range) {
+        const before = h.series[0].data
+        h.run(`chart.timeScale().setVisibleLogicalRange(${JSON.stringify(range)})`)
+        h.writes.length = 0
+        h.emit('chart', 'range', range)
+        const queued = h.run('chartRenderFrame !== null')
+        h.flushFrames()
+        const label = `${range.from}..${range.to}`
+        const start = h.run('renderedWindow.start'), data = h.series[0].data
+        assert.ok(range.from - start >= margin, `left margin at ${label}`)
+        assert.ok(start + data.length - 1 - range.to >= margin, `right margin at ${label}`)
+        assert.equal(data[0].time, bars[start].time, `candle coordinates at ${label}`)
+        assert.equal(data.at(-1).time, bars[start + data.length - 1].time, `candle coordinates at ${label}`)
+        assert.deepEqual(JSON.parse(h.run('JSON.stringify(currentChartRange())')), range, `viewport drift at ${label}`)
+        assert.equal(h.writes.includes('range'), false, `native gesture is not overwritten at ${label}`)
+        const reset = data !== before
+        assert.equal(queued, reset, `render callback only for a new window at ${label}`)
+        if (!reset) assert.equal(h.writes.includes('setData'), false, `kept window writes no data at ${label}`)
+        return reset
+    }
+    return { h, view, size }
+}
+
+test('gentle centred zoom-out past the default window reuses spare capacity', () => {
+    const { view } = wideHarness(2200)
+    let resets = 0
+    for (let width = 2200; width <= 2500; width += 10) if (view(wideRange(width))) resets++
+    assert.ok(resets <= 2, `30 wheel steps caused ${resets} full window resets`)
+})
+
+test('large drag while zoomed wide recentres the window exactly once', () => {
+    const { h, view } = wideHarness(2500)
+    const target = wideRange(2500, WIDE_CENTER + 1500)
+    assert.equal(view(target), true)
+    const middle = h.run('renderedWindow.start + renderedWindow.bars.length / 2')
+    assert.ok(Math.abs(middle - (WIDE_CENTER + 1500)) <= 1, `window centre ${middle}`)
+    assert.equal(view(target), false, 'replaying the same range is free')
+})
+
+test('narrowing from a wide zoom releases the oversized window', () => {
+    const jump = wideHarness(6000)
+    assert.ok(jump.size() >= 6000)
+    assert.equal(jump.view(wideRange(20)), true)
+    assert.equal(jump.size(), jump.h.run('CONFIG.RENDER_WINDOW_SIZE'))
+
+    const gradual = wideHarness(4000)
+    let resets = 0
+    for (let width = 4000; width >= 20; width -= 20) if (gradual.view(wideRange(width))) resets++
+    assert.ok(resets <= 4, `gradual narrowing caused ${resets} resets`)
+    assert.ok(gradual.size() <= gradual.h.run('CONFIG.RENDER_WINDOW_SIZE + CONFIG.RENDER_WINDOW_BUFFER'))
+})
+
+for (const [name, first, step] of [['grow', 2200, 10], ['shrink', 4000, -10]]) {
+    test(`wheel jitter around the ${name} threshold does not toggle the window`, () => {
+        const { view } = wideHarness(first)
+        let width = first, steps = 0
+        do { width += step; assert.ok(++steps < 200, `${name} threshold must exist`) } while (!view(wideRange(width)))
+        let resets = 0
+        for (let cycle = 0; cycle < 10; cycle++) for (const next of [width - step, width, width + step, width]) if (view(wideRange(next))) resets++
+        assert.equal(resets, 0)
+    })
+}
+
+test('a short initial window still expands to the default once history is cached', () => {
+    const h = harness()
+    const bars = Array.from({ length: 16000 }, (_, index) => bar((index + 1) * 60))
+    h.run('modeConnectionsReady = true')
+    h.run(`setBars(${JSON.stringify(bars.slice(15000))}, {from:500,to:520})`)
+    h.flushFrames()
+    assert.equal(h.run('renderedWindow.bars.length'), 1000)
+    h.run(`setBars(${JSON.stringify(bars)}, {from:15500,to:15520})`)
+    h.flushFrames()
+    assert.equal(h.run('renderedWindow.bars.length'), 3200)
+})
+
+// Panning/zooming around a centred view must stay inside one submitted window.
+// Returns the check for one gesture: same window, same candles, no setData.
+function retainedWindow({ h, view }) {
+    const snapshot = () => JSON.stringify(h.series[0].data)
+    const selected = range => JSON.parse(h.run(`JSON.stringify(selectRenderWindow(${JSON.stringify(range)}))`))
+    const start = h.run('renderedWindow.start'), end = start + h.run('renderedWindow.bars.length')
+    const candles = snapshot()
+    return (range, label) => {
+        assert.deepEqual(selected(range), { start, end }, `${label} selects the retained window`)
+        assert.equal(view(range), false, `${label} submits no data`)
+        assert.equal(snapshot(), candles, `${label} keeps the same candles`)
+    }
+}
+
+test('retained window: 4000 cached bars pan 720 older and back without resubmitting', () => {
+    const wide = wideHarness(30, { count: 4000, initial: { from: 3970, to: 3999 } })
+    assert.equal(wide.h.run('renderedWindow.start'), 800)
+    assert.equal(wide.size(), 3200)
+    const center = 1999.5
+    wide.view(wideRange(1800, center)) // may submit once to fill the new viewport
+    const kept = retainedWindow(wide)
+    kept(wideRange(1800, center - 720), 'pan older')
+    kept(wideRange(1800, center), 'pan back')
+})
+
+test('retained window: 9600 cached bars absorb +/-600 pans and a 2600 zoom, then recentre at the edge', () => {
+    const wide = wideHarness(30, { count: 9600, initial: { from: 9570, to: 9599 } })
+    const center = 4799.5
+    assert.equal(wide.view(wideRange(2400, center)), true, 'centring far from the tail submits once')
+    assert.ok(wide.size() < 9600, 'the window stays bounded')
+    const kept = retainedWindow(wide)
+    for (const [width, offset] of [[2200, 0], [2200, 600], [2200, -600], [2200, 0], [2600, 0], [2200, 0], [2400, 0]]) {
+        kept(wideRange(width, center + offset), `width ${width} offset ${offset}`)
+    }
+    // Boundary guard: one bar inside the minimum margin must still recentre.
+    const from = wide.h.run('renderedWindow.start + CONFIG.RENDER_WINDOW_BUFFER / 2') - 1
+    const edge = { from, to: from + 2199 }
+    assert.equal(wide.view(edge), true, 'crossing the margin recentres')
+    assert.equal(wide.view(edge), false, 'replaying the edge range is free')
+})
+
+for (const width of [2400, 4000]) test(`retained window: a whole 4000-bar cache submitted at ${width} survives zooming in`, () => {
+    const wide = wideHarness(width, { count: 4000, initial: wideRange(width, 1999.5) })
+    assert.equal(wide.size(), 4000)
+    const kept = retainedWindow(wide)
+    for (const next of [1200, 969, 1200, 900, 60, 1200]) kept(wideRange(next, 1999.5), `width ${next}`)
+})
+
+test('retained whole cache stays bounded under live growth and prepend', () => {
+    const tail = (from, count) => JSON.stringify(Array.from({ length: count }, (_, index) => bar((from + index + 1) * 60)))
+    const narrowed = () => {
+        const wide = wideHarness(2400, { count: 4000, initial: wideRange(2400, 1999.5) })
+        assert.equal(wide.view(wideRange(60, 1999.5)), false)
+        return wide
+    }
+    const live = narrowed()
+    live.h.run('chart.timeScale().setVisibleLogicalRange({from:3940,to:3999})')
+    const append = (from, count) => { live.h.run(`applyTailBars(${tail(from, count)})`); live.h.flushFrames(); return live.size() }
+    assert.equal(append(4000, 224), 4224, 'grows incrementally up to nominal plus two buffers')
+    assert.equal(append(4224, 1), 3200, 'then compacts once')
+    assert.equal(append(4225, 512), 3712)
+    assert.equal(append(4737, 1), 3200, 'later growth follows the default compaction rule')
+
+    const older = narrowed()
+    const bars = Array.from({ length: 4200 }, (_, index) => bar((index - 199) * 60))
+    older.h.run(`setBars(${JSON.stringify(bars)}, ${JSON.stringify(wideRange(60, 2199.5))})`)
+    older.h.flushFrames()
+    assert.equal(older.size(), 3200, 'a prepended cache is not retained whole')
+})

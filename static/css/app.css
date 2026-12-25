@@ -285,6 +285,13 @@ input[type="password"] {
 .price-pane-label .pane-title { flex: none; }
 .price-pane-label .pane-summary { text-transform: none; }
 .price-pane-label .pane-summary:empty { display: none; }
+.price-scale-toggle { flex: none; position: relative; width: 24px; height: 24px; margin: -4px -6px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; line-height: 1; cursor: pointer; pointer-events: auto; }
+.price-scale-toggle::before { content: "\2195"; }
+.price-scale-toggle:hover { color: var(--text); }
+.price-scale-toggle:focus-visible { outline: 2px solid var(--accent); }
+.price-scale-panel { position: fixed; inset: auto; margin: 0; box-sizing: border-box; max-width: calc(100vw - 16px); padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); font-size: 12px; }
+.price-scale-panel:popover-open { display: flex; align-items: center; gap: 8px; }
+@media (pointer: coarse) { .price-scale-toggle::after { content: ""; position: absolute; inset: -10px; } .price-scale-panel select { height: 44px; font-size: 16px; } }
 .price-readout-toggle { flex: none; position: relative; width: 24px; height: 24px; margin: -4px -6px -4px 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; line-height: 1; cursor: pointer; pointer-events: auto; }
 .price-readout-toggle[hidden] { display: none; }
 .price-readout-toggle:focus-visible, .price-readout-panel:focus-visible { outline: 2px solid var(--accent); }

@@ -100,15 +100,18 @@ export function normalizeOutput(plugin, raw, order) {
     return output
 }
 
-export function normalizeDescriptor(raw) {
-    const plugin = {
+// Display identity of a descriptor, also for indicators outside the registry.
+export function describePlugin(raw) {
+    return {
         id: raw.id,
         version: text(raw.version, "", 40),
         label: text(raw.name, raw.id, 60),
         description: text(raw.description, "", 240),
-        defaultEnabled: true,
-        outputs: [],
     }
+}
+
+export function normalizeDescriptor(raw) {
+    const plugin = { ...describePlugin(raw), defaultEnabled: true, outputs: [] }
     plugin.outputs = raw.outputs.map((output, index) => normalizeOutput(plugin, output, index))
     return plugin
 }
@@ -163,11 +166,12 @@ export function buildRegistry(descriptors) {
     return { plugins, rejected, panes, signature }
 }
 
-// Layout budget of the installed bar indicators. Disabled ones count too: their
-// panes and series are allocated as well. Series are the most a renderer can
+// Layout budget of the enabled bar indicators; a disabled one has no panes or
+// series. Series are the most a renderer can
 // create (a segmented layer has a history and a tail; a price dual_range two
-// edges; band, marker and styled_line one each; readouts none).
-const LAYOUT_LIMITS = { pluginPanes: 3, panes: 5, series: 96 }
+// edges; band, marker and styled_line one each; readouts none). 64 fits one
+// segmented output of 32 layers, the SDK maximum; it does not bound paint time.
+const LAYOUT_LIMITS = { pluginPanes: 3, panes: 5, series: 64 }
 
 function layoutCost(plugin) {
     const panes = new Set(plugin.outputs.map(o => o.paneId).filter(id => id !== "price"))
@@ -177,10 +181,10 @@ function layoutCost(plugin) {
     return { panes: panes.size, series }
 }
 
-// Which descriptors (in import order) must stay out of the registry: id ->
-// reason. One that can never fit is held alone. The first that overflows the
-// page holds everything after it too, so removing an indicator can only admit
-// more and never stops a running one.
+// Which of these descriptors (in import order) must stay out of the registry:
+// id -> reason. One that can never fit is held alone. The first that overflows
+// the page holds everything after it too, so taking an indicator away can only
+// admit more and never stops a running one.
 export function heldByLayout(descriptors) {
     const max = LAYOUT_LIMITS
     const held = new Map()
@@ -246,27 +250,33 @@ export function readoutText(output, value) {
 // Gaps are never bridged. No per-gap series fan-out.
 
 // Price-pane autoscale: candles own the range. An overlay may extend it by at
-// most OVERLAY_REACH visible high-low spans per side, so candles keep at least
-// 1 / (1 + 2 * OVERLAY_REACH) = 1/3 of the raw linear price range, before LWC
-// adds visual margins; this is not a share of pane pixels. A series wholly beyond
-// that reach does not move the scale; its data, readout and drawing are untouched.
+// most `reach` visible high-low spans per side, so candles keep at least
+// 1 / (1 + 2 * reach) of the raw linear price range (balanced 1/3, fit 1/17),
+// before LWC adds visual margins; this is not a share of pane pixels. A series
+// wholly beyond that reach does not move the scale, and in price mode none does;
+// its data, readout and drawing are untouched.
 // Ordering assumption of the pinned Lightweight Charts (recheck on upgrade):
 // each autoscale pass calls one provider per series, in insertion order,
 // and the host adds candles first: overlays always read this pass's range.
-const OVERLAY_REACH = 1
+const OVERLAY_REACH = new Map([["balanced", 1], ["fit", 8], ["price", null]])
 
-export function createPriceAutoscale() {
-    let candles = null
+export function createPriceAutoscale(initialMode = "balanced") {
+    let candles = null, mode
+    // Unknown modes fall back to balanced; returns the mode in effect.
+    const setMode = next => mode = OVERLAY_REACH.has(next) ? next : "balanced"
+    setMode(initialMode)
     return {
+        setMode,
         candles(base) {
             const info = base()
             candles = info?.priceRange ?? null
             return info
         },
         overlay(base) {
+            if (mode === "price") return null
             const info = base(), range = info?.priceRange
             if (!candles || !range) return info
-            const reach = OVERLAY_REACH * (candles.maxValue - candles.minValue)
+            const reach = OVERLAY_REACH.get(mode) * (candles.maxValue - candles.minValue)
             const minValue = Math.max(range.minValue, candles.minValue - reach)
             const maxValue = Math.min(range.maxValue, candles.maxValue + reach)
             return minValue <= maxValue ? { ...info, priceRange: { minValue, maxValue } } : null

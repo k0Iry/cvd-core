@@ -81,6 +81,7 @@ export function diagText(g) {
 const pageHidden = () => { const h = globalThis.document?.hidden; return typeof h === "boolean" ? h : null }
 const phaseOf = op => op === 0 ? "load" : "compute"
 const withDiag = (err, d) => { const x = sanitizeDiag(d); if (x) err.diag = x; return err }
+const withReason = (err, r) => { if (err.code === "bad_descriptor" && DESCRIPTOR_REASONS.has(r)) err.reason = r; return err }
 const VALIDATE_SCOPE = "__validate"
 
 function checkLimits(base, over) {
@@ -191,7 +192,7 @@ export class WasmPluginHost {
                 const fatal = m.fatal !== false || w.op === 0 // a failed load/validate leaves no instance behind
                 const wd = m.diag && typeof m.diag === "object" ? m.diag : {}
                 const diag = { origin: "worker", bucket: wd.bucket, phase: phaseOf(w.op), hidden: pageHidden(), build: this.build, workerBuild: wd.build }
-                this._settle(m.id, (x) => x.reject(withDiag(codeError(String(m.code), String(m.message)), diag)))
+                this._settle(m.id, (x) => x.reject(withReason(withDiag(codeError(String(m.code), String(m.message)), diag), m.reason)))
                 if (fatal) this._kill(instance, rec, null)
             } else this._settle(m.id, (x) => x.resolve(m))
         } catch (_) { this.dropped++ }
@@ -708,8 +709,21 @@ const IMPORT_MESSAGES = {
     trap: "plugin crashed", plugin_error: "plugin rejected its parameters", invalid_descriptor: "descriptor not displayable",
     storage: "browser storage unavailable", replace_params: "new version rejects your current parameters; previous version kept", invalid_params: "invalid parameter value",
 }
+// Closed host reasons (browser-host `descriptor_reason`) with fixed texts; an
+// unknown or missing reason keeps the generic message.
+const DESCRIPTOR_REASONS = new Map([
+    ["output_count", "must declare 1 to 64 outputs"],
+    ["marker_outputs", "must declare at most 8 marker outputs"],
+    ["line_width", "line widths must be 1 to 16"],
+    ["segmented_layers", "segmented line layers must be 1 to 32"],
+    ["fill_opacity", "band fill opacity must be 0 to 100"],
+    ["readout_precision", "readout precision must be 0 to 8"],
+    ["context_bars", "too many context bars (max 8192)"],
+])
 export function importMessage(error) {
     const code = typeof error?.code === "string" ? error.code : "bad_module"
+    const reason = code === "bad_descriptor" ? DESCRIPTOR_REASONS.get(error.reason) : undefined
+    if (reason) return { code, text: `${IMPORT_MESSAGES.bad_descriptor}: ${reason}` }
     return { code, text: IMPORT_MESSAGES[code] ?? `import failed (${code})` }
 }
 

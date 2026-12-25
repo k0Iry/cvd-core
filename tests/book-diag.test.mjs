@@ -50,6 +50,50 @@ async function loaded(h) {
 }
 const reason = p => p.then(() => assert.fail('expected rejection'), e => e)
 
+test('descriptor limit reason: host result -> shipped worker -> bridge -> fixed import text', async () => {
+  const { importMessage } = await import('../static/wasm-host/host-bridge.js')
+  const vm = await import('node:vm')
+  const src = fs.readFileSync(new URL('../static/wasm-host/plugin-worker.js', import.meta.url), 'utf8')
+  const RAW = 'raw <b>secret</b>'
+  const run = async hostError => {
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    let len = 0
+    const result = (obj, st) => { const b = new TextEncoder().encode(JSON.stringify(obj)); new Uint8Array(memory.buffer).set(b, 32768); len = b.length; return st }
+    const ok = () => result({}, 0)
+    const hostExports = {
+      memory, host_alloc: () => 1024, host_free() {}, host_result_ptr: () => 32768, host_result_len: () => len,
+      host_validate_module: ok, host_accept_abi: ok, host_check_region: ok,
+      host_accept_descriptor: () => result(hostError, 1), host_poison: () => result({ code: 'trap', message: '' }, 1),
+    }
+    const pluginExports = { memory, cvd_wasm_abi_version: () => 1, cvd_describe: () => 0, cvd_result_ptr: () => 64, cvd_result_len: () => 2 }
+    const wasm = { CompileError: WebAssembly.CompileError, RuntimeError: WebAssembly.RuntimeError, LinkError: WebAssembly.LinkError, compile: async () => ({}),
+      instantiate: async x => x instanceof Uint8Array ? { instance: { exports: hostExports } } : { exports: pluginExports } }
+    const h = setup()
+    const rejected = reason(h.host.load(7, mod(), '{}'))
+    const w = h.workers.at(-1), sent = w.sent[0], posted = []
+    const self = { location: { href: String(w.url) }, postMessage: x => posted.push(x), close() {} }
+    vm.runInNewContext(src, { self, WebAssembly: wasm, TextEncoder, TextDecoder, URL, Uint8Array, ArrayBuffer, JSON, Object, String })
+    await self.onmessage({ data: { ...sent, hostWasm: new Uint8Array(4), pluginWasm: new ArrayBuffer(8) } })
+    assert.equal(posted.length, 1)
+    w.onmessage({ data: posted[0] })
+    return rejected
+  }
+  const e = await run({ code: 'bad_descriptor', message: RAW, reason: 'marker_outputs' })
+  assert.equal(e.code, 'bad_descriptor')
+  assert.deepEqual(importMessage(e), { code: 'bad_descriptor', text: 'invalid plugin descriptor: must declare at most 8 marker outputs' })
+  // Missing, unknown, inherited or non-string reasons stay generic; no raw text.
+  for (const r of [undefined, RAW, 'constructor', '__proto__', 1, ['marker_outputs']]) {
+    const g = await run({ code: 'bad_descriptor', message: RAW, reason: r })
+    assert.equal(g.reason, undefined)
+    assert.equal(importMessage(g).text, 'invalid plugin descriptor')
+    assert.equal(importMessage({ code: 'bad_descriptor', reason: r }).text, 'invalid plugin descriptor')
+  }
+  // The reason only refines bad_descriptor.
+  const other = await run({ code: 'abi_mismatch', message: RAW, reason: 'marker_outputs' })
+  assert.equal(other.reason, undefined)
+  assert.equal(importMessage(other).text, 'incompatible plugin ABI version')
+})
+
 test('build ID follows the repository version scheme exactly', async () => {
   assert.equal(buildIdOf('http://x/a.js?v=' + BUILD), BUILD)
   for (const u of ['http://x/a.js', 'http://x/a.js?v=' + BUILD + 'x', 'http://x/a.js?v=../etc', 'not a url']) assert.equal(buildIdOf(u), null, u)

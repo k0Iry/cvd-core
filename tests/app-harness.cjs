@@ -108,6 +108,7 @@ function updateFlowMode() { flowModeSel.onchange() }
 function setLevelsData(bars) {
     if (typeof __project === 'function') __project(bars)
     const r = renderers.get('bands/bands')
+    if (!r && !pluginEnabled({ id: 'bands' })) return   // disabled: no renderer to feed
     if (outputActive(r.output)) r.render(bars, useAggregateMode()); else r.clear()
 }
 // Test oracle (not production): custom-history items -> per-run segments.
