@@ -36,8 +36,36 @@ fn invalid_of(v: &Value) -> Result<Vec<i64>, CoordError> {
     }
 }
 
-/// Pure dispatcher (also used by native tests).
+/// The bar arrays of a `demand`, apart from the command that carried them. They
+/// are by far the largest part of any command (the whole cache, or its tail),
+/// and the scheduler keeps them: they are handed over, not copied.
+#[derive(Default)]
+pub struct DemandBars { bars: Option<Vec<Value>>, tail: Option<Vec<Value>> }
+
+impl DemandBars {
+    fn is_demand(cmd: &Value) -> bool { cmd.get("cmd").and_then(Value::as_str) == Some("demand") }
+    /// Copies them: for a caller that keeps its command.
+    fn copied(cmd: &Value) -> Self {
+        if !Self::is_demand(cmd) { return Self::default() }
+        let array = |k: &str| match cmd.get(k) { Some(Value::Array(a)) => Some(a.clone()), _ => None };
+        Self { bars: array("bars"), tail: array("tail") }
+    }
+    /// Moves them out, leaving empty arrays behind: for a caller that is done
+    /// with its command, as the WASM boundary is.
+    fn taken(cmd: &mut Value) -> Self {
+        if !Self::is_demand(cmd) { return Self::default() }
+        let mut array = |k: &str| match cmd.get_mut(k) { Some(Value::Array(a)) => Some(std::mem::take(a)), _ => None };
+        Self { bars: array("bars"), tail: array("tail") }
+    }
+}
+
+/// Pure dispatcher (also used by native tests). The command is left as it was.
 pub fn dispatch(c: &mut Coordinator, cmd: &Value) -> Result<Value, CoordError> {
+    dispatch_with(c, cmd, DemandBars::copied(cmd))
+}
+
+/// [`dispatch`] for a command whose demand bars were taken out of it (`given`).
+fn dispatch_with(c: &mut Coordinator, cmd: &Value, given: DemandBars) -> Result<Value, CoordError> {
     let s = |k| field(cmd, k).and_then(|v| v.as_str().ok_or_else(|| invalid(format!("{k} not a string"))));
     match s("cmd")? {
         c2 if c2.starts_with("book_") => c.book.dispatch(c2, cmd),
@@ -68,8 +96,8 @@ pub fn dispatch(c: &mut Coordinator, cmd: &Value) -> Result<Value, CoordError> {
                 want_to_index: cmd.get("want_to_index").and_then(Value::as_u64).map(|x| x as usize),
                 older, invalid_times: invalid_of(cmd)?,
             };
-            let bars = match cmd.get("bars") { Some(Value::Array(a)) => Some(a.clone()), _ => None };
-            let tail = match cmd.get("tail") { Some(Value::Array(a)) => Some((a.clone(), usize_of(cmd, "len")?)), _ => None };
+            let tail = match given.tail { Some(a) => Some((a, usize_of(cmd, "len")?)), None => None };
+            let bars = given.bars;
             Ok(c.sched_demand(d, bars, tail))
         }
         "period_done" => Ok(c.sched_period_done(s("plugin")?, usize_of(cmd, "token")? as u64, match cmd.get("page") { Some(Value::Null) | None => None, Some(p) => Some(p) })),
@@ -121,8 +149,11 @@ pub fn call_bytes(c: &mut Coordinator, input: &[u8]) -> (u32, Vec<u8>) {
         Ok(cmd) => cmd,
         Err(_) => return (1, serde_json::to_vec(&serde_json::json!({ "code": "bad_command", "message": "malformed json" })).unwrap()),
     };
+    // This is the last use of the command: its bars go to the scheduler as they are.
+    let mut cmd = cmd;
+    let given = DemandBars::taken(&mut cmd);
     c.stream_replies(true);
-    let result = dispatch(c, &cmd);
+    let result = dispatch_with(c, &cmd, given);
     drop(cmd);   // the parsed output frame is not needed while the reply is written
     let views = c.take_views();
     c.stream_replies(false);
