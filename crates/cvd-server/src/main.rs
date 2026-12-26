@@ -35,6 +35,8 @@ mod types;
 mod usdc_tests;
 #[cfg(test)]
 mod validity_regression;
+#[cfg(test)]
+mod ws_limits_tests;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
@@ -492,6 +494,113 @@ pub struct AppState {
     pub static_dir: std::path::PathBuf,
     /// Ephemeral demand-driven live order books (memory only).
     pub books: Arc<orderbook::BookHub>,
+    /// How many chart and order-book WebSockets may be open at once.
+    pub sockets: SocketLimits,
+}
+
+// ==============================
+// WebSocket client limits
+// ==============================
+//
+// A client of `/ws` or `/book` is a browser tab that receives frames. What it
+// sends is tiny and rare: "ping" every 15 seconds on `/ws`, a short resync
+// request on `/book`. Everything below bounds what a client that does
+// otherwise can cost the server.
+
+/// Largest message (and frame) accepted from a client; larger ends the
+/// connection before it is buffered. Without it the transport's default
+/// applies, which is megabytes.
+pub const CLIENT_MESSAGE_MAX: usize = 1024;
+/// A send that cannot complete for this long ends the connection: a client
+/// that stopped reading is dropped, never queued for.
+pub const CLIENT_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages one connection may send per window; one more ends it. The page
+/// stays far below (a ping every 15 s; resyncs are throttled to two a second
+/// and normally never sent).
+pub const CLIENT_MESSAGES_PER_WINDOW: u32 = 40;
+pub const CLIENT_MESSAGE_WINDOW: Duration = Duration::from_secs(10);
+/// Open sockets per endpoint; the next upgrade is refused with 503 until one
+/// closes. A tab uses one chart socket and, with the order book on, one more.
+pub const CHART_SOCKETS_MAX: usize = 256;
+pub const BOOK_SOCKETS_MAX: usize = 128;
+
+/// A bounded number of open sockets for one endpoint.
+pub struct SocketSlots {
+    slots: Arc<tokio::sync::Semaphore>,
+    max: usize,
+}
+
+impl SocketSlots {
+    pub fn new(max: usize) -> Self {
+        Self { slots: Arc::new(tokio::sync::Semaphore::new(max)), max }
+    }
+
+    /// A slot, held for as long as the returned permit lives; `None` when full.
+    fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().ok()
+    }
+
+    pub fn open(&self) -> usize {
+        self.max - self.slots.available_permits()
+    }
+}
+
+pub struct SocketLimits {
+    pub chart: SocketSlots,
+    pub book: SocketSlots,
+}
+
+impl Default for SocketLimits {
+    fn default() -> Self {
+        Self { chart: SocketSlots::new(CHART_SOCKETS_MAX), book: SocketSlots::new(BOOK_SOCKETS_MAX) }
+    }
+}
+
+/// Counts what one client sends, in fixed windows.
+struct ClientBudget {
+    window: tokio::time::Instant,
+    seen: u32,
+}
+
+impl ClientBudget {
+    fn new() -> Self {
+        Self { window: tokio::time::Instant::now(), seen: 0 }
+    }
+
+    /// Whether one more message is within the budget.
+    fn admit(&mut self) -> bool {
+        let now = tokio::time::Instant::now();
+        if now.duration_since(self.window) >= CLIENT_MESSAGE_WINDOW {
+            (self.window, self.seen) = (now, 0);
+        }
+        self.seen += 1;
+        self.seen <= CLIENT_MESSAGES_PER_WINDOW
+    }
+}
+
+fn sockets_full() -> axum::response::Response {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, "5")],
+        "too many open connections; try again shortly",
+    )
+        .into_response()
+}
+
+/// Sends with a deadline. `false`: the client is gone or not reading.
+async fn send_bounded<S>(socket: &mut S, message: Message) -> bool
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    use futures::SinkExt;
+    matches!(tokio::time::timeout(CLIENT_SEND_TIMEOUT, socket.send(message)).await, Ok(Ok(())))
+}
+
+fn too_many_messages() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::POLICY,
+        reason: "too many messages".into(),
+    }))
 }
 
 fn pick_shard(state: &AppState, exchange: Exchange, market: Market, symbol: Symbol) -> &Shard {
@@ -1947,6 +2056,7 @@ async fn main() -> Result<()> {
         ready: AtomicBool::new(false),
         static_dir: settings.static_dir.clone(),
         books: orderbook::BookHub::new(Arc::new(orderbook::BinanceFeed { http: market_http_client()? })),
+        sockets: SocketLimits::default(),
     };
     let state = Arc::new(state);
     // Bind first: a taken port must fail before any producer starts.
@@ -2032,7 +2142,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 && source["last_trade_ms"].as_i64().is_some_and(|time| Utc::now().timestamp_millis() - time < 90_000)
         });
     Json(
-        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "set_aside_pending_bars": set_aside.ok(), "refused_bars": refused, "outbox_delivery_blocked": blocked, "sources": sources}),
+        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "set_aside_pending_bars": set_aside.ok(), "refused_bars": refused, "outbox_delivery_blocked": blocked, "open_sockets": {"chart": state.sockets.chart.open(), "book": state.sockets.book.open()}, "sources": sources}),
     )
 }
 
@@ -2170,13 +2280,18 @@ async fn ws_upgrade(
     if !state.shards.contains_key(&(exchange, market, symbol)) {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
+    let Some(slot) = state.sockets.chart.take() else {
+        return sockets_full();
+    };
     // Tracked before the 101 so shutdown never misses a socket mid-upgrade.
     let guard = state.stop.track_socket();
-    ws.on_upgrade(move |socket| async move {
-        let _guard = guard;
-        ws_handler(socket, state, exchange, market, symbol, tf).await;
-    })
-    .into_response()
+    ws.max_message_size(CLIENT_MESSAGE_MAX)
+        .max_frame_size(CLIENT_MESSAGE_MAX)
+        .on_upgrade(move |socket| async move {
+            let (_guard, _slot) = (guard, slot);
+            ws_handler(socket, state, exchange, market, symbol, tf).await;
+        })
+        .into_response()
 }
 
 async fn ws_handler(
@@ -2215,6 +2330,11 @@ const CHART_HEARTBEAT_FRAME: &str = r#"{"type":"heartbeat"}"#;
 /// Chart WS delivery loop. A heartbeat text frame is sent every period so idle
 /// clients can detect a dead connection. `biased` keeps queued bar frames
 /// ahead of a heartbeat.
+///
+/// Every send has a deadline (`CLIENT_SEND_TIMEOUT`): a client that stops
+/// reading would otherwise hold this task, its socket and its place in the
+/// broadcast for as long as the TCP connection lasts. What the client sends is
+/// counted (`ClientBudget`) and otherwise ignored.
 async fn deliver_chart_frames<S, E>(
     mut socket: S,
     state: &AppState,
@@ -2223,7 +2343,7 @@ async fn deliver_chart_frames<S, E>(
 ) where
     S: futures::Sink<Message> + futures::Stream<Item = std::result::Result<Message, E>> + Unpin,
 {
-    use futures::SinkExt;
+    let mut budget = ClientBudget::new();
     let mut heartbeat =
         tokio::time::interval_at(tokio::time::Instant::now() + CHART_HEARTBEAT_EVERY, CHART_HEARTBEAT_EVERY);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2237,12 +2357,12 @@ async fn deliver_chart_frames<S, E>(
                             quality::enrich_delivery(state, symbol, bar).await;
                         }
                         let Ok(txt) = serde_json::to_string(&payload) else { continue; };
-                        if socket.send(Message::Text(txt.into())).await.is_err() {
+                        if !send_bounded(&mut socket, Message::Text(txt.into())).await {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = socket.send(Message::Close(None)).await;
+                        send_bounded(&mut socket, Message::Close(None)).await;
                         break;
                     }
                     Err(_) => break,
@@ -2252,12 +2372,18 @@ async fn deliver_chart_frames<S, E>(
                 match incoming {
                     None => break,
                     Some(Ok(Message::Close(_))) => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        if !budget.admit() {
+                            send_bounded(&mut socket, too_many_messages()).await;
+                            break;
+                        }
+                    }
+                    // Includes a message over `CLIENT_MESSAGE_MAX`.
                     Some(Err(_)) => break,
                 }
             }
             _ = heartbeat.tick() => {
-                if socket.send(Message::Text(CHART_HEARTBEAT_FRAME.into())).await.is_err() {
+                if !send_bounded(&mut socket, Message::Text(CHART_HEARTBEAT_FRAME.into())).await {
                     break;
                 }
             }
@@ -2288,12 +2414,17 @@ async fn book_upgrade(
     let Some(symbol) = symbol else {
         return (axum::http::StatusCode::BAD_REQUEST, "unsupported order-book source").into_response();
     };
+    let Some(slot) = state.sockets.book.take() else {
+        return sockets_full();
+    };
     let guard = state.stop.track_socket();
-    ws.on_upgrade(move |socket| async move {
-        let _guard = guard;
-        book_ws(socket, state, symbol).await;
-    })
-    .into_response()
+    ws.max_message_size(CLIENT_MESSAGE_MAX)
+        .max_frame_size(CLIENT_MESSAGE_MAX)
+        .on_upgrade(move |socket| async move {
+            let (_guard, _slot) = (guard, slot);
+            book_ws(socket, state, symbol).await;
+        })
+        .into_response()
 }
 
 async fn book_ws(mut socket: WebSocket, state: Arc<AppState>, symbol: orderbook::BookKey) {
@@ -2313,6 +2444,7 @@ async fn deliver_book_frames(socket: &mut WebSocket, state: &AppState, symbol: o
     // Rev last sent to THIS viewer (delta chain); per-viewer state is one u64.
     let mut sent: Option<u64> = None;
     let mut last_resync: Option<tokio::time::Instant> = None;
+    let mut budget = ClientBudget::new();
     loop {
         let text = tokio::select! {
             changed = sub.rx.changed() => {
@@ -2320,22 +2452,31 @@ async fn deliver_book_frames(socket: &mut WebSocket, state: &AppState, symbol: o
                 let f = sub.rx.borrow_and_update().clone();
                 orderbook::wire_text(&f, &mut sent)
             }
-            incoming = socket.recv() => match incoming {
-                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                Some(Ok(Message::Text(t))) if orderbook::is_resync(t.as_str()) => {
-                    sent = None;
-                    if last_resync.is_some_and(|t| t.elapsed() < orderbook::RESYNC_MIN_GAP) { continue }
-                    last_resync = Some(tokio::time::Instant::now());
-                    let f = sub.rx.borrow().clone();
-                    orderbook::wire_text(&f, &mut sent)
+            incoming = socket.recv() => {
+                let message = match incoming {
+                    // An error includes a message over `CLIENT_MESSAGE_MAX`.
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    Some(Ok(message)) => message,
+                };
+                if !budget.admit() {
+                    send_bounded(socket, too_many_messages()).await;
+                    break;
                 }
-                Some(Ok(_)) => continue,
+                match message {
+                    Message::Text(t) if orderbook::is_resync(t.as_str()) => {
+                        sent = None;
+                        if last_resync.is_some_and(|t| t.elapsed() < orderbook::RESYNC_MIN_GAP) { continue }
+                        last_resync = Some(tokio::time::Instant::now());
+                        let f = sub.rx.borrow().clone();
+                        orderbook::wire_text(&f, &mut sent)
+                    }
+                    _ => continue,
+                }
             }
         };
         // Bounded send: a stuck client is dropped, never queued.
-        match tokio::time::timeout(Duration::from_secs(10), socket.send(Message::Text(text.into()))).await {
-            Ok(Ok(())) => {}
-            _ => break,
+        if !send_bounded(socket, Message::Text(text.into())).await {
+            break;
         }
     }
     drop(sub);
@@ -3037,6 +3178,7 @@ mod tests {
             db: PgPoolOptions::new().connect_lazy("postgres://localhost/cvd_test").unwrap(),
             static_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static"),
             books: orderbook::BookHub::new(Arc::new(orderbook::BinanceFeed { http: market_http_client().unwrap() })),
+            sockets: SocketLimits::default(),
         }
     }
 
