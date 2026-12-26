@@ -25,6 +25,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
 use cvd_indicator_sdk::{bar_period_start, tf_seconds, Mode, PeriodBaseline, PeriodKind, MAX_PERIODS};
+use cvd_indicator_sdk::live_window::live_window_cap;
 
 /// Bounded cache of broker-fetched period boundary references.
 const PERIOD_CACHE_CAP: usize = 512;
@@ -921,7 +922,7 @@ impl Coordinator {
         }
         // Live tick: LiveInit or bounded LiveUpdate from the mirrored tail.
         // One bar beyond the window shows whether older canonical bars exist.
-        let cap = ctx + 1 + LIVE_REPLACE_SLACK + 1;
+        let cap = live_window_cap(ctx) + 1;
         // Borrow the mirror tail in place (no per-tick clone of the window).
         let bars = std::mem::take(&mut self.sched.bars);
         let plan = self.plan_live_checked(id, &d.scope_key, &d.scope, ctx, &bars[n.saturating_sub(cap)..], &d.invalid_times);

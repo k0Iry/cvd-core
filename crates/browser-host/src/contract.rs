@@ -5,10 +5,11 @@ use crate::HostError;
 use cvd_indicator_sdk::abi::{
     OP_BOOK, OP_BOOK_UPDATE, OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE, STATUS_ERROR, STATUS_OK,
 };
-use cvd_indicator_sdk::author::{check_bars, LIVE_REPLACE_SLACK};
+use cvd_indicator_sdk::author::check_bars;
 use cvd_indicator_sdk::book::{
     check_book_meta, decode_full_book, BookDelta, BookSnapshot, PriceLevels, MAX_PRICE_LEVEL_ROWS,
 };
+use cvd_indicator_sdk::live_window::{self, live_window_cap};
 use cvd_indicator_sdk::wasm::{
     MAX_DESCRIPTOR_BYTES, MAX_INPUT_BYTES, MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, WASM_ABI_VERSION,
 };
@@ -136,9 +137,9 @@ fn too_large() -> HostError {
     HostError::new("invalid_output", "output holds more values than the request allows")
 }
 
-/// Host mirror of the SDK live window (author.rs `LiveState`): same cap
-/// `context + 1 + LIVE_REPLACE_SLACK`, fixed revision, exact seq, replace
-/// membership and touched-range output axis. Committed only after a
+/// Host mirror of the SDK live window (author.rs `LiveState`), times only: the
+/// same rule applied by the same code ([`live_window`]), fixed revision, exact
+/// seq, and the output axis that follows. Committed only after a
 /// validated `STATUS_OK` result; any error leaves it unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveMirror {
@@ -373,10 +374,9 @@ impl PluginSession {
                     return Err(HostError::new("invalid_input", "indicator does not support live sessions"));
                 }
                 admit(check_bars(&r.bars))?;
-                let cap = desc.context.bars_for(&r.scope.tf) as usize + 1 + LIVE_REPLACE_SLACK;
-                let all: Vec<i64> = r.bars.iter().map(|b| b.time).collect();
-                let times = all[all.len().saturating_sub(cap)..].to_vec();
-                let from = times.len().saturating_sub(1);
+                let cap = live_window_cap(desc.context.bars_for(&r.scope.tf) as usize);
+                let mut times: Vec<i64> = r.bars.iter().map(|b| b.time).collect();
+                let from = live_window::start(&mut times, cap);
                 admit(check_periods(&desc.context.periods, &r.scope.tf, r.periods.as_deref(), &times[from..]))?;
                 (
                     times[from..].to_vec(),
@@ -394,37 +394,21 @@ impl PluginSession {
                     return Err(HostError::new("sequence_gap", format!("expected seq {}, got {}", st.seq + 1, r.seq)));
                 }
                 let mut times = st.times.clone();
-                let mut touched: Vec<i64> = Vec::new();
+                let rejected = |why: live_window::Rejected| HostError::new("invalid_input", why.message());
+                let mut update = live_window::Update::of(&mut times);
                 for op in &r.ops {
                     match op {
                         LiveOp::Append { bar } => {
                             admit(check_bars(std::slice::from_ref(bar)))?;
-                            if times.last().is_some_and(|l| *l >= bar.time) {
-                                return Err(HostError::new("invalid_input", "append must be after last bar"));
-                            }
-                            times.push(bar.time);
-                            touched.push(bar.time);
+                            update.append(bar.time).map_err(rejected)?;
                         }
                         LiveOp::Replace { bar } => {
                             admit(check_bars(std::slice::from_ref(bar)))?;
-                            if !times.contains(&bar.time) {
-                                return Err(HostError::new("invalid_input", "replace target not in live window"));
-                            }
-                            touched.push(bar.time);
+                            update.replace(bar.time).map_err(rejected)?;
                         }
                     }
                 }
-                if times.len() > st.cap {
-                    times.drain(..times.len() - st.cap);
-                }
-                touched.sort_unstable();
-                let from = match touched.first() {
-                    None => times.len(),
-                    Some(t) => times
-                        .iter()
-                        .position(|x| x == t)
-                        .ok_or_else(|| HostError::new("invalid_input", "delta exceeds live window"))?,
-                };
+                let from = update.finish(st.cap).map_err(rejected)?;
                 admit(check_periods(&desc.context.periods, &st.tf, r.periods.as_deref(), &times[from..]))?;
                 let next = LiveMirror { revision: st.revision, seq: r.seq, times, cap: st.cap, tf: st.tf.clone() };
                 (next.times[from..].to_vec(), Some(next))

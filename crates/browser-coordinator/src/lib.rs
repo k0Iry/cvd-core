@@ -16,7 +16,7 @@
 //! it current only after the host validated the plugin output; `commit(false)`
 //! drops the session so the next plan is a LiveInit.
 
-use cvd_indicator_sdk::{author::LIVE_REPLACE_SLACK, InputBar, Scope};
+use cvd_indicator_sdk::{live_window::{self, live_window_cap}, InputBar, Scope};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -221,7 +221,7 @@ impl Coordinator {
     /// caller must withdraw live values (fail closed) until the context moves
     /// past the invalid bucket or a newer valid replacement clears it.
     pub fn plan_live_checked(&mut self, plugin: &str, scope_key: &str, scope: &Scope, context: usize, tail: &[Value], invalid_times: &[i64]) -> Result<LivePlan, CoordError> {
-        let cap = context + 1 + LIVE_REPLACE_SLACK;
+        let cap = live_window_cap(context);
         let start = tail.len().saturating_sub(cap);
         let mut window = input_bars(&tail[start..])?;
         if window.is_empty() {
@@ -284,25 +284,31 @@ impl Coordinator {
         if ops.is_empty() {
             return Ok(LivePlan { op: 0, body: String::new(), seq: s.seq, session_revision: s.revision, reason: "unchanged", touched });
         }
-        // Stage the post-update window exactly as the SDK will (trim to cap).
+        // Stage the post-update window with the SDK's own rule: what the
+        // plugin will hold, and `from`, where its output will start.
         let mut next = s.clone();
         next.seq += 1;
         let mut w = s.window.clone();
-        let slot_of: BTreeMap<i64, usize> = w.iter().enumerate().map(|(i, b)| (b.time, i)).collect();
-        for t in &touched {
+        let mut update = live_window::Update::of(&mut w);
+        let staged = touched.iter().try_for_each(|t| {
             let nb = window[by_time[t]].clone();
-            match slot_of.get(t) { Some(&i) => w[i] = nb, None => w.push(nb) }
-        }
-        if w.len() > cap { w.drain(..w.len() - cap); }
+            if *t > last { update.append(nb) } else { update.replace(nb) }
+        }).and_then(|()| update.finish(cap));
         // The session must offer the first touched bar the context the cache
         // holds. Shorter: it began before older bars or an invalid bucket
         // arrived, or the bar lies in a full window's warm-up prefix. Longer: it
         // still holds an oldest bar the cache dropped as invalid. Reinit; the
         // scheduler recomputes from that bar on through History.
         let first = touched.iter().copied().min().expect("ops touch a bar");
+        // The SDK would refuse these ops (not reachable: every touched bar is
+        // in the new window, which is no longer than the cap). Reinit.
+        let Ok(from) = staged else {
+            self.inserted = Some(first);
+            return self.init(plugin, scope_key, scope, window, "rewrite");
+        };
         let dropped = w[0].time < window[0].time;
         let deeper = window[0].time < w[0].time || (start > 0 && newest_invalid.is_none());
-        if dropped || (deeper && w.partition_point(|b| b.time < first) < context) {
+        if dropped || (deeper && from < context) {
             self.inserted = Some(first);
             return self.init(plugin, scope_key, scope, window, "rewrite");
         }

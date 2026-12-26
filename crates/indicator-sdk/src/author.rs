@@ -2,12 +2,11 @@
 //! output validation for an [`crate::Indicator`] with `type Domain = Bars`.
 
 use crate::abi::{OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE};
+use crate::live_window::{self, live_window_cap};
 use crate::model::*;
 use crate::plugin::{Bars, BarsInput, Indicator};
 
-/// Extra bars retained in a live window beyond the declared context so that
-/// recent corrections (`Replace`) can still be applied.
-pub const LIVE_REPLACE_SLACK: usize = 64;
+pub use crate::live_window::LIVE_REPLACE_SLACK;
 
 /// Which host operation triggered a computation. Supplied explicitly so
 /// authors never infer history-vs-live semantics from call counts.
@@ -118,12 +117,9 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
             return Err(PluginError::invalid_input("indicator does not support live sessions"));
         }
         check_bars(&init.bars)?;
-        let cap = self.desc.context.bars_for(&init.scope.tf) as usize + 1 + LIVE_REPLACE_SLACK;
+        let cap = live_window_cap(self.desc.context.bars_for(&init.scope.tf) as usize);
         let mut window = init.bars;
-        if window.len() > cap {
-            window.drain(..window.len() - cap);
-        }
-        let from = window.len().saturating_sub(1);
+        let from = live_window::start(&mut window, cap);
         let out =
             self.run(ComputePhase::LiveInit, &init.scope, init.revision, &window, from, init.periods.as_deref())?;
         self.live = Some(LiveState { scope: init.scope, revision: init.revision, seq: 0, window, cap });
@@ -140,42 +136,21 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
         }
         // Apply to a scratch copy so a rejected delta leaves state untouched.
         let mut window = st.window.clone();
-        let mut touched: Vec<i64> = Vec::new();
+        let rejected = |why: live_window::Rejected| PluginError::invalid_input(why.message());
+        let mut update = live_window::Update::of(&mut window);
         for op in upd.ops {
             match op {
                 LiveOp::Append { bar } => {
                     check_bars(std::slice::from_ref(&bar))?;
-                    if window.last().is_some_and(|l| l.time >= bar.time) {
-                        return Err(PluginError::invalid_input("append must be after last bar"));
-                    }
-                    touched.push(bar.time);
-                    window.push(bar);
+                    update.append(bar).map_err(rejected)?;
                 }
                 LiveOp::Replace { bar } => {
                     check_bars(std::slice::from_ref(&bar))?;
-                    let slot = window
-                        .iter_mut()
-                        .rev()
-                        .find(|b| b.time == bar.time)
-                        .ok_or_else(|| PluginError::invalid_input("replace target not in live window"))?;
-                    *slot = bar;
-                    touched.push(slot.time);
+                    update.replace(bar).map_err(rejected)?;
                 }
             }
         }
-        if window.len() > st.cap {
-            window.drain(..window.len() - st.cap);
-        }
-        touched.sort_unstable();
-        touched.dedup();
-        let first = touched.first().copied();
-        let from = match first {
-            None => window.len(),
-            Some(t) => window
-                .iter()
-                .position(|b| b.time == t)
-                .ok_or_else(|| PluginError::invalid_input("delta exceeds live window"))?,
-        };
+        let from = update.finish(st.cap).map_err(rejected)?;
         let scope = st.scope.clone();
         let revision = st.revision;
         let out = self.run(ComputePhase::LiveUpdate, &scope, revision, &window, from, upd.periods.as_deref())?;
