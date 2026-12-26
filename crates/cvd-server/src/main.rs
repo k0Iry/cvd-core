@@ -23,6 +23,8 @@ mod orderbook_served_tests;
 #[cfg(test)]
 mod outbox_isolation_tests;
 #[cfg(test)]
+mod overlay_equivalence_tests;
+#[cfg(test)]
 mod overlay_validity_tests;
 mod persistence;
 mod quality;
@@ -1607,6 +1609,115 @@ fn db_aggregate_covers_snapshot(bar: &Bar, db: Option<&SourceCoverage>) -> bool 
 ///   otherwise (stale revision, unknown) it is withdrawn fail-closed.
 /// - Invalid marks always withdraw the bucket.
 pub fn overlay_live_validity_with_coverage(
+    payload: &mut models::HistoryPayload,
+    marks: &std::collections::BTreeMap<i64, (u64, bool)>,
+    evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
+    hist: &VecDeque<Bar>,
+    live: Option<&Bar>,
+    coverage: &HashMap<i64, SourceCoverage>,
+) {
+    let lo = payload.coverage_from.unwrap_or(i64::MIN);
+    let hi = payload.coverage_to.unwrap_or(i64::MAX);
+    if lo > hi {
+        return;
+    }
+    // One pass over the page, the cache and the marks. Each mark concerns its
+    // own bucket only, so rows are found through an index, replaced where they
+    // stand, and removed or added once at the end. Editing the row vector per
+    // mark moved half the page each time: a full page with every bucket marked
+    // (the normal state of the newest page) cost several hundred megabytes of
+    // moves per request.
+    let in_page = || marks.range(lo..=hi);
+    if in_page().next().is_none() {
+        payload.invalid_times.sort_unstable();
+        payload.oldest_time = payload.bars.first().map(|b| b.time);
+        payload.newest_time = payload.bars.last().map(|b| b.time);
+        return;
+    }
+    // Rows are one per bucket, ascending (the database's primary key).
+    let mut position: HashMap<i64, usize> = HashMap::with_capacity(payload.bars.len());
+    for (index, row) in payload.bars.iter().enumerate().rev() {
+        position.insert(row.time, index);
+    }
+    let mut removed = vec![false; payload.bars.len()];
+    let mut added: Vec<Bar> = Vec::new();
+    let mut invalid: std::collections::BTreeSet<i64> = payload.invalid_times.iter().copied().collect();
+    // The cache is not ordered by time (late corrections append): the last
+    // entry of a bucket is its current one.
+    let cached: HashMap<i64, &Bar> = hist.iter().map(|bar| (bar.time, bar)).collect();
+    for (&time, &(rev, valid)) in in_page() {
+        let at = position.get(&time).copied();
+        let known = at.is_some() || invalid.contains(&time);
+        if valid {
+            // A valid mark is proof only together with the canonical bar it
+            // certifies (closed history, the open live bar, or the exact basis
+            // of an evicted one). Without that, fail closed: withdraw any DB
+            // row for the bucket as an unmarked (rev 0) invalid fact.
+            let open = live.filter(|b| b.time == time);
+            let closed = if open.is_none() { cached.get(&time).copied() } else { None };
+            match open.or(closed) {
+                Some(bar) if known => {
+                    let mut out = bar.clone();
+                    if closed.is_some() {
+                        let db_row = at.map(|index| &payload.bars[index]);
+                        if let Some(db) = db_row.filter(|db| BarBasis::of(db) == BarBasis::of(bar)) {
+                            if db_aggregate_covers_snapshot(bar, coverage.get(&time)) {
+                                copy_aggregates(&mut out, db);
+                            }
+                        }
+                    }
+                    invalid.remove(&time);
+                    match at {
+                        Some(index) => payload.bars[index] = out,
+                        None => added.push(out),
+                    }
+                    payload.validity.push(models::ValidityMark { time, rev, valid });
+                }
+                Some(_) => {}
+                None => {
+                    let certified = at.is_some_and(|index| {
+                        let db = &payload.bars[index];
+                        evicted.get(&time).is_some_and(|&(erev, basis)| erev == rev && basis == BarBasis::of(db))
+                    });
+                    if certified {
+                        payload.validity.push(models::ValidityMark { time, rev, valid });
+                    } else if known {
+                        if let Some(index) = at {
+                            removed[index] = true;
+                        }
+                        invalid.insert(time);
+                    }
+                }
+            }
+        } else {
+            if let Some(index) = at {
+                removed[index] = true;
+            }
+            invalid.insert(time);
+            payload.validity.push(models::ValidityMark { time, rev, valid });
+        }
+    }
+    if removed.contains(&true) {
+        let mut index = 0;
+        payload.bars.retain(|_| {
+            index += 1;
+            !removed[index - 1]
+        });
+    }
+    if !added.is_empty() {
+        // Buckets the page knew only as invalid times: put them in their place.
+        payload.bars.extend(added);
+        payload.bars.sort_by_key(|b| b.time);
+    }
+    payload.invalid_times = invalid.into_iter().collect();
+    payload.oldest_time = payload.bars.first().map(|b| b.time);
+    payload.newest_time = payload.bars.last().map(|b| b.time);
+}
+
+/// The overlay as it was written first: the row vector edited in place per
+/// mark. Kept as the reference the faster version is compared against.
+#[cfg(test)]
+pub(crate) fn overlay_live_validity_reference(
     payload: &mut models::HistoryPayload,
     marks: &std::collections::BTreeMap<i64, (u64, bool)>,
     evicted: &std::collections::BTreeMap<i64, (u64, BarBasis)>,
