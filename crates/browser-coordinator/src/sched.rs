@@ -286,9 +286,12 @@ struct Col { v: BTreeMap<i64, Cell>, ov: Option<(u64, BTreeMap<i64, Cell>)> }
 /// Live overlay bound (oldest times evicted first).
 const OVERLAY_CAP: usize = 1024;
 
+/// One column's part of a diff: values set (ascending by time) and times deleted.
+type ColDiff = (Vec<(i64, Cell)>, Vec<i64>);
+
 /// Batched view diff for the JS read-only projection.
 #[derive(Debug, Default)]
-pub struct View { clear: bool, drop: Vec<String>, cols: BTreeMap<String, (Vec<(i64, Cell)>, Vec<i64>)>, changed: BTreeSet<i64>, shape: bool }
+pub struct View { clear: bool, drop: Vec<String>, cols: BTreeMap<String, ColDiff>, changed: BTreeSet<i64>, shape: bool }
 impl View {
     fn set(&mut self, k: &str, t: i64, v: Cell) { self.cols.entry(k.to_string()).or_default().0.push((t, v)) }
     fn del(&mut self, k: &str, t: i64) { self.cols.entry(k.to_string()).or_default().1.push(t) }
@@ -319,7 +322,7 @@ impl Serialize for View {
                 q.end()
             }
         }
-        struct Diff<'a>(&'a (Vec<(i64, Cell)>, Vec<i64>));
+        struct Diff<'a>(&'a ColDiff);
         impl Serialize for Diff<'_> {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 let mut m = s.serialize_map(Some(2))?;
@@ -328,7 +331,7 @@ impl Serialize for View {
                 m.end()
             }
         }
-        struct Cols<'a>(&'a BTreeMap<String, (Vec<(i64, Cell)>, Vec<i64>)>);
+        struct Cols<'a>(&'a BTreeMap<String, ColDiff>);
         impl Serialize for Cols<'_> {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 let mut m = s.serialize_map(Some(self.0.len()))?;

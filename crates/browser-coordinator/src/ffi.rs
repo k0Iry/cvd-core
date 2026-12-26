@@ -101,7 +101,6 @@ pub extern "C" fn coord_alloc(n: usize) -> *mut u8 {
 /// # Safety: `p`/`n` must come from `coord_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn coord_free(p: *mut u8, n: usize) { drop(Vec::from_raw_parts(p, 0, n.max(1))) }
-/// # Safety: `p..p+n` must be a live region written by the caller.
 /// One command as it crosses the WASM boundary: `(status, reply bytes)`.
 /// `done` may append the Worker's raw output frame after one '\n'
 /// (JSON.stringify never emits a raw newline): parsed exactly once here,
