@@ -66,11 +66,14 @@ test('cases 1-4,6: tail replace, append, replace+multi-append, skipped publicati
   cache[cache.length - 1] = wire(204 * 60, 5); cache.push(wire(205 * 60))   // 4 skipped publication...
   cache[cache.length - 1] = wire(205 * 60, 6); cache.push(wire(206 * 60))   // ...then a later one
   assertMirror(s, await send(s, cache), cache)
-  assertMirror(s, await send(s, cache), cache)                         // 6 no-op republish (warm-up promotion shape)
+  const noop = await send(s, cache)                                    // 6 no-op republish (warm-up promotion shape)
+  assert.equal(s.bodies.filter(x => x.op === 1 && x.rev === noop).length, 0, 'unchanged data: no History recomputation')
   if (!process.env.LC_MODULE_DIR) {
     // Structural (candidate only): suffix from the prior accepted last row, never full, no identity scan.
     assert.deepEqual(s.demands, [{ full: 200 }, { tail: 1, len: 200 }, { tail: 2, len: 201 }, { tail: 4, len: 204 }, { tail: 3, len: 206 }, { tail: 1, len: 206 }])
   }
+  cache[cache.length - 1] = wire(206 * 60, 8)                          // actual numeric change, same basis
+  assertMirror(s, await send(s, cache), cache)
 })
 
 test('cases 7,9-11: no opt-in, new basis, shrink, scope change and a new bridge send the full cache', async () => {
@@ -213,11 +216,76 @@ test('app cases 1-3,5,6,9 (+removal): real app mutation paths keep the Rust mirr
   assert.equal(h.run('page.bars.at(-1).price_close'), 999, 'mutated but unpublished')
   h.run(`applyTailBars([${JSON.stringify(appBar(124 * 60))}])`); await check()
   assert.equal(mirror(s, h.run('dataRevision')).at(-2).price_close, 999, 'skipped replacement recovered')
-  h.run('publishLocalDemand()'); await tick(); h.run('noteDataChanged("tail")'); await check()        // 6 republish shape
-  // 9: older in-place correction via the real live path (bumps history basis)
-  h.run(`applyRealtimeBase({ bar: ${JSON.stringify(appBar(50 * 60, 555))}, rev: 1 })`); await check()
+  h.run('publishLocalDemand()'); await tick(); h.run('noteDataChanged("tail")'); await tick(30)     // 6 republish shape
+  const noop = h.run('dataRevision')
+  assert.equal(s.bodies.filter(x => x.op === 1 && x.rev === noop).length, 0, 'unchanged data: no History recomputation')
+  h.run(`applyTailBars([${JSON.stringify(appBar(124 * 60, 777))}])`); await check()                 // actual numeric change, same basis
+  // 9: older in-place correction via the real live path (sparse patch; beyond the live replace depth it bumps the history basis)
+  h.run(`applyRealtimeBase({ series: 'spot-v1', epoch: 1, bar: ${JSON.stringify(appBar(50 * 60, 555))}, rev: 1 })`); await check()
   h.run(`setMergedBars([${JSON.stringify(appBar(10, 1))}, ...page.bars])`); await check()          // 9 prepend
   h.run(`removeCacheTimes([${70 * 60}])`); await check()                                              // removal
   h.run(`applyTailBars([${JSON.stringify(appBar(125 * 60))}])`); await check()
   if (!process.env.LC_MODULE_DIR) assert.ok(s.demands.some(d => 'tail' in d), 'app uses the opted-in suffix path')
+})
+
+// ---------------------------------------------- sparse interior corrections
+test('changedFrom: a same-time interior correction is sent as a tail from that row (not full) and the mirror stays exact', { skip: !!process.env.LC_MODULE_DIR && 'new opt-in' }, async () => {
+  const s = await setup(); const cache = bars(120)
+  await send(s, cache)
+  cache[100] = wire(101 * 60, 9)                                        // penultimate-region interior correction
+  rev += 1; s.c.setDemand({ scope, scopeKey: 's', revision: rev, historyRevision: 1, bars: cache, exhausted: true, stablePrefix: true, changedFrom: 100 }); await tick(30)
+  assertMirror(s, rev, cache)
+  assert.deepEqual(s.demands.at(-1), { tail: 20, len: 120 })
+  cache.push(wire(121 * 60))                                            // ordinary append afterwards
+  assertMirror(s, await send(s, cache), cache)
+  assert.deepEqual(s.demands.at(-1), { tail: 2, len: 121 })
+})
+
+test('live plugin: interior correction within the replace window reaches WASM as Replace with downstream output', { skip: !!process.env.LC_MODULE_DIR && 'new opt-in' }, async () => {
+  const calls = []
+  const host = {
+    load: async () => ({ descriptor: { live: true, context: { bars: 0 } } }),
+    compute: async (inst, sk, r, op, body) => {
+      const b = JSON.parse(body); calls.push({ op, body: b })
+      const times = op === 1 ? b.bars.slice(b.output_from).map(x => x.time) : (b.ops ? [] : [b.bars?.at(-1)?.time].filter(Boolean))
+      return JSON.stringify({ times, series: {} })
+    },
+    supersede: () => 0, disable: () => {},
+  }
+  const coord = await createCoordinator(COORD)
+  const c = createLocalCompute({ host, coord, onResult: () => {} })
+  c.setPlugins([{ id: 'live', bytes: new ArrayBuffer(1), params: {}, loadKey: 'k' }])
+  const cache = bars(100)
+  let r = 0
+  const go = async (extra = {}) => { c.setDemand({ scope, scopeKey: 'L', revision: ++r, historyRevision: 1, bars: cache, exhausted: true, stablePrefix: true, ...extra }); await tick(40) }
+  await go()
+  cache.push(wire(101 * 60)); await go()
+  const before = calls.length
+  cache[99] = wire(100 * 60, 5)                                         // penultimate, same time
+  await go({ changedFrom: 99 })
+  const sent = JSON.stringify(calls.slice(before).map(x => x.body))
+  assert.ok(calls.length > before, 'correction reached the plugin')
+  assert.ok(calls.slice(before).every(x => x.op !== 1), 'no full History recompute for a live in-window correction')
+  assert.match(sent, /"replace"/, `Replace op sent: ${sent.slice(0, 400)}`)
+  assert.ok(sent.includes(String(cache[99].delta_usdt)), 'corrected value delivered')
+})
+
+test('app: Agg on penultimate ad 200->300 reaches the Rust mirror via tail (same basis); Agg off aggregate-only change sends nothing', { skip: !!process.env.LC_MODULE_DIR && 'new opt-in' }, async () => {
+  const { h, s, check } = await appSetup()
+  h.run('aggToggle.checked = true; aggToggle.onchange?.()'); h.flushFrames(); await check()
+  const hist = h.run('historyRevision'), n = s.demands.length
+  const pen = h.run('page.bars.at(-2)')
+  h.run(`setMergedBars(mergeHistoryBars([${JSON.stringify({ ...pen, ad: 300 })}]), currentChartRange())`); await check()
+  assert.equal(h.run('historyRevision'), hist, 'no historyRevision++')
+  assert.ok(s.demands.slice(n).every(d => 'tail' in d) && s.demands.length > n, `sparse tail demand: ${JSON.stringify(s.demands.slice(n))}`)
+  assert.equal(mirror(s, h.run('dataRevision')).at(-2).ad, 300)
+  h.run('aggToggle.checked = false; aggToggle.onchange?.()'); h.flushFrames(); await check()
+  const n2 = s.demands.length, d2 = h.run('dataRevision')
+  const pen2 = h.run('page.bars.at(-2)')
+  h.run(`setMergedBars(mergeHistoryBars([${JSON.stringify({ ...pen2, ad: 400 })}]), currentChartRange())`); await tick(30)
+  assert.equal(s.demands.length, n2, 'off-mode aggregate-only correction: no demand, no recompute')
+  assert.equal(h.run('dataRevision'), d2)
+  assert.equal(h.run('page.bars.at(-2).ad'), 400, 'canonical kept')
+  h.run('aggToggle.checked = true; aggToggle.onchange?.()'); h.flushFrames(); await check()
+  assert.equal(mirror(s, h.run('dataRevision')).at(-2).ad, 400, 'toggle delivers the corrected canonical')
 })

@@ -14,6 +14,18 @@
 //! applied event's `u`. Quantities are absolute; zero deletes. Any violation
 //! resyncs with a new generation. Coverage is the snapshot's price range;
 //! levels outside it are never reported (unknown, not zero).
+//!
+//! Wire (`/book` WebSocket): every frame carries `rev`, the publish revision.
+//! A snapshot is a full `type:"book"` frame. Between two live frames of one
+//! generation a viewer gets `type:"book_delta"` frames instead: every snapshot
+//! field except levels, plus `base_rev`, `levels:[n_bids,n_asks]` and per-side
+//! changed levels `[price, qty]` (qty 0 = removed from the published top-N).
+//! A delta is sent only when `base_rev` is exactly the rev this viewer last
+//! received; otherwise (first frame, coalesced/skipped frames) the snapshot is
+//! sent. Both are serialized ONCE per publish by the producer, never per
+//! viewer; only the previous published levels are retained. A client that
+//! detects a gap or count mismatch sends `{"type":"resync"}` and the server
+//! answers with the current snapshot.
 
 use anyhow::{anyhow, bail, Result};
 use futures::{Stream, StreamExt};
@@ -313,6 +325,36 @@ fn apply_side(side: &mut BTreeMap<i64, f64>, levels: &[[String; 2]], lo: i64, hi
     Ok(())
 }
 
+/// Parse and validate a whole side of an incremental event without touching
+/// the book (any malformed level rejects the event before mutation).
+fn parse_levels(levels: &[[String; 2]]) -> Result<Vec<(i64, f64)>, SyncError> {
+    levels
+        .iter()
+        .map(|[p, q]| Ok((parse_price(p).ok_or(SyncError::BadLevel)?, parse_qty(q).ok_or(SyncError::BadLevel)?)))
+        .collect()
+}
+
+/// In-place application of pre-validated levels inside coverage; records the
+/// previous value of every touched price (in order) for exact rollback.
+fn apply_parsed(
+    side: &mut BTreeMap<i64, f64>,
+    levels: &[(i64, f64)],
+    lo: i64,
+    hi: i64,
+    is_bid: bool,
+    undo: &mut Vec<(bool, i64, Option<f64>)>,
+) {
+    for &(p, q) in levels {
+        if p < lo || p > hi {
+            continue; // outside coverage: unknown territory, never reported
+        }
+        let prev = if q == 0.0 { side.remove(&p) } else { side.insert(p, q) };
+        if prev != Some(q) || q == 0.0 {
+            undo.push((is_bid, p, prev));
+        }
+    }
+}
+
 impl BookSync {
     #[cfg(test)]
     pub fn new(native_symbol: &str) -> Self {
@@ -418,19 +460,31 @@ impl BookSync {
         }
     }
 
-    /// Transactional: the whole event is applied to copies and checked as a
-    /// completed update before it replaces the book.
+    /// Transactional without copying the book: every level of the event is
+    /// parsed and validated BEFORE any mutation, then applied in place with an
+    /// undo log; the completed update is checked and, on any violation, the
+    /// log is replayed in reverse so the book (levels, sequence id, event time,
+    /// receipt instant) is exactly as before. Cost is O(event levels), not
+    /// O(book levels).
     fn apply(&mut self, ev: &DiffEvent, rx: Instant) -> Result<(), SyncError> {
         if ev.bids.len() > MAX_LEVELS_PER_SIDE || ev.asks.len() > MAX_LEVELS_PER_SIDE {
             return Err(SyncError::BadLevel);
         }
-        let mut bids = self.bids.clone();
-        let mut asks = self.asks.clone();
-        apply_side(&mut bids, &ev.bids, self.bid_floor, i64::MAX)?;
-        apply_side(&mut asks, &ev.asks, 0, self.ask_ceiling)?;
-        Self::check(&bids, &asks)?;
-        self.bids = bids;
-        self.asks = asks;
+        let bids = parse_levels(&ev.bids)?;
+        let asks = parse_levels(&ev.asks)?;
+        let mut undo: Vec<(bool, i64, Option<f64>)> = Vec::with_capacity(bids.len() + asks.len());
+        apply_parsed(&mut self.bids, &bids, self.bid_floor, i64::MAX, true, &mut undo);
+        apply_parsed(&mut self.asks, &asks, 0, self.ask_ceiling, false, &mut undo);
+        if let Err(e) = Self::check(&self.bids, &self.asks) {
+            for (is_bid, p, prev) in undo.into_iter().rev() {
+                let side = if is_bid { &mut self.bids } else { &mut self.asks };
+                match prev {
+                    Some(q) => side.insert(p, q),
+                    None => side.remove(&p),
+                };
+            }
+            return Err(e);
+        }
         self.phase = Phase::Live { last_u: ev.last };
         self.last_event_ms = ev.event_time;
         self.last_applied_rx = Some(rx);
@@ -677,8 +731,93 @@ impl BookStatus {
 pub struct BookFrame {
     pub status: BookStatus,
     pub generation: u64,
+    /// Per-entry publish revision (monotonic across generations).
+    pub rev: u64,
+    /// Full frame including `rev` (snapshot/resync).
+    pub json: String,
+    /// Delta from the previous published live frame of the same generation.
+    pub delta: Option<BookDelta>,
+}
+
+/// Pre-serialized delta frame (built once per publish).
+#[derive(Debug)]
+pub struct BookDelta {
+    pub base_rev: u64,
     pub json: String,
 }
+
+/// Published top-N levels of the last live frame (delta base; bounded to one).
+pub type PublishedLevels = (Vec<[f64; 2]>, Vec<[f64; 2]>);
+
+/// Hard bound on a delta: more changed levels than this (both sides) sends
+/// the full frame instead (a delta never exceeds the snapshot it replaces).
+pub fn delta_change_cap(publish: usize) -> usize {
+    publish
+}
+
+/// Changed levels between two published sides: new/changed `[p, q]`, removed
+/// `[p, 0]`. Exact (bitwise) comparison of the transmitted f64 values.
+pub fn diff_side(old: &[[f64; 2]], new: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let o: HashMap<u64, u64> = old.iter().map(|[p, q]| (p.to_bits(), q.to_bits())).collect();
+    let n: HashMap<u64, ()> = new.iter().map(|[p, _]| (p.to_bits(), ())).collect();
+    let mut out: Vec<[f64; 2]> =
+        new.iter().filter(|[p, q]| o.get(&p.to_bits()) != Some(&q.to_bits())).copied().collect();
+    out.extend(old.iter().filter(|[p, _]| !n.contains_key(&p.to_bits())).map(|[p, _]| [*p, 0.0]));
+    out
+}
+
+/// Stamps a frame with its revision and, for a live frame following a live
+/// frame `prev` (same generation), its delta. Returns the frame and the
+/// levels to retain as the next base.
+#[allow(clippy::too_many_arguments)]
+pub fn stamp(
+    key: BookKey,
+    status: BookStatus,
+    generation: u64,
+    book: Option<&BookSync>,
+    reason: Option<&str>,
+    tick: &TickState,
+    rev: u64,
+    prev: Option<(u64, &PublishedLevels)>,
+) -> (BookFrame, Option<PublishedLevels>) {
+    let (mut v, levels) = frame_value(key, status, generation, book, reason, tick);
+    v["rev"] = rev.into();
+    let json = v.to_string();
+    let mut delta = None;
+    if let (Some((base_rev, (ob, oa))), Some((nb, na))) = (prev, levels.as_ref()) {
+        let (db, da) = (diff_side(ob, nb), diff_side(oa, na));
+        if db.len() + da.len() <= delta_change_cap(key.venue().publish_levels()) {
+            v["type"] = "book_delta".into();
+            v["base_rev"] = base_rev.into();
+            v["levels"] = serde_json::json!([nb.len(), na.len()]);
+            v["bids"] = serde_json::json!(db);
+            v["asks"] = serde_json::json!(da);
+            delta = Some(BookDelta { base_rev, json: v.to_string() });
+        }
+    }
+    (BookFrame { status, generation, rev, json, delta }, levels)
+}
+
+/// Per-viewer wire selection: the delta iff it chains from exactly the rev this
+/// viewer last received, else the snapshot. `sent` tracks that rev (`None` =
+/// first frame or resync needed).
+pub fn wire_text(f: &BookFrame, sent: &mut Option<u64>) -> String {
+    let text = match (&f.delta, *sent) {
+        (Some(d), Some(s)) if d.base_rev == s => d.json.clone(),
+        _ => f.json.clone(),
+    };
+    *sent = Some(f.rev);
+    text
+}
+
+/// Client control message asking for a full frame (gap/mismatch recovery).
+pub fn is_resync(text: &str) -> bool {
+    text.len() <= 64 && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["type"] == "resync")
+}
+
+/// Minimum spacing of immediate resync answers per viewer; a faster request
+/// only forces the next publish to be full.
+pub const RESYNC_MIN_GAP: Duration = Duration::from_millis(500);
 
 fn instrument(key: BookKey) -> Option<&'static crate::types::Instrument> {
     crate::types::INSTRUMENTS.iter().find(|i| {
@@ -721,6 +860,17 @@ fn frame_with(
     reason: Option<&str>,
     tick: &TickState,
 ) -> BookFrame {
+    stamp(key, status, generation, book, reason, tick, 0, None).0
+}
+
+fn frame_value(
+    key: BookKey,
+    status: BookStatus,
+    generation: u64,
+    book: Option<&BookSync>,
+    reason: Option<&str>,
+    tick: &TickState,
+) -> (serde_json::Value, Option<PublishedLevels>) {
     let inst = instrument(key).expect("supported symbol");
     let publish = key.venue().publish_levels();
     let (bids, asks, seq, t, cov, maintained) = match (status, book) {
@@ -744,6 +894,7 @@ fn frame_with(
         // Non-live frames withdraw all levels: nothing old is ever shown as live.
         _ => (Vec::new(), Vec::new(), 0, 0, None, None),
     };
+    let live = status == BookStatus::Live && book.is_some();
     let mut json = serde_json::json!({
         "type": "book",
         "status": status.as_str(),
@@ -771,7 +922,17 @@ fn frame_with(
     if let (BookStatus::Live, Some(t)) = (status, tick.tick()) {
         json["tick_size"] = serde_json::Value::String(t.to_string());
     }
-    BookFrame { status, generation, json: json.to_string() }
+    let levels = live.then(|| {
+        let side = |v: &serde_json::Value| -> Vec<[f64; 2]> {
+            v.as_array()
+                .map_or(&[][..], |a| a.as_slice())
+                .iter()
+                .map(|l| [l[0].as_f64().unwrap_or(f64::NAN), l[1].as_f64().unwrap_or(f64::NAN)])
+                .collect()
+        };
+        (side(&json["bids"]), side(&json["asks"]))
+    });
+    (json, levels)
 }
 
 // ------------------------------------------------------------------ feed
@@ -1011,13 +1172,20 @@ async fn run_symbol(
     let native = instrument(symbol).expect("supported").native_symbol;
     let mut generation = 0u64;
     let mut attempt = 0u32;
+    // Publish revision (the initial hub frame is rev 0).
+    let mut rev = 0u64;
     loop {
         generation += 1;
         let tick = meta.borrow().clone();
-        tx.send_replace(Arc::new(frame_with(symbol, BookStatus::Syncing, generation, None, None, &tick)));
-        let (reason, live_for) = run_generation(&*feed, symbol, native, generation, &tx, &budget, &meta).await;
+        rev += 1;
+        tx.send_replace(Arc::new(stamp(symbol, BookStatus::Syncing, generation, None, None, &tick, rev, None).0));
+        let (reason, live_for) =
+            run_generation(&*feed, symbol, native, generation, &tx, &budget, &meta, &mut rev).await;
         let tick = meta.borrow().clone();
-        tx.send_replace(Arc::new(frame_with(symbol, BookStatus::Stale, generation, None, Some(&reason), &tick)));
+        rev += 1;
+        tx.send_replace(Arc::new(
+            stamp(symbol, BookStatus::Stale, generation, None, Some(&reason), &tick, rev, None).0,
+        ));
         // Retry history resets only after a sustained healthy generation.
         if live_for >= HEALTHY_RESET {
             attempt = 0;
@@ -1129,6 +1297,7 @@ fn read_drb(t: &str, book: &mut BookSync, rx: Instant) -> Result<bool, String> {
 
 /// Runs one synchronized generation; returns the fixed-vocabulary reason it
 /// ended and how long it was continuously live.
+#[allow(clippy::too_many_arguments)]
 async fn run_generation(
     feed: &dyn BookFeed,
     symbol: BookKey,
@@ -1137,6 +1306,7 @@ async fn run_generation(
     tx: &watch::Sender<Arc<BookFrame>>,
     budget: &Mutex<HashMap<BookKey, Instant>>,
     meta: &watch::Receiver<TickState>,
+    rev: &mut u64,
 ) -> (String, Duration) {
     let none = Duration::ZERO;
     let mut stream = match tokio::time::timeout(CONNECT_DEADLINE, feed.connect(symbol, native)).await {
@@ -1184,6 +1354,8 @@ async fn run_generation(
     let mut live_since: Option<Instant> = None;
     let mut last_publish: Option<Instant> = None;
     let mut dirty = book.is_live();
+    // Delta base: the last published live frame of THIS generation only.
+    let mut base: Option<(u64, PublishedLevels)> = None;
     let mut tick = tokio::time::interval(PUBLISH_INTERVAL / 2);
     let live_for = |s: Option<Instant>| s.map_or(Duration::ZERO, |t| t.elapsed());
     loop {
@@ -1199,7 +1371,11 @@ async fn run_generation(
             }
             // Metadata is read (never fetched) per publish.
             let tick = meta.borrow().clone();
-            tx.send_replace(Arc::new(frame_with(symbol, BookStatus::Live, generation, Some(&book), None, &tick)));
+            *rev += 1;
+            let prev = base.as_ref().map(|(r, l)| (*r, l));
+            let (f, levels) = stamp(symbol, BookStatus::Live, generation, Some(&book), None, &tick, *rev, prev);
+            base = levels.map(|l| (*rev, l));
+            tx.send_replace(Arc::new(f));
             last_publish = Some(Instant::now());
             live_since.get_or_insert_with(Instant::now);
             dirty = false;
@@ -1218,3 +1394,11 @@ async fn run_generation(
 #[cfg(test)]
 #[path = "orderbook_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "orderbook_inplace_tests.rs"]
+mod inplace_tests;
+
+#[cfg(test)]
+#[path = "orderbook_delta_tests.rs"]
+mod delta_tests;

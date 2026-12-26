@@ -37,7 +37,7 @@ function scriptedHost({ live = true, loadGate = null } = {}) {
 async function setup(opts) {
   const host = scriptedHost(opts); const results = []; const statuses = []
   const coord = await createCoordinator(COORD)
-  const c = createLocalCompute({ host, coord, onResult: (id, m, o, want, meta) => results.push({ id, kind: meta.kind, op: meta.op, rev: want.revision, times: o.times }), onStatus: (id, s) => statuses.push([id, s.state, s.code]) })
+  const c = createLocalCompute({ host, coord, onResult: (id, m, o, want, meta) => results.push({ id, kind: meta.kind, op: meta.op, rev: want.revision, times: o.times, view: o }), onStatus: (id, s) => statuses.push([id, s.state, s.code]) })
   return { host, c, results, statuses }
 }
 const bars = n => Array.from({ length: n }, (_, i) => wire((i + 1) * 60))
@@ -87,15 +87,56 @@ test('live plugin: History once, then LiveInit (op2) and bounded LiveUpdate (op3
   for (const o of old) assert.deepEqual(raw(o), [1, { code: 'bad_command', message: 'unknown cmd' }], o.cmd)
 })
 
-test('prepend recomputes stateless History without resetting the live session', async () => {
-  const { host, c } = await setup()
+// Phase-distinct output: History = price_close, live = price_close + 0.5, so an
+// accepted value tells which phase produced it (prefix-sensitive plugins differ
+// the same way: the live session sees only its bounded window).
+const answerPhase = p => {
+  const src = p.op === 1 ? p.body.bars.slice(p.body.output_from) : p.op === 2 ? [p.body.bars.at(-1)] : p.body.ops.map(o => o.bar)
+  p.resolve(JSON.stringify({ times: src.map(b => b.time), series: { x: { type: 'line', values: src.map(b => b.price_close + (p.op === 1 ? 0 : 0.5)) } } }))
+}
+
+test('new history basis: History, then exactly one bounded LiveInit restores the live tail; same basis costs nothing', async () => {
+  const { host, c, results } = await setup()
+  const app = appProjection(); let applied = 0
+  const at = t => {
+    while (applied < results.length) app.apply(results[applied++].view)
+    return app.values().get('a/x|source')?.get(t)
+  }
+  const computed = () => host.calls.filter(x => x[0] === 'compute').map(x => x[2])
+  const step = async op => { assert.equal(host.pending.length, 1); const p = host.pending.shift(); assert.equal(p.op, op); answerPhase(p); await tick(); return p }
+  const close = n => wire(n * 60).price_close
   c.setPlugins([{ id: 'a', bytes: new ArrayBuffer(1), params: {}, loadKey: 'k' }])
   c.setDemand({ scope, scopeKey: 's', revision: 1, historyRevision: 1, bars: bars(100).slice(50) }); await tick()
-  answer(host.pending.shift()); await tick(); answer(host.pending.shift()); await tick()
+  await step(1); await step(2)
+  assert.equal(at(100 * 60), close(100) + 0.5, 'newest bar is live-owned')
+  // Prepend: the live input tail is identical, but the new basis dropped its live value.
   c.setDemand({ scope, scopeKey: 's', revision: 2, historyRevision: 2, bars: bars(100) }); await tick()
-  assert.equal(host.pending[0].op, 1); answer(host.pending.shift()); await tick()
-  assert.equal(host.pending.length, 0, 'tail unchanged: no LiveInit, session preserved')
-  assert.equal(host.calls.filter(x => x[0] === 'load').length, 1)
+  await step(1)
+  assert.equal(at(100 * 60), close(100), 'History alone leaves a History value on the newest bar')
+  const init = await step(2)
+  assert.equal(init.body.bars.length, 2 + 1 + 64, 'bounded SDK window, not whole cache')
+  assert.equal(init.body.bars.at(-1).time, 100 * 60)
+  assert.equal(at(100 * 60), close(100) + 0.5, 'live authority restored')
+  assert.equal(at(99 * 60), close(99), 'only the newest bar is live-owned')
+  assert.equal(at(60), close(1), 'prepended bar painted')
+  assert.equal(host.pending.length, 0, 'exactly one LiveInit')
+  assert.deepEqual(computed(), [1, 2, 1, 2])
+  assert.deepEqual(c.ops('a'), { 2: 2, 3: 0 })
+  // Unchanged basis and data: no work at all.
+  c.setDemand({ scope, scopeKey: 's', revision: 3, historyRevision: 2, bars: bars(100) }); await tick()
+  assert.deepEqual(computed(), [1, 2, 1, 2], 'unchanged basis is free')
+  // Ordinary tick on that basis: one bounded update, no reinit.
+  c.setDemand({ scope, scopeKey: 's', revision: 4, historyRevision: 2, bars: bars(101) }); await tick()
+  await step(3)
+  // New basis together with a new bar: the update itself owns the tail, no reinit.
+  c.setDemand({ scope, scopeKey: 's', revision: 5, historyRevision: 3, bars: bars(102) }); await tick()
+  await step(1); await step(3)
+  assert.equal(at(102 * 60), close(102) + 0.5)
+  assert.equal(host.pending.length, 0)
+  assert.deepEqual(computed(), [1, 2, 1, 2, 3, 1, 3])
+  assert.deepEqual(c.ops('a'), { 2: 2, 3: 2 })
+  assert.equal(host.calls.filter(x => x[0] === 'load').length, 1, 'never reloaded')
+  assert.ok(c.idle())
 })
 
 test('disable while loading physically terminates the pending Worker; no restart', async () => {
@@ -188,7 +229,7 @@ test('delayed History on an older basis (prepend/correction mid-compute) is disc
   assert.equal(results.at(-1).rev, 2)
 })
 
-test('delayed live output on an older basis is not painted', async () => {
+test('delayed live output on an older basis is not painted; the new basis recomputes it once', async () => {
   const { host, c, results } = await setup()
   let cache = bars(300)
   c.setPlugins([{ id: 'a', bytes: new ArrayBuffer(1), params: {}, loadKey: 'k' }])
@@ -198,6 +239,13 @@ test('delayed live output on an older basis is not painted', async () => {
   c.setDemand({ scope, scopeKey: 's', revision: 2, historyRevision: 2, bars: cache }); await tick()
   answer(init); await tick()
   assert.equal(results.filter(r => r.kind === 'live').length, 0)
+  // The discarded value is recomputed on the new basis: History, then one LiveInit.
+  assert.deepEqual(host.pending.map(p => p.op), [1]); answer(host.pending.shift()); await tick()
+  assert.deepEqual(host.pending.map(p => p.op), [2]); answer(host.pending.shift()); await tick()
+  assert.equal(host.pending.length, 0)
+  assert.deepEqual(results.map(r => [r.kind, r.rev]), [['history', 1], ['history', 2], ['live', 2]])
+  assert.equal(host.calls.filter(x => x[0] === 'load').length, 1, 'never reloaded')
+  assert.ok(c.idle())
 })
 
 // Scope/source change through the real compiled coordinator into the ACTUAL

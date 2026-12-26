@@ -3,29 +3,35 @@
 
 <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>CVD</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
-
-    <link rel="stylesheet" href="/css/app.css?v=local-wasm-22">
+    <link rel="stylesheet" href="/css/app.css?v=local-wasm-27">
 
     <script type="importmap">
     {
         "imports": {
-            "lightweight-charts": "/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs",
-            "@tradingview/lwc-plugin-dual-range-histogram-series": "/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js"
+            "lightweight-charts": "/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs?v=local-wasm-27",
+            "@tradingview/lwc-plugin-dual-range-histogram-series": "/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js?v=local-wasm-27"
         }
     }
     </script>
+
+    <!-- The whole static import graph of app.js, exact URLs. Must follow the
+         import map: a module load before it can make browsers ignore the map. -->
+    <link rel="modulepreload" href="/js/app.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/js/chart.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/js/book-panel.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/js/screenshot.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/wasm-host/host-bridge.js?v=local-wasm-27">
+    <link rel="modulepreload" href="/vendor/lightweight-charts-5.3.0/lightweight-charts.standalone.production.mjs?v=local-wasm-27">
+    <link rel="modulepreload" href="/vendor/lwc-plugin-dual-range-histogram-series-1.0.0/dual-range-histogram-series.standalone.js?v=local-wasm-27">
 
 </head>
 
 <body>
 
     <div class="bar">
-        <div class="pill">Source: local axum</div>
+        <div id="page-source" class="pill">Source: local axum</div>
 
         <label for="exchange">Exchange</label>
         <select id="exchange">
@@ -55,15 +61,40 @@
             <option>1h</option>
         </select>
 
+        <button id="bar-more-btn" class="toolbar-btn bar-more-btn" type="button" popovertarget="bar-more" aria-label="More settings and status details" title="More settings and status details">
+            <svg class="bar-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h6M13 6h4M3 14h2M9 14h8"/><circle cx="11" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg>
+        </button>
+
         <span id="plugin-controls" class="plugin-controls"></span>
-        <label class="toggle-pill" title="Current active contract basket: Binance + new Coinbase DRB USDC; retired INTX history is not continuous. Spot aggregates separately."><input id="toggle-agg" type="checkbox"> Agg</label>
-        <button id="screenshot-btn" class="toolbar-btn" type="button">Screenshot</button>
+        <!-- One set of settings: inline on wide screens (display: contents), a
+             native popover behind the More button on small ones. -->
+        <div id="bar-more" class="bar-more" popover role="group" aria-label="View settings">
+            <label class="toggle-pill" title="Current active contract basket: Binance + new Coinbase DRB USDC; retired INTX history is not continuous. Spot aggregates separately."><input id="toggle-agg" type="checkbox"> Agg</label>
+            <span class="tz-field">
+                <label for="display-tz">Time zone</label>
+                <select id="display-tz">
+                    <option value="local" selected>Local</option>
+                    <option value="utc">UTC</option>
+                </select>
+            </span>
+            <dl id="bar-details" class="bar-details"></dl>
+        </div>
+        <span class="split-btn" role="group" aria-label="Screenshot">
+            <button id="screenshot-btn" class="toolbar-btn" type="button" title="Download a PNG screenshot"><svg class="bar-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h3l1.5-2h5L14 6h3v10H3z"/><circle cx="10" cy="11" r="3"/></svg><span class="btn-text">Screenshot</span></button>
+            <button id="screenshot-toggle" class="toolbar-btn" type="button" aria-label="Screenshot options" aria-expanded="false" aria-controls="screenshot-menu" title="Screenshot options"><span class="split-caret" aria-hidden="true"></span></button>
+        </span>
 
         <div id="status" class="pill" title="Page connection">loading…</div>
         <span id="source-state" class="quality-badge" data-state="attention" role="status" title="Selected source ingestion state (from /health)">Source checking…</span>
         <span id="source-series" class="pill" role="note">Spot series</span>
         <span id="plugin-state" class="quality-badge" data-state="quiet" role="status"></span>
         <span id="quality-state" class="quality-badge" data-state="quiet" title="No retained source evidence">Quality unknown</span>
+    </div>
+    <!-- Screenshot options: also outside the clipping toolbar, and directly after
+         its last control so native Tab order runs arrow -> options -> page. -->
+    <div id="screenshot-menu" class="screenshot-menu" role="group" aria-label="Screenshot options" hidden>
+        <button id="screenshot-copy" type="button">Copy to clipboard</button>
+        <button id="screenshot-download" type="button">Download PNG</button>
     </div>
     <!-- Indicator popup: outside the overflow:auto toolbar so it never clips;
          placed with position:fixed next to its trigger by the indicator menu in js/app.js. -->
@@ -75,10 +106,20 @@
                 <div class="pane-label" data-pane="price">Price</div>
             </div>
         </div>
+        <button id="book-toggle" class="book-toggle" type="button" aria-label="Order book" aria-expanded="true" aria-controls="book-panel"><span class="split-caret" aria-hidden="true"></span></button>
         <aside id="book-panel" class="book-panel" aria-label="Order book" hidden></aside>
     </div>
 
-    <script type="module" src="/js/app.js?v=local-wasm-22"></script>
+    <!-- Always rendered (visually empty when idle) so both live regions announce. -->
+    <div id="screenshot-notice" class="screenshot-notice">
+        <span id="screenshot-success" role="status"></span>
+        <span id="screenshot-error" role="alert"></span>
+        <button id="screenshot-fallback" class="toolbar-btn" type="button" hidden>Download PNG</button>
+        <button id="screenshot-dismiss" class="toolbar-btn" type="button" aria-label="Dismiss screenshot message" hidden>✕</button>
+    </div>
+
+    <script type="module" src="/js/app.js?v=local-wasm-27"></script>
+    <script defer src="/js/mobile.js?v=local-wasm-27"></script>
 </body>
 
 </html>

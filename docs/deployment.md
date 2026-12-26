@@ -9,7 +9,7 @@ registry login is needed.
 ## Upgrade
 
 Use your **existing** Compose directory and the same `-f` / `-p` options, if any.
-Keep your `.env`, service names, networks and PostgreSQL/outbox mounts. Back up
+Keep your `.env`, service names, networks and PostgreSQL/outbox mounts. [Back up](#back-up-and-restore)
 your configuration and data first; never run `docker compose down -v`.
 
 ```bash
@@ -19,29 +19,18 @@ docker compose up -d --no-deps --no-build cvd &&
 docker compose logs --tail=50 cvd
 ```
 
-After an upgrade, Coinbase USDC contracts backfill automatically from that same
-source's own stored history (never old INTX data), which can take a while; the
-toolbar shows `Source recovering` until `Source live`. Keep the database and
-outbox — no reset or new segment is needed. The server must also reach
+After a restart, Coinbase USDC contracts recover automatically from that same
+source's own stored history, which can take a while; the toolbar shows
+`Source recovering` until `Source live`. Keep the database and outbox; do not
+reset them. The server must also reach
 `history.deribit.com` (public HTTPS).
 
-Server upgrades do not replace indicators stored in your browser. To get a newer
-Order Book, download and import it again.
+The server supports only the current `bars` schema. It does not migrate or
+backfill older ones; keep your backup until the new version runs correctly.
 
-<details>
-<summary>Upgrading an older source-build or TOML installation?</summary>
-
-Change only the `cvd` service in your existing Compose file:
-
-- Replace `build:` / `pull_policy: never` with
-  `image: ${CVD_IMAGE:-ghcr.io/k0iry/cvd-core:latest}`.
-- `cvd.toml` and `CVD_CONFIG` are no longer read. If the old `[server]` section
-  changed `http_addr` or `static_dir`, move those values to `CVD_HTTP_ADDR` or
-  `CVD_STATIC_DIR` first. Then remove `CVD_CONFIG` and the old config/plugin mounts.
-- Run the upgrade commands above. Only afterwards remove obsolete config files;
-  do not remove database or outbox storage.
-
-</details>
+The page and server share one data format, with no support for other versions:
+reload every open tab after an upgrade. Server upgrades do not replace indicators
+stored in your browser. To get a newer Order Book, download and import it again.
 
 ## First install
 
@@ -77,7 +66,8 @@ Check locally on the server:
 curl -fsS http://127.0.0.1:8080/health && echo OK
 ```
 
-`OK` only means the server answers; check the toolbar for each source's status.
+`OK` only means the server answers; check the toolbar for each source's status
+(see [Health checks](#health-checks)).
 
 Use your existing reverse-proxy URL. Otherwise, run this on your computer and
 keep it open, then visit `http://127.0.0.1:8080`:
@@ -88,3 +78,96 @@ ssh -N -L 8080:127.0.0.1:8080 user@server
 
 After an upgrade, hard-refresh the page (Ctrl+Shift+R / Cmd+Shift+R).
 For indicators, follow [Import and enable](../README.md#use-indicators).
+
+## Health checks
+
+| Endpoint | Meaning | Use it for |
+| --- | --- | --- |
+| `/livez` | The process answers HTTP. Reads no database, outbox or source state. | Container health, restart decisions |
+| `/health` | JSON with source, recovery and pending-write state. | Monitoring and alerts |
+
+`/health` returns HTTP 200 even when `"healthy"` is `false`, so alert on that field,
+not on the status code. It is normally `false` during startup, source recovery or
+while bars wait to be written; do not restart the container for that.
+
+The image's built-in health check uses `/livez`.
+
+## Reverse proxy and caching
+
+The server already gzips HTML, CSS and JavaScript and sets `Cache-Control`. Pass
+both through; do not override them with `expires` or your own cache rules.
+
+If nginx does the compression, `gzip_types` must include `text/javascript`, the type
+this server sends; `application/javascript` alone does not match it:
+
+```nginx
+gzip_types text/css text/javascript;
+```
+
+The origin serves WASM uncompressed. Keep any existing proxy compression for
+WASM and JSON; add the JavaScript MIME type to your list rather than replacing
+it. Check the decoded module bytes against the manifest.
+
+The server also gzips successful JSON from `/history`, `/meta` and `/health` when the
+client accepts gzip and the body passes the 1024-byte size gate; smaller bodies and
+errors are sent as they are. Keep your existing proxy settings, forward
+`Accept-Encoding`, and preserve `Content-Encoding` and `Vary`.
+
+`/history` has one format: per-bar quality is in a sparse top-level `quality_v1`
+array, which is absent when no bar has quality evidence. There is no `quality`
+query parameter. The schema is in
+[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs).
+
+The `/ws` chart WebSocket always sends a heartbeat frame every 15 seconds. Set
+proxy read timeouts for WebSockets longer than that.
+
+**Static file versions are automatic.** In source, every asset URL carries the fixed
+placeholder `?v=local-wasm-27`; do not bump it by hand. The build rewrites the staged
+copy to `?v=local-wasm-<64 decimal digits>`, derived from a hash of all staged assets,
+including both real `.wasm` files. The same content always gets the same token, and
+any changed byte gets a new one.
+
+- URLs with the 64-digit token used by `index.html` are cached for a year as
+  `immutable`; HTML, API responses and any other URL revalidate.
+- When running from source, the placeholder is never `immutable`: every asset
+  revalidates (`no-cache`). No other short version is recognized.
+- Deploy the staged files as one set and do not edit them afterwards. Rebuild
+  instead, so different bytes never share a token.
+- The server reads the token at startup; restart it after replacing the files.
+
+## Stopping and restarting
+
+On `SIGTERM` or `SIGINT` the server attempts a graceful stop within a time limit.
+Give the container a shutdown grace period of at least 10 seconds.
+
+- Exit code `0` means a clean stop. Nonzero means bars were retained in the outbox,
+  the stop timed out, or an error occurred; check the logs.
+- The open minute is not forced out as a partial bar and is not guaranteed to be saved.
+- Keep the PostgreSQL and SQLite outbox volumes, including any `-wal` file. On
+  restart, the outbox is drained before seeding. Do not reset cursors; watch `/health`.
+
+## Back up and restore
+
+PostgreSQL holds the stored bars. The SQLite outbox holds closed bars that have not
+reached PostgreSQL yet. They are one data set: back up and restore them **together**.
+
+**Back up**
+
+1. Stop `cvd` and any other collector writing to this database. Wait until it has
+   exited. PostgreSQL can keep running for a logical dump; stop it too if you copy
+   its data volume.
+2. While collectors are stopped, back up PostgreSQL **and** the whole outbox
+   directory (`/app/data`), including any `outbox.sqlite-wal` and `-shm` files.
+3. Label both with the same time, keep `.env` with them in a private place, then
+   start `cvd` again. Market data is not collected while it is stopped.
+
+**Restore**
+
+1. Keep `cvd` stopped, and keep a copy of the current data.
+2. Restore PostgreSQL and the outbox directory from the **same** backup. Replace the
+   directory's contents, so no newer `-wal` or `-shm` file remains, and keep it
+   writable by UID 10001. A copied PostgreSQL volume needs the same major version.
+3. Start PostgreSQL first, then `cvd`, and watch `/health` and the toolbar.
+
+Do not mix backups from different times: bars already cleared from a newer outbox
+can be missing from an older database.

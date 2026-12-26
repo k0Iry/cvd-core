@@ -1,0 +1,256 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { harness, bar } = require('./app-harness.cjs')
+
+// Real app.js lifecycle (history fetch, first load, live socket sync) driven
+// through the shared app harness with deterministic fetch/WebSocket/timers.
+const tick = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise(resolve => setImmediate(resolve)) }
+function setup() {
+    const h = harness()
+    h.run(`
+        globalThis.__now = 1000000; Date.now = () => __now
+        globalThis.__req = []
+        // /history only (reload also polls /health through the same fetch).
+        globalThis.__hist = () => __req.filter(r => r.url.includes('/history'))
+        fetch = (url, options) => new Promise((resolve, reject) => __req.push({ url: String(url), options, resolve, reject }))
+        globalThis.WebSocket = class { constructor(url) { this.url = String(url); this.readyState = 1; this.sent = []; WebSocket.all.push(this) } send(m) { this.sent.push(m) } close() { this.readyState = 3; this.closed = true } }
+        WebSocket.all = []; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3
+        ensureModeConnections = realEnsureModeConnections
+    `)
+    const timersWith = delay => [...h.timers.keys()].filter(id => h.delays.get(id) === delay)
+    const fire = delay => { const ids = timersWith(delay); assert.ok(ids.length, 'timer with delay ' + delay); for (const id of ids) { const cb = h.timers.get(id); if (h.kinds.get(id) === 'timeout') h.timers.delete(id); cb() } }
+    const respond = (bars, extra = {}) => h.run(`__hist().at(-1).resolve({ ok: true, status: 200, json: async () => (${JSON.stringify({ series: 'spot-v1', epoch: 1, bars, realtime_enabled: true, has_more_before: false, has_more_after: false, ...extra })}) })`)
+    return { ...h, timersWith, fire, respond, requests: () => h.run('__hist().length') }
+}
+const C = (h, key) => h.run('CONFIG.' + key)
+
+test('history request times out while fetch is pending, aborts it and reports an error', async () => {
+    const h = setup()
+    const pending = h.run('fetchHistory(10)')
+    assert.equal(h.timersWith(C(h, 'HISTORY_TIMEOUT_MS')).length, 1)
+    h.fire(C(h, 'HISTORY_TIMEOUT_MS'))
+    await assert.rejects(pending, error => error.name !== 'AbortError' && /timed out/i.test(error.message))
+    assert.equal(h.run('__hist()[0].options.signal.aborted'), true)
+    h.run('reportHistoryError(new Error("History request timed out"))')
+    assert.equal(h.run('statusEl.textContent'), 'history error')
+})
+
+test('history timeout also bounds a stalled response body and is cleared on success', async () => {
+    const h = setup()
+    const stalled = h.run('fetchHistory(10)')
+    h.run('__hist()[0].resolve({ ok: true, status: 200, json: () => new Promise(() => {}) })')
+    await tick()
+    h.fire(C(h, 'HISTORY_TIMEOUT_MS'))
+    await assert.rejects(stalled, /timed out/i)
+    const ok = h.run('fetchHistory(10)')
+    h.respond([bar(60)])
+    assert.equal((await ok).bars.length, 1)
+    assert.equal(h.timersWith(C(h, 'HISTORY_TIMEOUT_MS')).length, 0, 'no leaked timeout timer')
+})
+
+test('source reload still aborts an in-flight history request (generation fence kept)', async () => {
+    const h = setup()
+    const old = h.run('fetchHistory(10)')
+    h.run('historyController.abort(); historyController = new AbortController(); historyGeneration++')
+    assert.equal(h.run('__hist()[0].options.signal.aborted'), true)
+    h.respond([bar(60)])
+    await assert.rejects(old, error => error.name === 'AbortError')
+    assert.equal(h.timersWith(C(h, 'HISTORY_TIMEOUT_MS')).length, 0)
+})
+
+test('first-load failure retries with backoff until history arrives; reload cancels a pending retry', async () => {
+    const h = setup()
+    const loading = h.run('reload()')
+    h.run('__hist()[0].resolve({ ok: false, status: 503 })')
+    await loading; await tick()
+    assert.match(h.run('statusEl.textContent'), /retry/)
+    assert.equal(h.run('modeConnectionsReady'), false)
+    const first = C(h, 'INITIAL_RETRY_MS')
+    h.fire(first)
+    assert.equal(h.requests(), 2)
+    h.run('__hist()[1].reject(new TypeError("Failed to fetch"))')
+    await tick()
+    assert.equal(h.timersWith(first * 2).length, 1, 'exponential backoff')
+    h.fire(first * 2)
+    h.respond([bar(60), bar(120)])
+    await tick()
+    assert.equal(h.run('page.bars.length'), 2)
+    assert.equal(h.run('modeConnectionsReady'), true)
+    assert.equal(h.run('WebSocket.all.length'), 1, 'live connection opens after the retried first load')
+
+    const h2 = setup()
+    const l2 = h2.run('reload()')
+    h2.run('__hist()[0].resolve({ ok: false, status: 502 })')
+    await l2; await tick()
+    assert.equal(h2.timersWith(first).length, 1)
+    h2.run('symbolSel.value = "ETH"; reload()')
+    assert.equal(h2.timersWith(first).length, 0, 'source reset clears the old retry')
+})
+
+test('live reconcile timer is installed after a foreign-epoch (server restart) catch-up, without concurrent reconcilers', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; producerEpoch = 1; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
+    const socket = 'WebSocket.all[0]'
+    const opened = h.run(socket + '.onopen()')
+    h.respond([bar(60)], { epoch: 2 })
+    await opened; await tick()
+    assert.equal(h.run('statusEl.textContent'), 'resyncing')
+    h.run(socket + '.onmessage({ data: JSON.stringify({ series: "spot-v1", epoch: 2, rev: 0, bar: { time: 120, price_close: 1 } }) })')
+    const reconcile = C(h, 'LIVE_RECONCILE_MS')
+    // A reconcile tick while still resyncing does not start a second request.
+    for (const id of h.timersWith(reconcile)) h.timers.get(id)()
+    assert.equal(h.requests(), 1)
+    h.fire(1000)
+    assert.equal(h.requests(), 2)
+    for (const id of h.timersWith(reconcile)) h.timers.get(id)()
+    assert.equal(h.requests(), 2, 'no concurrent reconciler while catch-up is in flight')
+    h.respond([bar(60)], { epoch: 2 })
+    await tick()
+    assert.equal(h.run('statusEl.textContent'), 'live')
+    assert.equal(h.timersWith(reconcile).length, 1, 'periodic reconcile installed on the restarted connection')
+    h.fire(reconcile)
+    assert.equal(h.requests(), 3)
+})
+
+test('periodic reconcile that hangs times out, leaves no stale live/syncing state and reconnects', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
+    const opened = h.run('WebSocket.all[0].onopen()')
+    h.respond([bar(60)])
+    await opened; await tick()
+    assert.equal(h.run('statusEl.textContent'), 'live')
+    h.fire(C(h, 'LIVE_RECONCILE_MS'))
+    h.fire(C(h, 'HISTORY_TIMEOUT_MS'))
+    await tick()
+    assert.notEqual(h.run('statusEl.textContent'), 'live')
+    assert.equal(h.run('WebSocket.all[0].closed'), true)
+    h.run('WebSocket.all[0].onclose?.()')
+    assert.equal(h.run('statusEl.textContent'), 'reconnecting')
+})
+
+test('server heartbeat frames are ignored before frame parsing and arm half-open liveness', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
+    const opened = h.run('WebSocket.all[0].onopen()')
+    h.respond([bar(60)])
+    await opened; await tick()
+    h.run('globalThis.__warns = 0; console = { ...console, warn: () => { __warns++ } }')
+    h.run('WebSocket.all[0].onmessage({ data: JSON.stringify({ type: "heartbeat" }) })')
+    assert.equal(h.run('WebSocket.all[0].closed === true'), false, 'heartbeat is not a source frame')
+    assert.equal(h.run('__warns'), 0)
+    assert.equal(h.run('page.bars.length'), 1)
+    const check = C(h, 'WS_LIVENESS_CHECK_MS')
+    h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS - 1'); h.fire(check)
+    assert.equal(h.run('WebSocket.all[0].closed === true'), false)
+    h.run('WebSocket.all[0].onmessage({ data: JSON.stringify({ type: "heartbeat" }) })')
+    h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS + 1'); h.fire(check)
+    assert.equal(h.run('WebSocket.all[0].closed'), true, 'silent half-open socket is dropped')
+    assert.equal(h.run('statusEl.textContent'), 'reconnecting')
+    assert.equal(h.timersWith(check).length, 0, 'liveness timer released')
+    h.fire(3000)
+    assert.equal(h.run('WebSocket.all.length'), 2, 'reconnects without waiting for TCP close')
+    h.run('WebSocket.all[0].onclose?.()')
+    assert.equal(h.run('WebSocket.all.length'), 2, 'late close of the dropped socket is fenced')
+})
+
+test('a socket that delivers one bar then goes silent before any heartbeat is dropped and reconnects', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
+    const opened = h.run('WebSocket.all[0].onopen()')
+    h.respond([bar(60)])
+    await opened; await tick()
+    // A lone data frame, then the connection goes half-open before the first heartbeat.
+    h.run('WebSocket.all[0].onmessage({ data: JSON.stringify({ series: "spot-v1", epoch: 1, rev: 0, bar: { time: 60, price_close: 1 } }) })')
+    const check = C(h, 'WS_LIVENESS_CHECK_MS')
+    h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS - 1'); h.fire(check)
+    assert.equal(h.run('WebSocket.all[0].closed === true'), false, 'not dropped inside the stale window')
+    h.run('__now += 2'); h.fire(check)
+    assert.equal(h.run('WebSocket.all[0].closed'), true, 'silence after a lone bar still trips the watchdog')
+    assert.equal(h.run('statusEl.textContent'), 'reconnecting')
+    assert.equal(h.timersWith(check).length + h.timersWith(C(h, 'LIVE_RECONCILE_MS')).length, 0, 'connection timers released')
+    h.fire(3000)
+    assert.equal(h.run('WebSocket.all.length'), 2, 'reconnects without waiting for TCP close')
+    h.run('WebSocket.all[0].onclose?.()')
+    assert.equal(h.run('WebSocket.all.length'), 2, 'late close of the dropped socket is fenced')
+})
+
+test('a silent socket warns when recycled, whether or not a heartbeat was seen', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
+    const check = C(h, 'WS_LIVENESS_CHECK_MS')
+    h.run('globalThis.__warns = 0; console = { ...console, warn: () => { __warns++ } }')
+    const frames = [{ series: "spot-v1", epoch: 1, rev: 0, bar: { time: 60, price_close: 1 } }, { type: 'heartbeat' }]
+    for (const [i, frame] of frames.entries()) {
+        const opened = h.run(`WebSocket.all[${i}].onopen()`)
+        h.respond([bar(60)])
+        await opened; await tick()
+        h.run(`WebSocket.all[${i}].onmessage({ data: ${JSON.stringify(JSON.stringify(frame))} })`)
+        assert.equal(h.run('__warns'), i)
+        h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS + 1'); h.fire(check)
+        assert.equal(h.run(`WebSocket.all[${i}].closed`), true)
+        assert.equal(h.run('__warns'), i + 1)
+        h.fire(3000)
+    }
+})
+
+test('live socket URL has no heartbeat option and keeps the series contract', () => {
+    const h = setup()
+    h.run('modeConnectionsReady = true; marketSel.value = "usdm"; connectWs()')
+    const url = new URL(h.run('WebSocket.all[0].url'))
+    assert.equal(url.pathname, '/ws')
+    assert.equal(url.searchParams.has('heartbeat'), false)
+    assert.equal(url.searchParams.get('market'), 'usdm')
+    assert.equal(url.searchParams.get('series'), h.run('sourceSeries("usdm")'))
+    for (const key of ['exchange', 'symbol', 'tf']) assert.ok(url.searchParams.get(key), key)
+    const h2 = setup()
+    h2.run('modeConnectionsReady = true; marketSel.value = "spot"; connectWs()')
+    const spot = new URL(h2.run('WebSocket.all[0].url'))
+    assert.equal(spot.searchParams.has('heartbeat'), false)
+    assert.equal(spot.searchParams.get('series'), 'spot-v1')
+})
+
+test('a socket that never opens is dropped after a finite connect timeout and reconnects', async () => {
+    const h = setup()
+    h.run('modeConnectionsReady = true; connectWs()')
+    h.run('WebSocket.all[0].readyState = 0')
+    const connect = C(h, 'WS_CONNECT_TIMEOUT_MS')
+    assert.ok(Number.isFinite(connect) && connect > 0)
+    assert.equal(h.timersWith(connect).length, 1)
+    h.fire(connect)
+    assert.equal(h.run('WebSocket.all[0].closed'), true)
+    assert.equal(h.run('statusEl.textContent'), 'reconnecting')
+    h.fire(3000)
+    assert.equal(h.run('WebSocket.all.length'), 2)
+    // An opened socket clears its connect timer.
+    h.run('WebSocket.all[1].onopen()')
+    assert.equal(h.timersWith(connect).length, 0)
+})
+
+test('an opened socket that never sends a first frame is not left syncing forever', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60)])}); page.confirmedTime = 60; connectWs()`)
+    h.run('WebSocket.all[0].onopen()')
+    // History catch-up hangs too; no heartbeat or data frame ever arrives.
+    assert.equal(h.run('statusEl.textContent'), 'syncing')
+    const check = C(h, 'WS_LIVENESS_CHECK_MS')
+    h.run('__now += CONFIG.WS_HEARTBEAT_STALE_MS - 1'); h.fire(check)
+    assert.equal(h.run('WebSocket.all[0].closed === true'), false)
+    h.run('__now += 2'); h.fire(check)
+    assert.equal(h.run('WebSocket.all[0].closed'), true, 'no-first-frame socket dropped')
+    assert.equal(h.run('statusEl.textContent'), 'reconnecting')
+    assert.equal(h.timersWith(check).length, 0)
+    h.fire(3000)
+    assert.equal(h.run('WebSocket.all.length'), 2)
+})
+
+test('switching to a source without history clears the old chart time grid', async () => {
+    const h = setup()
+    h.run(`modeConnectionsReady = true; setBars(${JSON.stringify([bar(60), bar(120)])})`)
+    h.flushFrames()
+    assert.equal(h.run('backboneSeries.data.length'), 2)
+    const loading = h.run('symbolSel.value = "ETH"; reload()')
+    h.respond([])
+    await loading; await tick(); h.flushFrames()
+    assert.equal(h.run('backboneSeries.data.length'), 0, 'no old time grid rows')
+    assert.equal(h.run('page.bars.length'), 0)
+})

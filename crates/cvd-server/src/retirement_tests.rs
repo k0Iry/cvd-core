@@ -285,11 +285,11 @@ async fn postgres_retirement_preserves_sources_and_excludes_legacy_rows() {
     let mut api_state = tests::state().await;
     api_state.db = db.clone();
     let api_state = Arc::new(api_state);
-    for (market, series, expected) in [("usdc", Some(CONTRACT_SERIES), CONTRACT_SERIES), ("spot", None, SPOT_SERIES)] {
+    for (market, series) in [("usdc", CONTRACT_SERIES), ("spot", SPOT_SERIES)] {
         let params = Params {
             exchange: Some("coinbase".into()),
             market: Some(market.into()),
-            series: series.map(str::to_owned),
+            series: Some(series.into()),
             symbol: Some("BTC".into()),
             tf: Some("1m".into()),
             limit: Some(2),
@@ -301,7 +301,7 @@ async fn postgres_retirement_preserves_sources_and_excludes_legacy_rows() {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 100_000).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["series"], expected);
+        assert_eq!(payload["series"], series);
         assert_eq!(payload["bars"].as_array().unwrap().len(), 2);
     }
 }

@@ -7,7 +7,7 @@
 //! ([`crate::wasm::WasmGlue`]).
 
 use crate::author::{ComputeContext, SeriesSet};
-use crate::book::{BookSnapshot, PriceLevels};
+use crate::book::{BookDelta, BookSnapshot, PriceLevels};
 use crate::model::{Descriptor, InputBar, ParamValues, PluginError};
 use crate::wasm::WasmSession;
 
@@ -23,7 +23,8 @@ pub trait Domain: 'static {
 
 /// Candle/bar history and live sessions (`OP_HISTORY`, `OP_LIVE_*`).
 pub enum Bars {}
-/// Live single-source order-book snapshots (`OP_BOOK`, browser only).
+/// Live single-source order-book snapshots (`OP_BOOK`, opt-in
+/// `OP_BOOK_UPDATE`; browser only).
 pub enum Book {}
 
 /// Input of a bar computation: columns are produced for
@@ -55,10 +56,24 @@ pub trait Indicator: Sized + Send + 'static {
     /// Construct an instance from validated parameters.
     fn new(params: &ParamValues) -> Result<Self, PluginError>;
     /// Compute the domain output for one request.
+    ///
+    /// For [`Book`] this is a full snapshot (`OP_BOOK`): an indicator that
+    /// caches state for [`Self::book_update`] must rebuild it completely here.
     fn compute(
         &mut self,
         input: <Self::Domain as Domain>::Input<'_>,
     ) -> Result<<Self::Domain as Domain>::Output, PluginError>;
+
+    /// Incremental [`Book`] computation (`OP_BOOK_UPDATE`), called only for
+    /// descriptors declaring `context.book_delta`. `book` is the validated NEW
+    /// full book, `delta` the change that produced it from the book of the
+    /// previous successful call. The result is the complete ordinary
+    /// [`PriceLevels`], not a patch. After any error the next call is a full
+    /// [`Self::compute`]. Other indicators never implement this.
+    fn book_update(&mut self, book: &BookSnapshot, delta: &BookDelta) -> Result<PriceLevels, PluginError> {
+        let _ = (book, delta);
+        Err(PluginError::compute("incremental book updates are not supported"))
+    }
 }
 
 /// Export an [`Indicator`] as a `cvd-wasm` v1 module:

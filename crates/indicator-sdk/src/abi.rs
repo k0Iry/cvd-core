@@ -20,3 +20,8 @@ pub const OP_LIVE_UPDATE: u32 = 3;
 /// Order-book computation (`BookSnapshot` body, `PriceLevels` result). Only
 /// valid for descriptors declaring the `order_book` input; browser WASM only.
 pub const OP_BOOK: u32 = 4;
+/// Incremental order-book computation (`BookDelta` body, `PriceLevels`
+/// result). Only valid for descriptors declaring `context.book_delta`, after a
+/// successful [`OP_BOOK`] or `OP_BOOK_UPDATE` on the same instance; any error
+/// drops the basis and requires a new full [`OP_BOOK`].
+pub const OP_BOOK_UPDATE: u32 = 5;

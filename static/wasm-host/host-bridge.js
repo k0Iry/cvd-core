@@ -30,7 +30,8 @@ const LOAD_SCOPE = "__load"
 // (`err.diag`); it never changes fault codes, timeouts or recovery. Only exact
 // enums / the fixed build-ID scheme survive; no error text, file, parameter or
 // market content. Untrusted (Worker-reported) fields are re-validated here.
-const BUILD_RE = /^local-wasm-\d{1,6}$/
+// Build IDs: the source placeholder or an assembled 64-digit fingerprint.
+const BUILD_RE = /^local-wasm-(?:27|\d{64})$/
 const DIAG_ORIGINS = ["worker", "worker_error", "message_error", "deadline", "post_failed"]
 const DIAG_BUCKETS = ["wasm_runtime", "wasm_compile", "wasm_link", "js"]
 const DIAG_PHASES = ["load", "compute"]
@@ -80,6 +81,7 @@ export function diagText(g) {
 const pageHidden = () => { const h = globalThis.document?.hidden; return typeof h === "boolean" ? h : null }
 const phaseOf = op => op === 0 ? "load" : "compute"
 const withDiag = (err, d) => { const x = sanitizeDiag(d); if (x) err.diag = x; return err }
+const withReason = (err, r) => { if (err.code === "bad_descriptor" && DESCRIPTOR_REASONS.has(r)) err.reason = r; return err }
 const VALIDATE_SCOPE = "__validate"
 
 function checkLimits(base, over) {
@@ -190,7 +192,7 @@ export class WasmPluginHost {
                 const fatal = m.fatal !== false || w.op === 0 // a failed load/validate leaves no instance behind
                 const wd = m.diag && typeof m.diag === "object" ? m.diag : {}
                 const diag = { origin: "worker", bucket: wd.bucket, phase: phaseOf(w.op), hidden: pageHidden(), build: this.build, workerBuild: wd.build }
-                this._settle(m.id, (x) => x.reject(withDiag(codeError(String(m.code), String(m.message)), diag)))
+                this._settle(m.id, (x) => x.reject(withReason(withDiag(codeError(String(m.code), String(m.message)), diag), m.reason)))
                 if (fatal) this._kill(instance, rec, null)
             } else this._settle(m.id, (x) => x.resolve(m))
         } catch (_) { this.dropped++ }
@@ -253,12 +255,12 @@ export class WasmPluginHost {
         return { generation: rec.generation, descriptor: m.descriptor }
     }
 
-    /** op: 1 history, 2 live_init, 3 live_update, 4 book (order_book plugins only); body: request JSON string. One request in flight per instance (else `busy`). Resolves to validated Output JSON text. */
+    /** op: 1 history, 2 live_init, 3 live_update, 4 book (order_book plugins only), 5 book_update (order_book plugins with context.book_delta, after a successful 4/5); body: request JSON string. One request in flight per instance (else `busy`). Resolves to validated Output JSON text. */
     async compute(instance, scopeKey, revision, op, body) {
         const rec = this.instances.get(instance)
         if (!rec) throw codeError("stale", "instance is not running")
         if (typeof scopeKey !== "string" || scopeKey.startsWith("__") || !Number.isSafeInteger(revision) || revision < 0) throw codeError("invalid_input", "bad scope/revision")
-        if (![1, 2, 3, 4].includes(op)) throw codeError("invalid_input", "unknown operation")
+        if (![1, 2, 3, 4, 5].includes(op)) throw codeError("invalid_input", "unknown operation")
         boundedText(body, CAPS.MAX_INPUT_BYTES, "body")
         const m = await this._send(rec, instance, { type: "compute", body }, scopeKey, revision, op, this.limits.compute_ms)
         return m.output
@@ -294,6 +296,20 @@ export class WasmPluginHost {
 }
 
 // ------------------------------------------------------------ Rust coordinator binding
+// `bar.quality` is display-only metadata the coordinator never reads. Drop just
+// that key from the wire copy; the caller's (possibly frozen) bars are untouched.
+const wireBars = bars => Array.isArray(bars) ? bars.map(bar => {
+    if (!bar || typeof bar !== "object" || !Object.hasOwn(bar, "quality")) return bar
+    const { quality: _, ...rest } = bar
+    return rest
+}) : bars
+// Same object with `keys` holding wire bars (key order and absent keys kept).
+const withWireBars = (o, ...keys) => {
+    const out = { ...o }
+    for (const k of keys) if (Object.hasOwn(out, k)) out[k] = wireBars(out[k])
+    return out
+}
+
 export async function createCoordinator(bytes) {
     const { instance } = await WebAssembly.instantiate(bytes, {})
     const x = instance.exports
@@ -320,10 +336,10 @@ export async function createCoordinator(bytes) {
         // Order-book planning/admission (crates/browser-coordinator/src/book.rs).
         book: (cmd, args = {}) => call({ ...args, cmd: `book_${cmd}` }),
         clearFault: plugin => call({ cmd: "clear_fault", plugin }),
-        demand: d => call({ cmd: "demand", ...d }),
+        demand: d => call({ cmd: "demand", ...withWireBars(d, "bars", "tail") }),
         superseded: plugin => call({ cmd: "superseded", plugin }),
         // Broker response for an opt-in period boundary lookup (page or null).
-        periodDone: (plugin, token, page) => call({ cmd: "period_done", plugin, token, page: page ?? null }),
+        periodDone: (plugin, token, page) => call({ cmd: "period_done", plugin, token, page: page ? withWireBars(page, "bars") : null }),
         next: plugin => call({ cmd: "next", plugin }),
         done: (plugin, token, error = null, descriptor = undefined) => call({ cmd: "done", plugin, token, ...(error ? { error } : {}), ...(descriptor !== undefined ? { descriptor } : {}) }),
         // Successful compute: the output frame crosses once, merged in Rust.
@@ -531,7 +547,10 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     // row are unchanged and the array never shrinks (only the last row may be
     // replaced and rows appended). Then only the suffix from that last row is
     // sent (conservative: it may repeat one unchanged row); Rust patches its
-    // mirror by time, or asks for the full cache. Anything else (no opt-in,
+    // mirror by time, or asks for the full cache. An optional `changedFrom`
+    // index widens that suffix to earlier rows the caller replaced in place
+    // at the same times (sparse interior correction, same history basis).
+    // Anything else (no opt-in,
     // new basis, shrink, uncertain prior demand) sends the full cache. Only
     // scalars of the last accepted demand are kept (no bar snapshot).
     function setDemand(next) {
@@ -546,8 +565,10 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
         sent = null   // uncertain until a demand is accepted: a throw below forces full next time
         let r = null
         if (next.stablePrefix === true && prior && prior.scopeKey === next.scopeKey &&
-            prior.historyRevision === next.historyRevision && bars.length >= prior.len)
-            r = coord.demand({ ...base, tail: bars.slice(Math.max(0, prior.len - 1)), len: bars.length })
+            prior.historyRevision === next.historyRevision && bars.length >= prior.len) {
+            const from = Number.isSafeInteger(next.changedFrom) && next.changedFrom >= 0 ? next.changedFrom : Infinity
+            r = coord.demand({ ...base, tail: bars.slice(Math.max(0, Math.min(prior.len - 1, from))), len: bars.length })
+        }
         if (!r || r.need_full) r = coord.demand({ ...base, bars })
         // Only an accepted reply is a checkpoint (a full demand can still answer need_full).
         if (!r.need_full) sent = { scopeKey: next.scopeKey, historyRevision: next.historyRevision, len: bars.length }
@@ -597,7 +618,7 @@ const MAX_LOCAL_PLUGINS = 32
 // approval is the coordinator's `approve` (SDK resolve_params), never here.
 export function parseParamInput(spec, text) {
     if (spec.type === "bool") return text === true || text === "true"
-    if (spec.type === "choice") return String(text)
+    if (spec.type === "choice" || spec.type === "color") return String(text)
     const v = String(text).trim() === "" ? NaN : Number(text)
     return Number.isFinite(v) ? v : null
 }
@@ -688,8 +709,21 @@ const IMPORT_MESSAGES = {
     trap: "plugin crashed", plugin_error: "plugin rejected its parameters", invalid_descriptor: "descriptor not displayable",
     storage: "browser storage unavailable", replace_params: "new version rejects your current parameters; previous version kept", invalid_params: "invalid parameter value",
 }
+// Closed host reasons (browser-host `descriptor_reason`) with fixed texts; an
+// unknown or missing reason keeps the generic message.
+const DESCRIPTOR_REASONS = new Map([
+    ["output_count", "must declare 1 to 64 outputs"],
+    ["marker_outputs", "must declare at most 8 marker outputs"],
+    ["line_width", "line widths must be 1 to 16"],
+    ["segmented_layers", "segmented line layers must be 1 to 32"],
+    ["fill_opacity", "band fill opacity must be 0 to 100"],
+    ["readout_precision", "readout precision must be 0 to 8"],
+    ["context_bars", "too many context bars (max 8192)"],
+])
 export function importMessage(error) {
     const code = typeof error?.code === "string" ? error.code : "bad_module"
+    const reason = code === "bad_descriptor" ? DESCRIPTOR_REASONS.get(error.reason) : undefined
+    if (reason) return { code, text: `${IMPORT_MESSAGES.bad_descriptor}: ${reason}` }
     return { code, text: IMPORT_MESSAGES[code] ?? `import failed (${code})` }
 }
 

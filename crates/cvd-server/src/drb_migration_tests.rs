@@ -44,7 +44,7 @@ fn old_and_new_pending_payloads_keep_distinct_market_keys() {
 }
 
 #[test]
-fn contract_series_fence_is_exact_and_spot_is_compatible() {
+fn series_fence_is_exact_for_spot_and_contracts() {
     let mut p = Params {
         exchange: Some("coinbase".into()),
         market: Some("usdm".into()),
@@ -70,7 +70,7 @@ fn contract_series_fence_is_exact_and_spot_is_compatible() {
     assert_eq!(selection_response(&p).unwrap().1, Market::Usdm);
     p.market = Some("spot".into());
     p.series = None;
-    assert_eq!(selection_response(&p).unwrap().1, Market::Spot);
+    assert_eq!(selection_response(&p).unwrap_err().0, axum::http::StatusCode::CONFLICT);
     p.series = Some(SPOT_SERIES.into());
     assert_eq!(selection_response(&p).unwrap().1, Market::Spot);
     for wrong in [CONTRACT_SERIES, "", "unrecognized"] {
@@ -102,6 +102,7 @@ async fn http_and_authorized_ws_fence_before_database_and_advertise_source() {
         ("usdm", "&series=contracts-drb-v1", 410),
         ("usdc", "", 409),
         ("usdc", "&series=spot-v1", 409),
+        ("spot", "", 409),
         ("spot", "&series=contracts-drb-v1", 409),
         ("spot", "&series=unknown", 409),
         ("spot", "&series=", 409),

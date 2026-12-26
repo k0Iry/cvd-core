@@ -57,6 +57,7 @@ function __project(bars) {
 }
 { const real = setBars; setBars = (bars, ...rest) => { __project(bars); return real(bars, ...rest) } }
 { const real = applyTailBars; applyTailBars = (bars, ...rest) => { __project(bars); return real(bars, ...rest) } }
+{ const real = patchInteriorBars; patchInteriorBars = (patches, ...rest) => { __project(patches.map(p => p.bar)); return real(patches, ...rest) } }
 `
 // Names the original assertions used, mapped onto the generic plugin UI.
 const TEST_BRIDGE = `
@@ -107,6 +108,7 @@ function updateFlowMode() { flowModeSel.onchange() }
 function setLevelsData(bars) {
     if (typeof __project === 'function') __project(bars)
     const r = renderers.get('bands/bands')
+    if (!r && !pluginEnabled({ id: 'bands' })) return   // disabled: no renderer to feed
     if (outputActive(r.output)) r.render(bars, useAggregateMode()); else r.clear()
 }
 // Test oracle (not production): custom-history items -> per-run segments.
@@ -123,7 +125,7 @@ function levelsHistorySegments(data) {
 // Run the real application module with deterministic DOM/chart/RAF boundaries.
 // This checks lifecycle work, not Safari's compositor or actual chart drawing.
 function harness(checked = {}, options = {}) {
-    const frames = new Map(), timers = new Map(), events = new Map()
+    const frames = new Map(), timers = new Map(), events = new Map(), delays = new Map(), kinds = new Map()
     let nextId = 0
     const writes = []
     const series = []
@@ -144,7 +146,11 @@ function harness(checked = {}, options = {}) {
         removeSeries: item => { writes.push('removeSeries'); item.removed = true },
         addSeries: (type, options = {}, pane = 0) => { const item = {
             type, pane, options: { ...options }, priceLines: [], createPriceLine(line) { this.priceLines.push(line); return line },
-            data: [], setData(data) { this.data = [...data]; writes.push('setData') }, update(point) { if (this.data.at(-1)?.time === point.time) this.data[this.data.length - 1] = point; else this.data.push(point); writes.push('update') },
+            data: [], setData(data) { this.data = [...data]; writes.push('setData') }, update(point, historical = false) {
+                // LWC: plain update only appends/replaces the last point; an older time needs historicalUpdate.
+                const i = this.data.findIndex(p => p.time === point.time)
+                if (point.time < (this.data.at(-1)?.time ?? -Infinity) && !historical) throw new Error('Cannot update oldest data')
+                if (i >= 0) this.data[i] = point; else this.data.push(point); writes.push('update') },
             applyOptions(next) { Object.assign(this.options, next); writes.push('applyOptions') }, priceScale: () => ({ applyOptions: noop }),
         }; series.push(item); return item },
         // Custom series keep the real pane view so tests can drive its renderer.
@@ -162,7 +168,7 @@ function harness(checked = {}, options = {}) {
     const elements = Object.fromEntries([
         'exchangeSel', 'symbolSel', 'marketSel', 'tfSel',
         'aggToggle', 'pluginControlsEl', 'pluginMenuEl', 'pluginStateEl',
-        'screenshotBtn', 'statusEl', 'qualityStateEl', 'sourceStateEl', 'sourceSeriesEl', 'chartEl', 'paneLabels',
+        'screenshotBtn', 'screenshotToggle', 'screenshotMenuEl', 'screenshotCopy', 'screenshotDownload', 'screenshotNoticeEl', 'screenshotSuccessEl', 'screenshotErrorEl', 'screenshotFallback', 'screenshotDismiss', 'bookPanelEl', 'statusEl', 'qualityStateEl', 'sourceStateEl', 'sourceSeriesEl', 'chartEl', 'paneLabels',
     ].map(key => [key, element()]))
     Object.assign(elements.exchangeSel, { value: 'binance' })
     Object.assign(elements.symbolSel, { value: 'BTC' })
@@ -173,6 +179,8 @@ function harness(checked = {}, options = {}) {
     const document = { hidden: false, title: '', activeElement: null, documentElement: { style: { setProperty: noop } },
         addEventListener: listen('document:'), createElement: element }
     const context = vm.createContext({
+        // Drawing is exercised by the real browser gate, not this DOM stub.
+        composeScreenshot: ({ canvas }) => canvas,
         elements, document, console, URL, AbortController, DOMException, TextEncoder, TextDecoder,
         location: { origin: 'https://example.test', host: 'example.test', protocol: 'https:' },
         localStorage: { getItem: () => null, setItem: noop },
@@ -185,9 +193,9 @@ function harness(checked = {}, options = {}) {
         createDualRangeHistogramSeries: (target, options, pane) => chart.addSeries('DualRange', options, pane),
         requestAnimationFrame: callback => { frames.set(++nextId, callback); return nextId },
         cancelAnimationFrame: id => frames.delete(id),
-        setTimeout: callback => { timers.set(++nextId, callback); return nextId },
+        setTimeout: (callback, delay) => { timers.set(++nextId, callback); delays.set(nextId, delay); kinds.set(nextId, 'timeout'); return nextId },
         clearTimeout: id => timers.delete(id),
-        setInterval: callback => { timers.set(++nextId, callback); return nextId },
+        setInterval: (callback, delay) => { timers.set(++nextId, callback); delays.set(nextId, delay); kinds.set(nextId, 'interval'); return nextId },
         clearInterval: id => timers.delete(id),
     })
     const read = file => fs.readFileSync(path.join(__dirname, '../static/js', file), 'utf8')
@@ -208,7 +216,7 @@ function harness(checked = {}, options = {}) {
     }
     function emit(target, name, payload = {}) { return events.get(target + ':' + name)?.(payload) }
     flushFrames(); writes.length = 0
-    return { run, document, writes, series, frames, timers, flushFrames, emit }
+    return { run, document, writes, series, frames, timers, delays, kinds, flushFrames, emit }
 }
 
 function bar(time, price = 100) { return ind(rawBar(time, price)) }

@@ -27,9 +27,16 @@
 //    one per layer for segmented_lines.
 //  * readout_only line outputs are never drawn: they only appear in their
 //    pane's readout (e.g. a Total next to whichever visual mode is active).
+//    readout outputs are the same with a fixed number of decimals.
+//  * styled_line [stroke], marker [fill], band [upper, lower, fill]; a missing
+//    band colour falls back to the first. widths[0] is the stroke width
+//    (default 1), or the marker radius in CSS px (default 4, clamped 2..8).
 
 const COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9., ]+\))$/
 const DEFAULT_COLORS = ["#56ccf2", "#f2994a", "#bb6bd9", "#27ae60", "#eb5757", "#f2c94c"]
+const STROKES = ["solid", "dotted", "dashed"]   // index = LWC LineStyle
+const MARKER_SHAPES = ["circle", "square", "diamond", "arrow_up", "arrow_down"]
+const intIn = (value, min, max, fallback) => Number.isInteger(value) && value >= min && value <= max ? value : fallback
 
 function text(value, fallback, max = 80) {
     return typeof value === "string" && value.trim() ? value.trim().slice(0, max) : fallback
@@ -46,7 +53,7 @@ function colorAt(colors, index, fallback) {
 export function normalizeOutput(plugin, raw, order) {
     const group = raw.pane_group == null ? null : String(raw.pane_group)
     const colors = raw.colors
-    const readoutOnly = raw.readout_only === true
+    const readoutOnly = raw.readout_only === true || raw.type === "readout"
     const output = {
         key: `${plugin.id}/${raw.key}`,
         pluginId: plugin.id,
@@ -74,18 +81,37 @@ export function normalizeOutput(plugin, raw, order) {
             index, color: colorAt(colors, index, DEFAULT_COLORS[index % DEFAULT_COLORS.length]), lineWidth: widthAt(raw.widths, index, 1),
         }))
     }
+    const style = output.style
+    if (raw.type === "styled_line" || raw.type === "band") {
+        style.lineWidth = widthAt(raw.widths, 0, 1)
+        style.stroke = STROKES.includes(raw.style) ? raw.style : "solid"
+    }
+    if (raw.type === "band") {
+        style.upColor = style.color
+        style.downColor = colorAt(colors, 1, style.color)
+        style.fillColor = colorAt(colors, 2, style.color)
+        style.fillOpacity = intIn(raw.fill_opacity, 0, 100, 0)
+    }
+    if (raw.type === "marker") {
+        style.shape = MARKER_SHAPES.includes(raw.shape) ? raw.shape : "circle"
+        style.radius = Math.min(8, Math.max(2, widthAt(raw.widths, 0, 4)))
+    }
+    if (raw.type === "readout") output.precision = intIn(raw.precision, 0, 8, 2)
     return output
 }
 
-export function normalizeDescriptor(raw) {
-    const plugin = {
+// Display identity of a descriptor, also for indicators outside the registry.
+export function describePlugin(raw) {
+    return {
         id: raw.id,
         version: text(raw.version, "", 40),
         label: text(raw.name, raw.id, 60),
         description: text(raw.description, "", 240),
-        defaultEnabled: true,
-        outputs: [],
     }
+}
+
+export function normalizeDescriptor(raw) {
+    const plugin = { ...describePlugin(raw), defaultEnabled: true, outputs: [] }
     plugin.outputs = raw.outputs.map((output, index) => normalizeOutput(plugin, output, index))
     return plugin
 }
@@ -136,8 +162,45 @@ export function buildRegistry(descriptors) {
         }
     }
     panes.forEach((pane, index) => { pane.index = index })
-    const signature = JSON.stringify(plugins.map(p => [p.id, p.version, p.outputs.map(o => [o.id, o.kind, o.paneId, o.readoutOnly, o.layers, o.style])]))
+    const signature = JSON.stringify(plugins.map(p => [p.id, p.version, p.outputs.map(o => [o.id, o.kind, o.label, o.paneId, o.readoutOnly, o.precision, o.layers, o.style])]))
     return { plugins, rejected, panes, signature }
+}
+
+// Layout budget of the enabled bar indicators; a disabled one has no panes or
+// series. Series are the most a renderer can
+// create (a segmented layer has a history and a tail; a price dual_range two
+// edges; band, marker and styled_line one each; readouts none). 64 fits one
+// segmented output of 32 layers, the SDK maximum; it does not bound paint time.
+const LAYOUT_LIMITS = { pluginPanes: 3, panes: 5, series: 64 }
+
+function layoutCost(plugin) {
+    const panes = new Set(plugin.outputs.map(o => o.paneId).filter(id => id !== "price"))
+    const series = plugin.outputs.reduce((n, o) => n + (o.readoutOnly ? 0
+        : o.kind === "segmented_lines" ? o.layers.length * 2
+        : o.kind === "dual_range" && o.paneId === "price" ? 2 : 1), 0)
+    return { panes: panes.size, series }
+}
+
+// Which of these descriptors (in import order) must stay out of the registry:
+// id -> reason. One that can never fit is held alone. The first that overflows
+// the page holds everything after it too, so taking an indicator away can only
+// admit more and never stops a running one.
+export function heldByLayout(descriptors) {
+    const max = LAYOUT_LIMITS
+    const held = new Map()
+    let panes = 0, series = 0, blocker = ""
+    for (const plugin of buildRegistry(descriptors).plugins) {
+        const cost = layoutCost(plugin)
+        if (cost.panes > max.pluginPanes) { held.set(plugin.id, `needs ${cost.panes} panes (limit ${max.pluginPanes} per indicator)`); continue }
+        if (cost.series > max.series) { held.set(plugin.id, `needs ${cost.series} chart series (limit ${max.series})`); continue }
+        const reason = blocker ? `waits behind ${blocker}, which is over the page limit`
+            : panes + cost.panes > max.panes ? `page would need ${panes + cost.panes} indicator panes (limit ${max.panes})`
+            : series + cost.series > max.series ? `page would need ${series + cost.series} chart series (limit ${max.series})` : ""
+        if (reason) { held.set(plugin.id, reason); blocker ||= plugin.label; continue }
+        panes += cost.panes
+        series += cost.series
+    }
+    return held
 }
 
 // The active output of an exclusive group: persisted choice, else first declared.
@@ -159,7 +222,10 @@ function formatCompact(value) {
 export function readoutText(output, value) {
     const num = v => formatCompact(typeof v === "number" ? v : NaN)
     if (output.kind === "segmented_lines") return ""
-    if (output.kind === "dual_range") {
+    if (output.kind === "readout") return `${output.label} ${scalarOf(value) === null ? "unavailable" : value.toFixed(output.precision)}`
+    // No marker on this bar is a normal answer, not missing data.
+    if (output.kind === "marker" && scalarOf(value) === null) return `${output.label} —`
+    if (output.kind === "dual_range" || output.kind === "band") {
         const ok = value && typeof value === "object"
         return `${output.label} ${num(ok ? value.upper : NaN)} / ${num(ok ? value.lower : NaN)}`
     }
@@ -178,8 +244,48 @@ export function readoutText(output, value) {
 //                      earlier segments + one native tail series that alone
 //                      carries the last-value label / crosshair marker when
 //                      the descriptor sets tail_marker.
+//   styled_line, band, marker -> 1 custom series each (a native line would
+//                      join its neighbours across whitespace)
 // Missing values (absent key, null, non-finite) are whitespace, never zero.
 // Gaps are never bridged. No per-gap series fan-out.
+
+// Price-pane autoscale: candles own the range. An overlay may extend it by at
+// most `reach` visible high-low spans per side, so candles keep at least
+// 1 / (1 + 2 * reach) of the raw linear price range (balanced 1/3, fit 1/17),
+// before LWC adds visual margins; this is not a share of pane pixels. A series
+// wholly beyond that reach does not move the scale, and in price mode none does;
+// its data, readout and drawing are untouched.
+// Ordering assumption of the pinned Lightweight Charts (recheck on upgrade):
+// each autoscale pass calls one provider per series, in insertion order,
+// and the host adds candles first: overlays always read this pass's range.
+const OVERLAY_REACH = new Map([["balanced", 1], ["fit", 8], ["price", null]])
+
+export function createPriceAutoscale(initialMode = "balanced") {
+    let candles = null, mode
+    // Unknown modes fall back to balanced; returns the mode in effect.
+    const setMode = next => mode = OVERLAY_REACH.has(next) ? next : "balanced"
+    setMode(initialMode)
+    return {
+        setMode,
+        candles(base) {
+            const info = base()
+            candles = info?.priceRange ?? null
+            return info
+        },
+        overlay(base) {
+            if (mode === "price") return null
+            const info = base(), range = info?.priceRange
+            if (!candles || !range) return info
+            const reach = OVERLAY_REACH.get(mode) * (candles.maxValue - candles.minValue)
+            const minValue = Math.max(range.minValue, candles.minValue - reach)
+            const maxValue = Math.min(range.maxValue, candles.maxValue + reach)
+            return minValue <= maxValue ? { ...info, priceRange: { minValue, maxValue } } : null
+        },
+    }
+}
+
+// Separate panes keep LWC's own autoscale.
+const autoscaleOptions = (deps, output) => output.paneId === "price" ? { autoscaleInfoProvider: deps.overlayAutoscale } : {}
 
 function compactPriceFormat() {
     return {
@@ -217,6 +323,12 @@ export function dualRangePoint(time, value) {
     return { time, values: [upper === 0 ? 0 : upper, 0, lower === 0 ? 0 : lower, 0] }
 }
 
+// band value { upper, lower }: either edge missing makes the whole bar a gap.
+export function bandPoint(time, value) {
+    const upper = scalarOf(value?.upper), lower = scalarOf(value?.lower)
+    return upper === null || lower === null ? { time } : { time, upper, lower }
+}
+
 function bandPoints(time, value) {
     const upper = scalarOf(value?.upper), lower = scalarOf(value?.lower)
     return [upper === null ? { time } : { time, value: upper }, lower === null ? { time } : { time, value: lower }]
@@ -242,7 +354,9 @@ function seriesRenderer(chart, deps, output, paneIndex) {
     const style = output.style
     // Lines keep LWC's native last-value label + price line (as the original
     // CVD pane did); bar-type outputs suppress both.
-    const common = { priceLineVisible: output.kind === "line", lastValueVisible: output.kind === "line", visible: false }
+    // A styled_line suppresses both too: its tail can be null, and LWC would
+    // keep a stale axis label and price line at the last non-null value.
+    const common = { priceLineVisible: output.kind === "line", lastValueVisible: output.kind === "line", visible: false, ...autoscaleOptions(deps, output) }
     let series
     let toPoint
     if (output.kind === "line") {
@@ -252,13 +366,25 @@ function seriesRenderer(chart, deps, output, paneIndex) {
     } else if (output.kind === "histogram") {
         series = chart.addSeries(LWC.HistogramSeries, { ...common, priceFormat: { type: "volume" } }, paneIndex)
         toPoint = (bar, aggregate) => histogramPoint(bar.time, outputValue(bar, output.key, aggregate), style)
+    } else if (output.kind === "styled_line") {
+        const view = createCustomView(drawStyledLine, item => [item?.value], LWC.customSeriesDefaultOptions)
+        series = chart.addCustomSeries(view, { ...common, color: style.color, lineWidth: style.lineWidth,
+            stroke: style.stroke, lineStyle: STROKES.indexOf(style.stroke), priceFormat: { type: "volume" } }, paneIndex)
+        toPoint = (bar, aggregate) => linePoint(bar.time, outputValue(bar, output.key, aggregate))
+    } else if (output.kind === "band" || output.kind === "marker") {
+        const band = output.kind === "band"
+        const view = band ? createCustomView(drawBand, item => [item?.upper, item?.lower], LWC.customSeriesDefaultOptions)
+            : createCustomView(drawMarkers, item => [item?.value], LWC.customSeriesDefaultOptions)
+        series = chart.addCustomSeries(view, { ...common, ...style, priceFormat: { type: "volume" } }, paneIndex)
+        const point = band ? bandPoint : linePoint
+        toPoint = (bar, aggregate) => point(bar.time, outputValue(bar, output.key, aggregate))
     } else {
         series = createDualRangeHistogramSeries(chart, { ...common, scaleMode: "price", baseValue: 0,
             colors: { upOuter: style.upColor, upInner: style.upColor, downOuter: style.downColor, downInner: style.downColor },
             borderColor: null, highlightHovered: false, priceFormat: { type: "volume" } }, paneIndex)
         toPoint = (bar, aggregate) => dualRangePoint(bar.time, outputValue(bar, output.key, aggregate))
     }
-    if (output.kind !== "line") zeroLine(series)
+    if (output.kind === "histogram" || output.kind === "dual_range") zeroLine(series)
     let shown = false
     let last = null
     return {
@@ -277,7 +403,7 @@ function seriesRenderer(chart, deps, output, paneIndex) {
 
 function bandRenderer(chart, deps, output, paneIndex) {
     const { LightweightCharts: LWC, outputValue } = deps
-    const options = { color: output.style.upColor, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false }
+    const options = { color: output.style.upColor, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, visible: false, ...autoscaleOptions(deps, output) }
     const edges = [chart.addSeries(LWC.LineSeries, options, paneIndex), chart.addSeries(LWC.LineSeries, { ...options, color: output.style.downColor }, paneIndex)]
     let shown = false
     let last = null
@@ -313,7 +439,7 @@ function segmentedRenderer(chart, deps, output, paneIndex) {
         }
         if (!entry) {
             const marker = kind === "tail" && output.tailMarker
-            const options = { color: line.color, lineWidth: line.lineWidth, priceLineVisible: false, lastValueVisible: marker }
+            const options = { color: line.color, lineWidth: line.lineWidth, priceLineVisible: false, lastValueVisible: marker, ...autoscaleOptions(deps, output) }
             const series = kind === "tail"
                 ? chart.addSeries(LWC.LineSeries, { ...options, crosshairMarkerVisible: marker }, paneIndex)
                 : chart.addCustomSeries(createSegmentHistoryView(LWC.customSeriesDefaultOptions), options, paneIndex)
@@ -443,21 +569,172 @@ export function drawSegmentHistory(scope, frame, options, priceToCoordinate) {
     ctx.stroke()
 }
 
+// Same patterns as native LWC lines; `width` is in bitmap pixels.
+function strokeDash(stroke, width) {
+    return stroke === "dashed" ? [2 * width, 2 * width] : stroke === "dotted" ? [width, width] : []
+}
+
+// LWC drops whitespace items before a custom renderer sees them, but bar.time
+// is the time-scale index: consecutive items whose index jumps have a gap.
+// One neighbour per side is included so lines are clipped at the pane edges.
+export function drawStyledLine(scope, frame, options, priceToCoordinate) {
+    const { bars, visibleRange, barSpacing } = frame
+    if (!bars.length || !visibleRange || visibleRange.from >= visibleRange.to) return
+    const { context: ctx, horizontalPixelRatio: h, verticalPixelRatio: v } = scope
+    const ref = bars[visibleRange.from]
+    const hi = Math.min(bars.length, visibleRange.to + 1)
+    const width = options.lineWidth * v
+    const dots = []   // x, y of visible bars with a gap on both sides
+    let count = 0, previous = null, lastX = 0, lastY = 0, lastVisible = false
+    const endRun = () => { if (count === 1 && lastVisible) dots.push(lastX, lastY); count = 0 }
+    ctx.save()
+    ctx.lineCap = "butt"
+    ctx.lineJoin = "round"
+    ctx.lineWidth = width
+    ctx.strokeStyle = options.color
+    ctx.setLineDash(strokeDash(options.stroke, width))
+    ctx.beginPath()
+    for (let j = Math.max(0, visibleRange.from - 1); j < hi; j++) {
+        const { time, originalData: item } = bars[j]
+        const x = (ref.x + (time - ref.time) * barSpacing) * h
+        const y = coordinate(priceToCoordinate, item?.value) * v
+        if (!Number.isFinite(x + y)) { endRun(); continue }
+        if (count && time !== previous + 1) endRun()
+        if (count) ctx.lineTo(x, y)
+        else ctx.moveTo(x, y)
+        count += 1
+        previous = time
+        lastX = x
+        lastY = y
+        lastVisible = j >= visibleRange.from && j < visibleRange.to
+    }
+    endRun()
+    ctx.stroke()
+    // A lone bar has no line to stroke; a dot shows it without widening it.
+    if (dots.length) {
+        const radius = (options.lineWidth / 2 + 1) * v
+        ctx.fillStyle = options.color
+        ctx.beginPath()
+        for (let i = 0; i < dots.length; i += 2) {
+            ctx.moveTo(dots[i] + radius, dots[i + 1])
+            ctx.arc(dots[i], dots[i + 1], radius, 0, 2 * Math.PI)
+        }
+        ctx.fill()
+    }
+    ctx.restore()
+}
+
+// Gaps as in drawStyledLine.
+export function drawBand(scope, frame, options, priceToCoordinate) {
+    const { bars, visibleRange, barSpacing } = frame
+    if (!bars.length || !visibleRange || visibleRange.from >= visibleRange.to) return
+    const { context: ctx, horizontalPixelRatio: h, verticalPixelRatio: v } = scope
+    const ref = bars[visibleRange.from]
+    const runs = []
+    let run = null, previous = null
+    for (let j = Math.max(0, visibleRange.from - 1); j < Math.min(bars.length, visibleRange.to + 1); j++) {
+        const { time, originalData: item } = bars[j]
+        const x = (ref.x + (time - ref.time) * barSpacing) * h
+        const upper = coordinate(priceToCoordinate, item?.upper) * v, lower = coordinate(priceToCoordinate, item?.lower) * v
+        if (!Number.isFinite(x + upper + lower)) { run = null; continue }
+        if (!run || time !== previous + 1) runs.push(run = [])
+        run.push([x, upper, lower])
+        previous = time
+    }
+    if (!runs.length) return
+    // A lone bar between gaps is drawn one bar wide instead of vanishing.
+    const half = barSpacing * h / 2
+    for (const points of runs) if (points.length === 1) {
+        const [x, upper, lower] = points[0]
+        points.splice(0, 1, [x - half, upper, lower], [x + half, upper, lower])
+    }
+    ctx.save()
+    if (options.fillOpacity > 0) {
+        ctx.globalAlpha = options.fillOpacity / 100
+        ctx.fillStyle = options.fillColor
+        ctx.beginPath()
+        for (const points of runs) {
+            points.forEach(([x, upper], i) => i ? ctx.lineTo(x, upper) : ctx.moveTo(x, upper))
+            for (let i = points.length - 1; i >= 0; i--) ctx.lineTo(points[i][0], points[i][2])
+            ctx.closePath()
+        }
+        ctx.fill()
+        ctx.globalAlpha = 1
+    }
+    const width = options.lineWidth * v
+    ctx.lineCap = "butt"
+    ctx.lineJoin = "round"
+    ctx.lineWidth = width
+    ctx.setLineDash(strokeDash(options.stroke, width))
+    for (const [edge, color] of [[1, options.upColor], [2, options.downColor]]) {
+        ctx.strokeStyle = color
+        ctx.beginPath()
+        for (const points of runs) points.forEach((p, i) => i ? ctx.lineTo(p[0], p[edge]) : ctx.moveTo(p[0], p[edge]))
+        ctx.stroke()
+    }
+    ctx.restore()
+}
+
+// NaN for a missing price or one the scale cannot place.
+function coordinate(priceToCoordinate, price) {
+    return Number.isFinite(price) ? priceToCoordinate(price) ?? NaN : NaN
+}
+
+const MAX_MARKERS = 256
+// Unit outlines (y down), scaled by the radius and centred on the value.
+const MARKER_OUTLINES = {
+    square: [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+    diamond: [[0, -1], [1, 0], [0, 1], [-1, 0]],
+    arrow_up: [[0, -1], [1, 0.1], [0.4, 0.1], [0.4, 1], [-0.4, 1], [-0.4, 0.1], [-1, 0.1]],
+    arrow_down: [[0, 1], [1, -0.1], [0.4, -0.1], [0.4, -1], [-0.4, -1], [-0.4, -0.1], [-1, -0.1]],
+}
+
+export function drawMarkers(scope, frame, options, priceToCoordinate) {
+    const { bars, visibleRange } = frame
+    if (!bars.length || !visibleRange || visibleRange.from >= visibleRange.to) return
+    const { context: ctx, horizontalPixelRatio: h, verticalPixelRatio: v, bitmapSize } = scope
+    const r = options.radius * v
+    const maxX = (bitmapSize?.width ?? Infinity) + r, maxY = (bitmapSize?.height ?? Infinity) + r
+    const outline = MARKER_OUTLINES[options.shape]
+    ctx.save()
+    ctx.fillStyle = options.color
+    ctx.beginPath()
+    let drawn = 0
+    for (let j = visibleRange.to - 1; j >= visibleRange.from && drawn < MAX_MARKERS; j--) {
+        const x = bars[j].x * h, y = coordinate(priceToCoordinate, bars[j].originalData?.value) * v
+        if (!Number.isFinite(x + y)) continue
+        // Only markers that reach into the pane count towards MAX_MARKERS.
+        if (bitmapSize && (x <= -r || x >= maxX || y <= -r || y >= maxY)) continue
+        if (outline) outline.forEach(([dx, dy], i) => i ? ctx.lineTo(x + dx * r, y + dy * r) : ctx.moveTo(x + dx * r, y + dy * r))
+        else { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 2 * Math.PI) }
+        ctx.closePath()
+        drawn += 1
+    }
+    if (drawn) ctx.fill()
+    ctx.restore()
+}
+
 export function createSegmentHistoryView(defaultOptions = {}) {
+    return createCustomView(drawSegmentHistory, item => [item?.value], { ...defaultOptions, color: "#eb5757", lineWidth: 1 })
+}
+
+// LWC custom-series view around one draw function. `valuesOf(item)` lists the
+// prices of an item; any non-finite one makes the item whitespace.
+function createCustomView(draw, valuesOf, defaultOptions = {}) {
     let frame = null
     let seriesOptions = null
     const renderer = {
         draw(target, priceToCoordinate) {
             if (!frame || !seriesOptions) return
-            target.useBitmapCoordinateSpace(scope => drawSegmentHistory(scope, frame, seriesOptions, priceToCoordinate))
+            target.useBitmapCoordinateSpace(scope => draw(scope, frame, seriesOptions, priceToCoordinate))
         },
     }
     return {
         renderer: () => renderer,
         update(data, options) { frame = data; seriesOptions = options },
-        priceValueBuilder: item => [item.value],
-        isWhitespace: item => !Number.isFinite(item?.value),
-        defaultOptions: () => ({ ...defaultOptions, color: '#eb5757', lineWidth: 1 }),
+        priceValueBuilder: valuesOf,
+        isWhitespace: item => !valuesOf(item).every(Number.isFinite),
+        defaultOptions: () => ({ ...defaultOptions }),
         destroy() { frame = null; seriesOptions = null },
     }
 }
@@ -505,7 +782,7 @@ export function candlePoint(bar, previousBar, aggregate) {
 // Display-only bar labels. Canonical Bar.time is the inclusive bucket END
 // second ((id+1)*tf-1); charts label a bar by its interval START instead.
 // Stored/series times are never changed: only LWC tick/crosshair text.
-// Convention: UTC, matching LWC's default for UTCTimestamp values.
+// Default zone: UTC, matching LWC's default for UTCTimestamp values.
 export const TF_SECONDS = Object.freeze({ "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600 })
 
 export function barOpenTime(time, tf) {
@@ -517,27 +794,77 @@ export function barOpenTime(time, tf) {
 const pad = n => String(n).padStart(2, "0")
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-function hm(sec, seconds) {
-    const d = new Date(sec * 1000)
-    const base = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`
-    return seconds ? `${base}:${pad(d.getUTCSeconds())}` : base
+// Wall-clock fields of a Unix second in an IANA zone, DST included. One
+// cached Intl formatter per zone; UTC needs none.
+const zoneFormats = new Map()
+function zoned(sec, timeZone) {
+    const date = new Date(sec * 1000)
+    if (timeZone === "UTC") return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(),
+        hour: date.getUTCHours(), minute: date.getUTCMinutes(), second: date.getUTCSeconds(), offset: "UTC" }
+    let format = zoneFormats.get(timeZone)
+    if (!format) zoneFormats.set(timeZone, format = new Intl.DateTimeFormat("en-GB", { timeZone, hourCycle: "h23", year: "numeric", month: "numeric",
+        day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", timeZoneName: "shortOffset" }))
+    const fields = {}
+    for (const { type, value } of format.formatToParts(date)) fields[type === "timeZoneName" ? "offset" : type] = type === "timeZoneName" ? value : Number(value)
+    return fields
+}
+const hm = z => `${pad(z.hour)}:${pad(z.minute)}`
+const hms = z => `${hm(z)}:${pad(z.second)}`
+const ymd = z => `${z.year}-${pad(z.month)}-${pad(z.day)}`
+const dayMonth = z => `${z.day} ${MONTHS[z.month - 1]}`
+
+// Display preference ("local" | "utc") -> IANA zone, with UTC aliases folded.
+export function displayTimeZone(preference) {
+    const zone = preference === "utc" ? "UTC" : new Intl.DateTimeFormat().resolvedOptions().timeZone
+    return !zone || /^(?:Etc\/)?(?:UTC|UCT|GMT|Universal|Zulu)$/.test(zone) ? "UTC" : zone
 }
 
-// getTf() is read on every call, so timeframe switches never use a stale tf.
-// Date-level tick types (Year/Month/DayOfMonth) return null -> LWC default.
-export function createTimeLabelFormatters(getTf) {
+// getTf() and getTimeZone() are read on every call, so switches never use a
+// stale value. In UTC, date-level tick types (Year/Month/DayOfMonth) return
+// null -> LWC default. LWC places those ticks at UTC midnight, so other zones
+// label them with the bar's own local date, and mark local midnight as a date.
+export function createTimeLabelFormatters(getTf, getTimeZone = () => "UTC") {
     return {
         tickMarkFormatter(time, tickMarkType) {
             if (typeof time !== "number") return null
-            if (tickMarkType === 3) return hm(barOpenTime(time, getTf()), false)
-            if (tickMarkType === 4) return hm(barOpenTime(time, getTf()), true)
-            return null
+            const timeZone = getTimeZone(), local = timeZone !== "UTC"
+            const isTime = tickMarkType === 3 || tickMarkType === 4
+            if (!isTime && !local) return null
+            const z = zoned(barOpenTime(time, getTf()), timeZone)
+            const midnight = z.hour === 0 && z.minute === 0 && z.second === 0
+            if (isTime) return local && midnight ? dayMonth(z) : tickMarkType === 4 ? hms(z) : hm(z)
+            if (tickMarkType === 0 && z.month === 1) return String(z.year)
+            // At most 8 characters, the width LWC reserves per label.
+            return tickMarkType === 2 && !midnight ? `${z.day} ${hm(z)}` : dayMonth(z)
         },
         timeFormatter(time) {
             if (typeof time !== "number") return String(time)
-            const open = barOpenTime(time, getTf())
-            const d = new Date(open * 1000)
-            return `${pad(d.getUTCDate())} ${MONTHS[d.getUTCMonth()]} '${pad(d.getUTCFullYear() % 100)}   ${hm(open, false)}`
+            const timeZone = getTimeZone(), z = zoned(barOpenTime(time, getTf()), timeZone)
+            // The offset tells the repeated autumn DST hour apart.
+            return `${pad(z.day)} ${MONTHS[z.month - 1]} '${pad(z.year % 100)}   ${hm(z)}${timeZone === "UTC" ? "" : ` ${z.offset}`}`
+        },
+    }
+}
+
+// Instants (ms) and bar times (canonical end second -> bar open) for the
+// quality, source-status and screenshot text, in the chart's display zone.
+export function createDisplayTimes(getTf, getTimeZone) {
+    const valid = ms => Number.isFinite(ms) && ms > 0 && ms <= 8.64e15
+    return {
+        stamp(ms) {
+            if (!valid(ms)) return "unknown"
+            const z = zoned(ms / 1000, getTimeZone())
+            return `${ymd(z)} ${hms(z)} ${z.offset}`
+        },
+        clock(ms) {
+            if (!valid(ms)) return null
+            const timeZone = getTimeZone()
+            return hm(zoned(ms / 1000, timeZone)) + (timeZone === "UTC" ? "Z" : "")
+        },
+        barTime(time) {
+            if (!valid(time * 1000)) return "unknown"
+            const z = zoned(barOpenTime(time, getTf()), getTimeZone())
+            return `${ymd(z)} ${hm(z)} ${z.offset}`
         },
     }
 }
@@ -548,6 +875,91 @@ const STALE_MS = 60_000;
 const OBSERVED_INPUTS = ['po','ph','pl','price_close','cvd_usdt','delta_usdt',
     'apo','aph','apl','apc','ac','ad','bvb','abvb','svb','asvb',
     'buy_volume_usdt','agb','sell_volume_usdt','ags','trades'];
+// /history quality_v1 (decoded once, before any admission): sparse top-level
+// rows, absent when no bar has evidence. Field order is the wire contract.
+// Row: [barIndex, barTime, observed_at_ms, status_observed_at_ms, bar_state,
+//       coverage, expected_sources, present_sources, sources]
+// Source: [exchange, market, bar_time, contribution, recovery, last_trade_ms]
+const BAR_STATES = ['forming', 'elapsed'];
+const RECOVERY_STATES = ['unknown', 'starting', 'live', 'recovering', 'needs_backfill', 'unavailable'];
+const isTime = t => Number.isSafeInteger(t) && t > 0;
+const isClock = ms => isTime(ms) && ms <= 8.64e15;
+const isName = s => typeof s === 'string' && s.length > 0;
+// Below this many sources a pairwise duplicate scan beats building a Set.
+const SMALL_SOURCES = 16;
+function checkQuality(ok, why) {
+    if (!ok) throw new Error('Invalid compact history quality: ' + why);
+}
+// Returns the page with canonical per-bar `quality`. Without quality_v1 the page
+// itself is returned untouched. Malformed evidence, or any `quality` already on
+// a bar, throws; input is never mutated by default. { owned: true } attaches
+// quality to the input's bars instead of copying them: only for freshly parsed
+// data the caller discards if this throws.
+// Runs per bar and source on every page: indexed loops, no per-row closures.
+export function decodeHistoryQuality(data, { owned = false } = {}) {
+    if (!data) return data;
+    const hasRows = Object.hasOwn(data, 'quality_v1');
+    if (!hasRows && !Array.isArray(data.bars)) return data;
+    checkQuality(Array.isArray(data.bars), 'bars');
+    for (let i = 0; i < data.bars.length; i++) {
+        const bar = data.bars[i];
+        checkQuality(bar && typeof bar === 'object' && !Object.hasOwn(bar, 'quality'), 'per-bar quality');
+    }
+    if (!hasRows) return data;
+    const { quality_v1: rows, ...page } = data;
+    checkQuality(Array.isArray(rows) && rows.length > 0, 'rows');
+    const bars = owned ? page.bars : page.bars.slice();
+    let previous = -1;
+    for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        checkQuality(Array.isArray(row) && row.length === 9, 'row shape');
+        const index = row[0], time = row[1], observed_at_ms = row[2], status_observed_at_ms = row[3];
+        const bar_state = row[4], coverage = row[5], expected_sources = row[6], present_sources = row[7];
+        checkQuality(Number.isSafeInteger(index) && index > previous && index < bars.length, 'bar index');
+        previous = index;
+        const bar = bars[index];
+        checkQuality(isTime(time) && bar.time === time, 'bar time');
+        checkQuality(isClock(observed_at_ms) && (status_observed_at_ms === null || isClock(status_observed_at_ms)), 'clock');
+        checkQuality(BAR_STATES.includes(bar_state) && coverage === 'unverified', 'state');
+        checkQuality(Array.isArray(row[8]), 'sources');
+        const sources = decodeSources(row[8], time);
+        let present = 0;
+        for (let i = 0; i < sources.length; i++) if (sources[i].contribution === 'same_bucket') present++;
+        checkQuality(expected_sources === sources.length && present_sources === present, 'counts');
+        const quality = { observed_at_ms, status_observed_at_ms, bar_state, coverage, expected_sources, present_sources, sources };
+        if (owned) bar.quality = quality;
+        else bars[index] = { ...bar, quality };
+    }
+    page.bars = bars;
+    return page;
+}
+function decodeSources(tuples, time) {
+    const count = tuples.length;
+    const sources = new Array(count);
+    const seen = count > SMALL_SOURCES ? new Set() : null;
+    for (let i = 0; i < count; i++) {
+        const tuple = tuples[i];
+        checkQuality(Array.isArray(tuple) && tuple.length === 6, 'source shape');
+        const exchange = tuple[0], market = tuple[1], bar_time = tuple[2];
+        const contribution = tuple[3], recovery = tuple[4], last_trade_ms = tuple[5];
+        checkQuality(isName(exchange) && isName(market), 'source identity');
+        if (seen) {
+            const id = JSON.stringify([exchange, market]);
+            checkQuality(!seen.has(id), 'duplicate source');
+            seen.add(id);
+        } else {
+            for (let j = 0; j < i; j++) {
+                checkQuality(sources[j].market !== market || sources[j].exchange !== exchange, 'duplicate source');
+            }
+        }
+        checkQuality(bar_time === null || isTime(bar_time), 'source time');
+        checkQuality(contribution === (bar_time === null ? 'missing' : bar_time === time ? 'same_bucket' : 'carried'), 'contribution');
+        checkQuality(RECOVERY_STATES.includes(recovery), 'recovery');
+        checkQuality(last_trade_ms === null || isClock(last_trade_ms), 'trade clock');
+        sources[i] = { exchange, market, bar_time, contribution, recovery, last_trade_ms };
+    }
+    return sources;
+}
 export function mergeHistoryQuality(existing, incoming) {
     if (!existing || !incoming || Object.hasOwn(incoming, 'quality') ||
         !Number.isSafeInteger(existing.time) || existing.time <= 0 || existing.time !== incoming.time) return incoming;
@@ -572,7 +984,9 @@ const stamp = ms => Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? new Date(ms
 // exchange/market/symbol match only; missing/failed/odd evidence never reads live.
 const SOURCE_LIVE_MS = 90_000;
 const clock = ms => Number.isFinite(ms) && ms > 0 && ms <= 8.64e15 ? new Date(ms).toISOString().slice(11, 16) + 'Z' : null;
-export function sourceStatusDisplay(health, scope, now = Date.now(), failure = null) {
+// Raw UTC/epoch text for callers without a display zone (see createDisplayTimes).
+const RAW_TIMES = { stamp, clock, barTime: time => time ?? 'unknown' };
+export function sourceStatusDisplay(health, scope, now = Date.now(), failure = null, { stamp, clock } = RAW_TIMES) {
     const unknown = why => ({ label: 'Source status unknown', state: 'attention', tooltip: `${why} Not treated as live.` });
     if (failure) return unknown(`Health check failed (${String(failure).slice(0, 120)}).`);
     if (!health || !Array.isArray(health.sources)) return unknown('No health evidence.');
@@ -599,7 +1013,7 @@ export function sourceStatusDisplay(health, scope, now = Date.now(), failure = n
         tooltip: `${name}: live, but last trade ${stamp(processed)} is older than ${SOURCE_LIVE_MS / 1000}s.` };
     return { label: 'Source live', state: 'quiet', tooltip: `${name}: live; last trade ${stamp(processed)}.` };
 }
-export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, scope = null) {
+export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, scope = null, { stamp, barTime } = RAW_TIMES) {
     // Only a matching source row may describe a selected venue. Aggregate
     // participation counts never attest selected-feed completeness.
     const q = bar?.quality;
@@ -617,9 +1031,9 @@ export function qualityDisplay(bar, aggregate, now = Date.now(), latest = true, 
         const recovering = ['starting', 'recovering', 'needs_backfill', 'unavailable'].includes(source.recovery);
         const label = missing ? 'Source missing' : recovering ? 'Source recovering' : source.recovery !== 'live' ? 'Source unknown' : 'Source ·';
         return { label: stale ? (label === 'Source ·' ? 'Source stale' : `${label} · stale`) : label,
-            tooltip: `${prefix}${source.exchange} ${source.market}: ${source.contribution || 'unknown'}, recovery ${source.recovery || 'unknown'}; bar ${source.bar_time ?? 'unknown'}, last trade ${stamp(source.last_trade_ms)}. Inputs observed ${stamp(q.observed_at_ms)}; status observed ${stamp(q.status_observed_at_ms)}. Aggregate delivery observation only, not proof of selected-feed completeness; ${q.bar_state === 'elapsed' ? 'elapsed is not final' : 'bar forming'}.` };
+            tooltip: `${prefix}${source.exchange} ${source.market}: ${source.contribution || 'unknown'}, recovery ${source.recovery || 'unknown'}; bar ${barTime(source.bar_time)}, last trade ${stamp(source.last_trade_ms)}. Inputs observed ${stamp(q.observed_at_ms)}; status observed ${stamp(q.status_observed_at_ms)}. Aggregate delivery observation only, not proof of selected-feed completeness; ${q.bar_state === 'elapsed' ? 'elapsed is not final' : 'bar forming'}.` };
     }
-    const sources = entries.map(s => `${s.exchange || '?'} ${s.market || '?'}: ${s.contribution || 'unknown'}, recovery ${s.recovery || 'unknown'} (bar ${s.bar_time ?? 'unknown'}, last trade ${stamp(s.last_trade_ms)})`);
+    const sources = entries.map(s => `${s.exchange || '?'} ${s.market || '?'}: ${s.contribution || 'unknown'}, recovery ${s.recovery || 'unknown'} (bar ${barTime(s.bar_time)}, last trade ${stamp(s.last_trade_ms)})`);
     const missing = entries.some(s => s.contribution === 'missing' || s.contribution === 'carried');
     const recovery = entries.some(s => ['starting', 'recovering', 'needs_backfill', 'unavailable'].includes(s.recovery));
     const unknownRecovery = entries.length !== q.sources.length || entries.some(s => !['starting','live','recovering','needs_backfill','unavailable'].includes(s.recovery));

@@ -8,7 +8,7 @@
 ## 升级
 
 在**原有的** Compose 目录操作；如果平时带有 `-f` / `-p` 参数，继续使用相同参数。
-保留 `.env`、服务名、网络和 PostgreSQL/outbox 数据挂载。先备份配置和数据，
+保留 `.env`、服务名、网络和 PostgreSQL/outbox 数据挂载。先[备份](#备份与恢复)配置和数据，
 切勿运行 `docker compose down -v`。
 
 ```bash
@@ -18,25 +18,14 @@ docker compose up -d --no-deps --no-build cvd &&
 docker compose logs --tail=50 cvd
 ```
 
-升级后，Coinbase USDC 合约会从该来源自身已存的历史自动回补（不使用旧 INTX 数据），
-可能需要一段时间；工具栏显示 `Source recovering`，完成后显示 `Source live`。请保留
-数据库和 outbox，无需重置或新建分段。服务器还需能访问公共 HTTPS `history.deribit.com`。
+重启后，Coinbase USDC 合约会从该来源自身已存的历史自动恢复，可能需要一段时间；
+工具栏显示 `Source recovering`，完成后显示 `Source live`。请保留数据库和 outbox，不要重置。
+服务器还需能访问公共 HTTPS `history.deribit.com`。
 
+服务器只支持当前的 `bars` 表结构，不会迁移或回填旧结构；确认新版本运行正常前，请保留备份。
+
+页面与服务器使用同一种数据格式，不支持其他版本；升级后请刷新所有已打开的页面。
 升级服务器不会替换浏览器中已导入的指标。需要新版 Order Book 时，请重新下载并导入。
-
-<details>
-<summary>仍在使用旧的源码构建或 TOML 配置？</summary>
-
-只修改原有 Compose 文件中的 `cvd` 服务：
-
-- 用 `image: ${CVD_IMAGE:-ghcr.io/k0iry/cvd-core:latest}` 替换
-  `build:` / `pull_policy: never`。
-- `cvd.toml` 和 `CVD_CONFIG` 已不再读取。如果旧 `[server]` 配置改过
-  `http_addr` 或 `static_dir`，先将值移到 `CVD_HTTP_ADDR` 或 `CVD_STATIC_DIR`，
-  再移除 `CVD_CONFIG` 和旧的配置/插件挂载。
-- 执行上方升级命令，之后再删除旧配置文件；不要删除数据库或 outbox 存储。
-
-</details>
 
 ## 首次安装
 
@@ -72,7 +61,7 @@ docker compose logs --tail=50 cvd
 curl -fsS http://127.0.0.1:8080/health && echo OK
 ```
 
-`OK` 只表示服务器可访问；各数据源状态以工具栏为准。
+`OK` 只表示服务器可访问；各数据源状态以工具栏为准（见[健康检查](#健康检查)）。
 
 已有反向代理时，用原来的网址访问。否则在自己的电脑上运行以下命令并保持终端打开，
 然后访问 `http://127.0.0.1:8080`：
@@ -83,3 +72,87 @@ ssh -N -L 8080:127.0.0.1:8080 user@server
 
 升级后强制刷新页面（Ctrl+Shift+R / Cmd+Shift+R）。
 指标操作见 [导入并启用](../README.md#use-indicators)。
+
+## 健康检查
+
+| 端点 | 含义 | 用途 |
+| --- | --- | --- |
+| `/livez` | 进程能响应 HTTP，不读取数据库、outbox 或数据源状态。 | 容器健康状态、是否重启 |
+| `/health` | 以 JSON 返回数据源、恢复进度和待写入状态。 | 监控与告警 |
+
+即使 `"healthy"` 为 `false`，`/health` 仍返回 HTTP 200，因此告警应检查该字段，而非
+状态码。启动、数据源恢复或有 K 线等待写入时，它为 `false` 属正常现象，不要因此重启容器。
+
+镜像内置的健康检查使用 `/livez`。
+
+## 反向代理与缓存
+
+服务器已对 HTML、CSS 和 JavaScript 进行 gzip 压缩，并设置 `Cache-Control`。反向代理
+应原样传递，不要用 `expires` 或自定义缓存规则覆盖。
+
+如果由 nginx 压缩，`gzip_types` 必须包含本服务器实际使用的 `text/javascript`；
+只写 `application/javascript` 不会匹配：
+
+```nginx
+gzip_types text/css text/javascript;
+```
+
+源站不压缩 WASM。请在原有配置上补充 JavaScript 类型，保留代理已启用的 WASM 和
+JSON 压缩。校验清单时使用解压后的模块字节。
+
+客户端接受 gzip 且响应体达到 1024 字节的大小门槛时，服务器也会压缩 `/history`、
+`/meta` 和 `/health` 的成功 JSON 响应；较小的响应和错误响应原样发送。请保留现有代理
+配置，转发 `Accept-Encoding`，并保留 `Content-Encoding` 和 `Vary`。
+
+`/history` 只有一种格式：每根 K 线的质量信息放在顶层稀疏数组 `quality_v1` 中；没有任何
+质量证据时，不返回该字段。不提供 `quality` 查询参数。结构定义见
+[`history_quality.rs`](../crates/cvd-server/src/history_quality.rs)。
+
+图表 WebSocket `/ws` 始终每 15 秒发送一次心跳帧，反向代理的 WebSocket 读取超时应大于该间隔。
+
+**静态文件版本自动生成。**源码中所有资源 URL 都使用固定占位标记 `?v=local-wasm-27`，
+无需手动递增。构建时会将暂存副本中的标记改写为 `?v=local-wasm-<64 位十进制数字>`，
+由全部暂存资源（含两个真实 `.wasm` 文件）的哈希得出。内容相同则标记不变，
+任何字节变化都会产生新标记。
+
+- 与 `index.html` 中 64 位数字标记一致的 URL 以 `immutable` 缓存一年；HTML、API 和其他 URL
+  每次都重新验证。
+- 直接从源码运行时，占位标记不会使用 `immutable`，所有资源每次都重新验证（`no-cache`）；
+  不识别其他短版本号。
+- 暂存文件应整套部署，之后不要再修改；需要改动时重新构建，避免不同内容共用同一标记。
+- 服务器在启动时读取标记；替换文件后需要重启。
+
+## 停止与重启
+
+收到 `SIGTERM` 或 `SIGINT` 后，服务器会在限定时间内尝试优雅停止。容器的停止宽限期
+应至少为 10 秒。
+
+- 退出码 `0` 表示正常停止；非零表示 outbox 中仍有保留的 K 线、停止超时或发生错误，
+  请查看日志。
+- 不会把未收盘的当前分钟强制写成不完整 K 线，也不保证保存该分钟的数据。
+- 保留 PostgreSQL 和 SQLite outbox 数据卷，包括可能存在的 `-wal` 文件。重启时会先
+  写入 outbox 中的数据，再恢复种子状态。不要重置游标，并观察 `/health`。
+
+## 备份与恢复
+
+PostgreSQL 保存已入库的 K 线，SQLite outbox 保存已收盘但尚未写入 PostgreSQL 的 K 线。
+两者是同一套数据，必须**一起**备份和恢复。
+
+**备份**
+
+1. 停止 `cvd` 以及写入该数据库的其他采集进程，等待其完全退出。使用逻辑导出时，
+   PostgreSQL 可以继续运行；直接复制数据卷时，PostgreSQL 也要停止。
+2. 在采集进程停止期间，备份 PostgreSQL **和**整个 outbox 目录（`/app/data`），
+   包括可能存在的 `outbox.sqlite-wal` 和 `-shm` 文件。
+3. 为两份备份标记相同时间，与 `.env` 一起存放在私密位置，然后重新启动 `cvd`。
+   停止期间不会采集行情。
+
+**恢复**
+
+1. 保持 `cvd` 停止，并保留一份当前数据。
+2. 用**同一次**备份恢复 PostgreSQL 和 outbox 目录。替换目录中的全部内容，避免残留
+   较新的 `-wal` 或 `-shm` 文件，并确保 UID 10001 可写。直接复制的 PostgreSQL
+   数据卷需要相同的主版本。
+3. 先启动 PostgreSQL，再启动 `cvd`，并观察 `/health` 和工具栏。
+
+不要混用不同时间的备份：较新的 outbox 中已清除的 K 线，可能不在较旧的数据库里。

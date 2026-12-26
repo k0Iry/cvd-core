@@ -2,8 +2,10 @@
 //! regions, descriptor acceptance, request bookkeeping and output validation.
 
 use crate::HostError;
-use cvd_indicator_sdk::abi::{OP_BOOK, OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE, STATUS_ERROR, STATUS_OK};
-use cvd_indicator_sdk::book::{check_book_meta, BookSnapshot, PriceLevels};
+use cvd_indicator_sdk::abi::{
+    OP_BOOK, OP_BOOK_UPDATE, OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE, STATUS_ERROR, STATUS_OK,
+};
+use cvd_indicator_sdk::book::{check_book_meta, decode_full_book, BookDelta, BookSnapshot, PriceLevels};
 use cvd_indicator_sdk::wasm::{
     MAX_DESCRIPTOR_BYTES, MAX_INPUT_BYTES, MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, WASM_ABI_VERSION,
 };
@@ -28,12 +30,29 @@ pub struct LiveMirror {
 struct InFlight {
     expected: Vec<i64>,
     next_live: Option<LiveMirror>,
-    /// `OP_BOOK`: the admitted input book the result is validated against.
+    /// Book operations: the full admitted (for `OP_BOOK_UPDATE`, patched) book
+    /// the result is validated against.
     book: Option<BookSnapshot>,
 }
 
-fn admit(r: Result<(), PluginError>) -> Result<(), HostError> {
+fn admit<T>(r: Result<T, PluginError>) -> Result<T, HostError> {
     r.map_err(|e| HostError::new("invalid_input", e.message))
+}
+
+/// Closed reason for the chart limits an author can simply fix. The input is
+/// the fixed text of the host's own [`Descriptor::validate`]; anything else has
+/// no reason and stays a generic `bad_descriptor`.
+fn descriptor_reason(message: &str) -> Option<&'static str> {
+    Some(match message {
+        "descriptor must declare 1..=64 outputs" => "output_count",
+        "descriptor must declare at most 8 marker outputs" => "marker_outputs",
+        "widths must be within 1..=16" => "line_width",
+        "segmented_lines layers must be 1..=32" => "segmented_layers",
+        "band fill_opacity must be 0..=100" => "fill_opacity",
+        "readout precision must be 0..=8" => "readout_precision",
+        "declared context exceeds host maximum" => "context_bars",
+        _ => return None,
+    })
 }
 
 /// Validate a plugin-reported `(ptr, len)` against the live memory size.
@@ -75,6 +94,10 @@ pub struct PluginSession {
     desc: Option<Descriptor>,
     pending: Option<InFlight>,
     live: Option<LiveMirror>,
+    /// Last book the plugin computed successfully: the only legal base of an
+    /// `OP_BOOK_UPDATE`. Kept only for descriptors with `context.book_delta`;
+    /// absent while a book call is in flight and after any failed one.
+    basis: Option<BookSnapshot>,
 }
 
 impl Default for PluginSession {
@@ -85,7 +108,7 @@ impl Default for PluginSession {
 
 impl PluginSession {
     pub const fn new() -> Self {
-        Self { stage: Stage::Fresh, desc: None, pending: None, live: None }
+        Self { stage: Stage::Fresh, desc: None, pending: None, live: None, basis: None }
     }
 
     pub fn descriptor(&self) -> Option<&Descriptor> {
@@ -97,6 +120,11 @@ impl PluginSession {
         self.live.as_ref()
     }
 
+    /// Retained delta basis (for tests/diagnostics).
+    pub fn book_basis(&self) -> Option<&BookSnapshot> {
+        self.basis.as_ref()
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.stage == Stage::Poisoned
     }
@@ -104,6 +132,7 @@ impl PluginSession {
     fn fail(&mut self, e: HostError) -> HostError {
         self.stage = Stage::Poisoned;
         self.pending = None;
+        self.basis = None;
         e
     }
 
@@ -143,7 +172,8 @@ impl PluginSession {
             Err(_) => return Err(self.fail(HostError::new("bad_descriptor", "descriptor is not valid JSON"))),
         };
         if let Err(e) = d.validate() {
-            return Err(self.fail(HostError::new("bad_descriptor", e.message)));
+            let reason = descriptor_reason(&e.message);
+            return Err(self.fail(HostError::new("bad_descriptor", e.message).with_reason(reason)));
         }
         self.desc = Some(d);
         self.stage = Stage::Described;
@@ -174,15 +204,31 @@ impl PluginSession {
         }
         let bad = |w: &str| HostError::new("invalid_input", format!("malformed {w} body"));
         let desc = self.desc.as_ref().expect("described");
-        // Capability negotiation: book plugins accept only OP_BOOK and bar
-        // plugins never receive it (old modules keep their exact contract).
-        if desc.is_book() != (op == OP_BOOK) {
+        // Capability negotiation: book plugins accept only book operations and
+        // bar plugins never receive them; OP_BOOK_UPDATE additionally needs the
+        // descriptor opt-in (old modules keep their exact contract).
+        let book_op = op == OP_BOOK || op == OP_BOOK_UPDATE;
+        if desc.is_book() != book_op || (op == OP_BOOK_UPDATE && !desc.context.book_delta) {
             return Err(HostError::new("invalid_input", "operation not supported by this indicator"));
         }
-        if op == OP_BOOK {
-            let b: BookSnapshot = serde_json::from_slice(body).map_err(|_| bad("book"))?;
-            admit(b.check())?;
+        if book_op {
+            let b = if op == OP_BOOK {
+                let b = admit(decode_full_book(body))?;
+                admit(b.check())?;
+                b
+            } else {
+                let d: BookDelta = serde_json::from_slice(body).map_err(|_| bad("book update"))?;
+                let prev = self
+                    .basis
+                    .as_ref()
+                    .ok_or_else(|| HostError::new("invalid_input", "book update needs a successful full book first"))?;
+                admit(d.apply(prev))?
+            };
             admit(check_book_meta(&desc.context.book, &b))?;
+            // The plugin is about to see this call: its previous basis is spent
+            // and only a validated success establishes the next one. A rejection
+            // above never reaches the plugin and leaves the basis usable.
+            self.basis = None;
             self.pending = Some(InFlight { expected: Vec::new(), next_live: None, book: Some(b) });
             return Ok(());
         }
@@ -278,7 +324,12 @@ impl PluginSession {
                     if let Err(e) = out.validate(&book) {
                         return Err(self.fail(HostError::new("invalid_output", e.message)));
                     }
-                    serde_json::to_string(&out).map_err(|_| HostError::new("invalid_output", "serialisation failed"))
+                    let json = serde_json::to_string(&out)
+                        .map_err(|_| HostError::new("invalid_output", "serialisation failed"))?;
+                    if self.desc.as_ref().is_some_and(|d| d.context.book_delta) {
+                        self.basis = Some(book);
+                    }
+                    Ok(json)
                 }
                 STATUS_ERROR => Err(plugin_error(bytes)),
                 _ => Err(self.fail(HostError::new("abi_violation", format!("invoke returned status {status}")))),

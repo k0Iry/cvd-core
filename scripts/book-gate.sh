@@ -2,10 +2,11 @@
 # Manual/local served order-book gate (NOT run by push/PR CI).
 #   scripts/book-gate.sh <OUT_DIR> <replay|real>
 # Required (explicit, never discovered):
-#   CVD_BOOK_WASM        order-book plugin .wasm to import (caller-supplied)
+#   CVD_BOOK_WASM        order-book plugin .wasm to import (caller-supplied);
+#                        replay requires context.book_delta and a real op 5 chain
 #   CVD_PG_BIN           directory with initdb, postgres, pg_ctl
 # Optional:
-#   CVD_LEGACY_WASM_DIR  dir with released cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm
+#   CVD_BAR_WASM_DIR     dir with cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm (bar peers)
 #   CVD_CHROMIUM         browser binary (default /usr/bin/chromium)
 # Builds cvd_browser_host.wasm + cvd_browser_coordinator.wasm from THIS checkout
 # into OUT/target, assembles the static tree, starts a disposable unix-socket
@@ -21,15 +22,15 @@ MODE=${2:?usage: book-gate.sh <OUT_DIR> <replay|real>}
 case "$MODE" in replay|real) ;; *) echo "FAIL mode must be replay|real" >&2; exit 1;; esac
 BOOK=${CVD_BOOK_WASM:?CVD_BOOK_WASM required}
 PB=${CVD_PG_BIN:?CVD_PG_BIN required}
-LEGACY=${CVD_LEGACY_WASM_DIR:-}
+BARS=${CVD_BAR_WASM_DIR:-}
 CHROME=${CVD_CHROMIUM:-/usr/bin/chromium}
 fail() { echo "FAIL $*" >&2; exit 1; }
 magic() { head -c 4 "$1" | od -An -tx1 | grep -q '00 61 73 6d'; }
 # Stage 0: explicit inputs exist and are what they claim (identity recorded).
 [ -s "$BOOK" ] && magic "$BOOK" || fail "CVD_BOOK_WASM is not a wasm file: $BOOK"
 for b in initdb postgres pg_ctl; do [ -x "$PB/$b" ] || fail "missing $PB/$b"; done
-if [ -n "$LEGACY" ]; then for f in cvd_indicator_cvd.wasm cvd_indicator_flow.wasm; do
-  [ -s "$LEGACY/$f" ] && magic "$LEGACY/$f" || fail "legacy artifact missing/invalid: $LEGACY/$f"; done; fi
+if [ -n "$BARS" ]; then for f in cvd_indicator_cvd.wasm cvd_indicator_flow.wasm; do
+  [ -s "$BARS/$f" ] && magic "$BARS/$f" || fail "bar plugin missing/invalid: $BARS/$f"; done; fi
 # Drop ambient overrides; only the values validated above are passed on.
 for v in $(env | sed -n 's/^\(CVD_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
 unset DATABASE_URL CARGO_TARGET_DIR
@@ -42,7 +43,7 @@ cargo build --locked --target-dir "$T/host" --profile wasm-release --target wasm
 H=$T/host/wasm32-unknown-unknown/wasm-release/cvd_browser_host.wasm
 C=$T/coordinator/wasm32-unknown-unknown/release/cvd_browser_coordinator.wasm
 magic "$H" && magic "$C" || fail "built trusted modules missing"
-{ sha256sum "$H" "$C" "$BOOK"; [ -z "$LEGACY" ] || sha256sum "$LEGACY"/cvd_indicator_cvd.wasm "$LEGACY"/cvd_indicator_flow.wasm; } > "$OUT/identity.sha256"
+{ sha256sum "$H" "$C" "$BOOK"; [ -z "$BARS" ] || sha256sum "$BARS"/cvd_indicator_cvd.wasm "$BARS"/cvd_indicator_flow.wasm; } > "$OUT/identity.sha256"
 cat "$OUT/identity.sha256"
 
 S=$(mktemp -d "${TMPDIR:-/tmp}/book-gate.XXXXXX"); M=$S/mail; mkdir -p "$S/sock" "$M"; SP=
@@ -72,18 +73,20 @@ for _ in $(seq 1 3000); do [ -s "$M/port" ] && break; owned_alive "$SP" || fail 
 PORT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["port"])' "$M/port")
 echo "== stage served bytes (port $PORT)"
 bash scripts/verify-served-assets.sh "http://127.0.0.1:$PORT" > "$OUT/served-assets.log" 2>&1 || fail "served trusted assets"
-V=$(sed -n 's/.*app\.js?v=\([a-z0-9-]*\).*/\1/p' "$S/static/index.html")
-for f in index.html "css/app.css?v=$V" "js/app.js?v=$V" "js/book-panel.js?v=$V" "wasm-host/host-bridge.js?v=$V"; do
+V=$(sed -n 's/.*app\.js?v=\([a-z0-9-]*\).*/\1/p' "$S/static/index.html" | sort -u)
+[[ "$V" =~ ^local-wasm-[0-9]{64}$ ]] || fail "page has no single assembled app.js cache token (local-wasm-<64 digits>): '$V'"
+for f in index.html "css/app.css?v=$V" "js/app.js?v=$V" "js/book-panel.js?v=$V" "js/screenshot.js?v=$V" "wasm-host/host-bridge.js?v=$V"; do
   curl -sS --max-time 20 -o "$S/served.tmp" "http://127.0.0.1:$PORT/${f#index.html}" || fail "fetch $f"
   cmp -s "$S/served.tmp" "$S/static/${f%%\?*}" || fail "served bytes differ: $f"
 done
 echo "served bytes OK (cache token $V)" | tee -a "$OUT/served-assets.log"
 echo "== stage browser"
-CVD_SERVED_CHAIN_DIR=$M CVD_SERVED_STATIC_DIR=$S/static CVD_BOOK_WASM=$BOOK CVD_LEGACY_WASM_DIR=$LEGACY CVD_CHROMIUM=$CHROME \
+CVD_SERVED_CHAIN_DIR=$M CVD_SERVED_STATIC_DIR=$S/static CVD_BOOK_WASM=$BOOK CVD_BAR_WASM_DIR=$BARS CVD_CHROMIUM=$CHROME \
   CVD_BOOK_SHOTS=$OUT/shots timeout 600 node tests/book-browser.mjs > "$OUT/browser-$MODE.log" 2>&1
 BRC=$?; echo "browser rc=$BRC" | tee -a "$OUT/browser-$MODE.log"
 grep -E '^(PASS|FAIL)' "$OUT/browser-$MODE.log" | sort | uniq -c | awk '{print $2}' | sort | uniq -c
 [ "$BRC" -eq 0 ] || exit 1
 ! grep -q '^FAIL' "$OUT/browser-$MODE.log" || exit 1
+[ "$MODE" != replay ] || grep -q '^PASS delta_replay_chain' "$OUT/browser-$MODE.log" || fail "missing PASS delta_replay_chain marker"
 echo "BOOK GATE PASS ($MODE)"
 exit 0

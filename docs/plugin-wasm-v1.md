@@ -64,7 +64,7 @@ All scalars are `i32`.
 | `cvd_dealloc` | `(ptr, len)` | frees a `cvd_alloc` buffer |
 | `cvd_describe` | `() -> status` | Descriptor JSON in the result slot |
 | `cvd_create` | `(ptr, len) -> status` | creates the one instance from params JSON; a second call → 3 |
-| `cvd_invoke` | `(op, ptr, len) -> status` | op 1 History, 2 LiveInit, 3 LiveUpdate; op 4 Book only for descriptors declaring the `order_book` input + `price_levels` output (§5a; bar plugins reject it). |
+| `cvd_invoke` | `(op, ptr, len) -> status` | op 1 History, 2 LiveInit, 3 LiveUpdate; op 4 Book (full snapshot) only for descriptors declaring the `order_book` input + `price_levels` output (§5a; bar plugins reject it); op 5 BookUpdate only for book descriptors that also set `context.book_delta` (§5a). |
 | `cvd_destroy` | `() -> ()` | idempotent |
 | `cvd_result_ptr` / `cvd_result_len` | `() -> i32` | location of the last result |
 
@@ -118,7 +118,7 @@ Host live state changes only after a validated OK. Rejections and
 A book plugin uses the same exports and ABI version. Its descriptor declares
 `"inputs": ["order_book"]`, exactly one output with `"type": "price_levels"`
 and `"live": false`; it never receives bar operations, and bar plugins never
-receive op 4. Implement `cvd_indicator_sdk::Indicator` with `type Domain = Book`
+receive op 4 or 5. Implement `cvd_indicator_sdk::Indicator` with `type Domain = Book`
 (`compute(&mut self, &BookSnapshot) -> PriceLevels`) and call
 `export_indicator!(Book: MyBook)`; the instance persists across snapshots.
 
@@ -146,6 +146,96 @@ receive op 4. Implement `cvd_indicator_sdk::Indicator` with `type Domain = Book`
 - The server serves BTC and ETH books (`/book` WebSocket, memory only) for the
   configured Binance spot/USDⓈ-M/COIN-M, Coinbase Exchange spot and Coinbase
   DRB USDC perpetual sources; other sources show "unavailable".
+
+### Incremental book updates (op 5, optional)
+
+Op 5 uses the same exports as op 4. A book descriptor opts in with `"context": { "bars": 0, "book_delta": true }`.
+The field defaults to `false`, is omitted when false, and is invalid on a bar
+descriptor. The input sent to the plugin is the only thing that changes; the
+result is the same complete `PriceLevels`, never a patch.
+
+| | without `book_delta` | with `book_delta: true` |
+|---|---|---|
+| op 4 | every call, full `BookSnapshot` | initialises or resets the basis |
+| op 5 | never sent | may be sent after a successful op 4 or op 5 |
+
+The host may send op 4 instead of op 5 at any time, and does so whenever it has
+no accepted basis (first call, reload, resync, source or generation change,
+tick-size change, after an error). A plugin must therefore always support op 4.
+
+**Input (`BookDelta`)** has the same flat fields as `BookSnapshot`, plus
+`base_seq`; `bids`/`asks` hold only the changed levels. Given this accepted
+basis (op 4):
+
+```json
+{ "source": { "exchange": "binance", "market": "usdm", "symbol": "BTC" },
+  "base": "BTC", "quote": "USDT", "generation": 1, "seq": 5,
+  "exchange_time_ms": 1700000000000,
+  "bids": [[100.0, 1.0], [99.0, 2.0]],
+  "asks": [[101.0, 3.0], [102.0, 4.0]],
+  "coverage": { "bid_floor": 99.0, "ask_ceiling": 102.0 } }
+```
+
+this delta (op 5) changes the 100 bid, removes the 99 bid and adds a 98.5 bid
+and a 101.5 ask:
+
+```json
+{ "source": { "exchange": "binance", "market": "usdm", "symbol": "BTC" },
+  "base": "BTC", "quote": "USDT", "generation": 1, "base_seq": 5, "seq": 9,
+  "exchange_time_ms": 1700000000250,
+  "bids": [[100.0, 1.5], [99.0, 0.0], [98.5, 2.0]],
+  "asks": [[101.5, 0.75]],
+  "coverage": { "bid_floor": 98.5, "ask_ceiling": 102.0 } }
+```
+
+and yields this new full book:
+
+```json
+{ "source": { "exchange": "binance", "market": "usdm", "symbol": "BTC" },
+  "base": "BTC", "quote": "USDT", "generation": 1, "seq": 9,
+  "exchange_time_ms": 1700000000250,
+  "bids": [[100.0, 1.5], [98.5, 2.0]],
+  "asks": [[101.0, 3.0], [101.5, 0.75], [102.0, 4.0]],
+  "coverage": { "bid_floor": 98.5, "ask_ceiling": 102.0 } }
+```
+
+**Validation.** Host and SDK check every delta independently, each against its
+own retained basis:
+
+- `source`, `base`, `quote`, `generation` and `tick_size` (including its
+  absence) equal the basis.
+- `base_seq` equals the basis `seq`, and `seq > base_seq`. `seq` is opaque:
+  gaps are normal, because one delta may cover several server revisions.
+- Each patch is `[price, base_quantity]` with the **absolute** new quantity,
+  not a difference. 0 removes the level; removing a level that is not in the
+  basis is an error.
+- Each side is strictly ordered best first with unique prices, at most
+  2 × `MAX_BOOK_LEVELS` patches. One or both sides may be empty.
+- `exchange_time_ms` and `coverage` replace the old values. The merged book must
+  pass every `BookSnapshot` check above, so levels that fall outside new
+  coverage must be removed explicitly.
+
+**State and errors.**
+
+- The basis advances only after a successful call: the new full book becomes
+  the basis of the next delta. Op 5 without a basis is rejected.
+- Any op 4 or op 5 error loses the basis. The next call must be op 4; a failed
+  delta is never retried or patched over.
+- Op 4 fully replaces plugin state. Caches must not carry anything over from
+  earlier books, including state left half-updated by a failed op 5.
+- Output is validated against the new full book, so `best_bid`/`best_ask` echo
+  that book, not the patch.
+- The host and an SDK plugin each retain one full book for an opted-in
+  instance, not a history. Plugins that do not opt in retain nothing extra.
+
+Op 5 is not the server's `/book` `book_delta` frame. The panel still rebuilds
+full depth from those; the two formats have separate rules.
+
+**SDK.** Opt in through the descriptor and implement `book_update`; see
+[book authoring](plugin-api-v1.md#book-indicators). The SDK validates the delta,
+merges it (`BookDelta::apply`) and passes both the new full book and the change.
+Modules written without the SDK must keep the basis and apply the rules above
+themselves.
 
 ## 6. Runtime, failures and isolation
 

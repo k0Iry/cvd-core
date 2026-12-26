@@ -202,6 +202,12 @@ pub struct ContextSpec {
     /// it disabled with a reason and the configured value is kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub book_requires: BTreeMap<String, BTreeMap<String, Vec<BookMetaField>>>,
+    /// Opt-in incremental input (book descriptors only): after a successful
+    /// full `OP_BOOK` the host may send `OP_BOOK_UPDATE` with a
+    /// [`crate::book::BookDelta`], handled by [`crate::Indicator::book_update`].
+    /// Absent / false = full snapshots only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub book_delta: bool,
 }
 
 /// Instrument metadata a book plugin may opt into (`context.book`).
@@ -286,7 +292,9 @@ pub fn check_periods(
 ) -> Result<(), PluginError> {
     let p = match (declared.is_empty(), periods) {
         (true, None) => return Ok(()),
-        (true, Some(_)) => return Err(PluginError::invalid_input("periods supplied to an indicator that declares none")),
+        (true, Some(_)) => {
+            return Err(PluginError::invalid_input("periods supplied to an indicator that declares none"))
+        }
         (false, None) => return Err(PluginError::invalid_input("host lacks period baselines")),
         (false, Some(p)) => p,
     };
@@ -356,10 +364,103 @@ pub struct ParamSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParamKind {
-    Int { default: i64, min: i64, max: i64 },
-    Float { default: f64, min: f64, max: f64 },
-    Bool { default: bool },
-    Choice { default: String, options: Vec<String> },
+    Int {
+        default: i64,
+        min: i64,
+        max: i64,
+    },
+    Float {
+        default: f64,
+        min: f64,
+        max: f64,
+    },
+    Bool {
+        default: bool,
+    },
+    Choice {
+        default: String,
+        options: Vec<String>,
+    },
+    /// UTC epoch seconds, `0..=`[`MAX_PARAM_TIME`]. Integers only: a fractional
+    /// time is rejected, never truncated. Bar descriptors only.
+    Time {
+        default: i64,
+    },
+    /// Positive finite price. Bar descriptors only.
+    Price {
+        default: f64,
+    },
+    /// `#RRGGBB`, accepted in either case and resolved to lowercase. Bar
+    /// descriptors only.
+    Color {
+        default: String,
+    },
+    /// One `{time, price}` chart coordinate. Bar descriptors only.
+    AnchorPoint {
+        #[serde(deserialize_with = "anchor_object")]
+        default: AnchorPoint,
+    },
+}
+
+/// Latest accepted [`ParamKind::Time`] value: 9999-12-31T23:59:59Z.
+pub const MAX_PARAM_TIME: i64 = 253_402_300_799;
+
+/// Chart coordinate of a [`ParamKind::AnchorPoint`] parameter. Both fields are
+/// mandatory and follow the [`ParamKind::Time`] and [`ParamKind::Price`] rules.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorPoint {
+    /// UTC epoch seconds.
+    pub time: i64,
+    pub price: f64,
+}
+
+impl AnchorPoint {
+    fn is_valid(&self) -> bool {
+        valid_time(self.time) && valid_price(self.price)
+    }
+}
+
+/// Derived struct deserialization also accepts `[time, price]`; the wire form
+/// is an object only.
+fn anchor_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AnchorPoint, D::Error> {
+    struct ObjectOnly;
+    impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+        type Value = AnchorPoint;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a {time, price} object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<AnchorPoint, A::Error> {
+            AnchorPoint::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(ObjectOnly)
+}
+
+fn valid_time(t: i64) -> bool {
+    (0..=MAX_PARAM_TIME).contains(&t)
+}
+
+fn valid_price(p: f64) -> bool {
+    p.is_finite() && p > 0.0
+}
+
+fn valid_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+}
+
+impl ParamKind {
+    /// Whether the default of a bar-only chart parameter is valid; `None` for
+    /// the kinds every descriptor may declare.
+    fn chart_default_ok(&self) -> Option<bool> {
+        match self {
+            ParamKind::Time { default } => Some(valid_time(*default)),
+            ParamKind::Price { default } => Some(valid_price(*default)),
+            ParamKind::Color { default } => Some(valid_color(default)),
+            ParamKind::AnchorPoint { default } => Some(default.is_valid()),
+            ParamKind::Int { .. } | ParamKind::Float { .. } | ParamKind::Bool { .. } | ParamKind::Choice { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -397,6 +498,34 @@ pub struct OutputSpec {
 
 /// Upper bound for [`OutputSpec::widths`] entries.
 pub const MAX_LINE_WIDTH: u8 = 16;
+/// Maximum [`OutputKind::Marker`] outputs per descriptor.
+pub const MAX_MARKER_OUTPUTS: usize = 8;
+/// Upper bound (percent) for [`OutputKind::Band`] `fill_opacity`.
+pub const MAX_FILL_OPACITY: u8 = 100;
+/// Upper bound (decimal places) for [`OutputKind::Readout`] `precision`.
+pub const MAX_READOUT_PRECISION: u8 = 8;
+
+/// Stroke pattern of a [`OutputKind::StyledLine`] or of both edges of a
+/// [`OutputKind::Band`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+/// Fixed marker glyph of a [`OutputKind::Marker`]. Markers carry no text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerShape {
+    Circle,
+    Square,
+    Diamond,
+    ArrowUp,
+    ArrowDown,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -415,6 +544,59 @@ pub enum OutputKind {
     /// Price-level rows (not time-aligned) produced by `OP_BOOK` from an
     /// [`InputField::OrderBook`] input; drawn by the generic price-level panel.
     PriceLevels,
+    /// Line with a stroke pattern; payload [`SeriesValues::Line`], a `null` is
+    /// a gap. `widths[0]` is the stroke width.
+    StyledLine {
+        /// Absent = solid.
+        #[serde(default)]
+        style: StrokeStyle,
+        /// Key of a declared [`ParamKind::Color`] parameter whose value
+        /// replaces `colors[0]` when drawn. Never affects computed values.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color_param: Option<String>,
+    },
+    /// One continuously filled band with both edges stroked; payload
+    /// [`SeriesValues::DualRange`], a `null` on either edge is a gap.
+    /// `colors` are upper edge, lower edge, fill (fill falls back to the
+    /// first); `widths[0]` is the stroke width of both edges.
+    Band {
+        /// Pattern of both edges. Absent = solid.
+        #[serde(default)]
+        style: StrokeStyle,
+        /// Fill opacity in percent (0..=[`MAX_FILL_OPACITY`]); 0 = outline only.
+        fill_opacity: u8,
+        /// As in [`OutputKind::StyledLine`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color_param: Option<String>,
+    },
+    /// One glyph at the value of each non-null bar; payload
+    /// [`SeriesValues::Line`]. At most [`MAX_MARKER_OUTPUTS`] per descriptor;
+    /// the renderer draws up to the 256 most recent visible points of each.
+    Marker {
+        shape: MarkerShape,
+        /// As in [`OutputKind::StyledLine`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color_param: Option<String>,
+    },
+    /// Value shown only as text and never drawn as a series, in either pane;
+    /// payload [`SeriesValues::Line`]. Independent of the older
+    /// [`OutputSpec::readout_only`], which stays limited to `line`.
+    Readout {
+        /// Decimal places shown (0..=[`MAX_READOUT_PRECISION`]).
+        precision: u8,
+    },
+}
+
+impl OutputKind {
+    /// Colour parameter key referenced by this output, if any.
+    pub fn color_param(&self) -> Option<&str> {
+        match self {
+            OutputKind::StyledLine { color_param, .. }
+            | OutputKind::Band { color_param, .. }
+            | OutputKind::Marker { color_param, .. } => color_param.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- params
@@ -435,6 +617,23 @@ impl ParamValues {
     }
     pub fn choice(&self, k: &str) -> Option<&str> {
         self.0.get(k).and_then(Value::as_str)
+    }
+    /// [`ParamKind::Time`] value in UTC epoch seconds; `None` if absent or invalid.
+    pub fn time(&self, k: &str) -> Option<i64> {
+        self.int(k).filter(|t| valid_time(*t))
+    }
+    /// [`ParamKind::Price`] value; `None` if absent or invalid.
+    pub fn price(&self, k: &str) -> Option<f64> {
+        self.float(k).filter(|p| valid_price(*p))
+    }
+    /// [`ParamKind::Color`] value, lowercase `#rrggbb` once resolved; `None` if
+    /// absent or invalid.
+    pub fn color(&self, k: &str) -> Option<&str> {
+        self.choice(k).filter(|c| valid_color(c))
+    }
+    /// [`ParamKind::AnchorPoint`] value; `None` if absent or invalid.
+    pub fn anchor_point(&self, k: &str) -> Option<AnchorPoint> {
+        self.0.get(k).and_then(|v| anchor_object(v).ok()).filter(AnchorPoint::is_valid)
     }
 }
 
@@ -497,6 +696,60 @@ pub fn resolve_params(desc: &Descriptor, raw: &[u8]) -> Result<ParamValues, Plug
                     return Err(PluginError::invalid_params(format!("`{}` not an allowed option", p.key)));
                 }
                 Value::from(x)
+            }
+            ParamKind::Time { default } => {
+                let x = match v {
+                    None => *default,
+                    Some(v) => v.as_i64().ok_or_else(|| {
+                        PluginError::invalid_params(format!("`{}` must be integer UTC epoch seconds", p.key))
+                    })?,
+                };
+                if !valid_time(x) {
+                    return Err(PluginError::invalid_params(format!("`{}` out of range [0, {MAX_PARAM_TIME}]", p.key)));
+                }
+                Value::from(x)
+            }
+            ParamKind::Price { default } => {
+                let x = match v {
+                    None => *default,
+                    Some(v) => v
+                        .as_f64()
+                        .ok_or_else(|| PluginError::invalid_params(format!("`{}` must be a number", p.key)))?,
+                };
+                if !valid_price(x) {
+                    return Err(PluginError::invalid_params(format!("`{}` must be a positive finite price", p.key)));
+                }
+                Value::from(x)
+            }
+            ParamKind::Color { default } => {
+                let x = match v {
+                    None => default.as_str(),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| PluginError::invalid_params(format!("`{}` must be a string", p.key)))?,
+                };
+                if !valid_color(x) {
+                    return Err(PluginError::invalid_params(format!("`{}` must be a #RRGGBB color", p.key)));
+                }
+                Value::from(x.to_ascii_lowercase())
+            }
+            ParamKind::AnchorPoint { default } => {
+                let x = match v {
+                    None => *default,
+                    Some(v) => anchor_object(v).map_err(|e| {
+                        PluginError::invalid_params(format!("`{}` must be a {{time, price}} object: {e}", p.key))
+                    })?,
+                };
+                if !x.is_valid() {
+                    return Err(PluginError::invalid_params(format!(
+                        "`{}` needs time in [0, {MAX_PARAM_TIME}] and a positive finite price",
+                        p.key
+                    )));
+                }
+                let mut point = Map::new();
+                point.insert("time".into(), Value::from(x.time));
+                point.insert("price".into(), Value::from(x.price));
+                Value::Object(point)
             }
         };
         out.insert(p.key.clone(), resolved);
@@ -680,9 +933,15 @@ impl Output {
                 .get(&spec.key)
                 .ok_or_else(|| PluginError::new(codes::INVALID_OUTPUT, format!("missing output `{}`", spec.key)))?;
             match (&spec.kind, v) {
-                (OutputKind::Line, SeriesValues::Line { values })
+                (
+                    OutputKind::Line
+                    | OutputKind::StyledLine { .. }
+                    | OutputKind::Marker { .. }
+                    | OutputKind::Readout { .. },
+                    SeriesValues::Line { values },
+                )
                 | (OutputKind::Histogram, SeriesValues::Histogram { values }) => check_col(&spec.key, values, n)?,
-                (OutputKind::DualRange, SeriesValues::DualRange { upper, lower }) => {
+                (OutputKind::DualRange | OutputKind::Band { .. }, SeriesValues::DualRange { upper, lower }) => {
                     check_col(&spec.key, upper, n)?;
                     check_col(&spec.key, lower, n)?;
                 }
@@ -711,7 +970,8 @@ impl Output {
 
 impl Descriptor {
     /// Order-book descriptor: consumes [`InputField::OrderBook`] and is invoked
-    /// only with `OP_BOOK`, never with bar operations.
+    /// only with `OP_BOOK` (and `OP_BOOK_UPDATE` if it declares
+    /// `context.book_delta`), never with bar operations.
     pub fn is_book(&self) -> bool {
         self.inputs.contains(&InputField::OrderBook)
     }
@@ -741,6 +1001,9 @@ impl Descriptor {
         if self.outputs.is_empty() || self.outputs.len() > 64 {
             return Err(PluginError::new(codes::INCOMPATIBLE, "descriptor must declare 1..=64 outputs"));
         }
+        if self.outputs.iter().filter(|o| matches!(o.kind, OutputKind::Marker { .. })).count() > MAX_MARKER_OUTPUTS {
+            return Err(PluginError::new(codes::INCOMPATIBLE, "descriptor must declare at most 8 marker outputs"));
+        }
         let mut keys = std::collections::BTreeSet::new();
         for o in &self.outputs {
             if o.key.is_empty() || !keys.insert(o.key.as_str()) {
@@ -764,6 +1027,17 @@ impl Descriptor {
                     return Err(PluginError::new(codes::INCOMPATIBLE, "segmented_lines layers must be 1..=32"));
                 }
             }
+            if matches!(o.kind, OutputKind::Band { fill_opacity, .. } if fill_opacity > MAX_FILL_OPACITY) {
+                return Err(PluginError::new(codes::INCOMPATIBLE, "band fill_opacity must be 0..=100"));
+            }
+            if matches!(o.kind, OutputKind::Readout { precision } if precision > MAX_READOUT_PRECISION) {
+                return Err(PluginError::new(codes::INCOMPATIBLE, "readout precision must be 0..=8"));
+            }
+            if let Some(key) = o.kind.color_param() {
+                if !self.params.iter().any(|p| p.key == key && matches!(p.kind, ParamKind::Color { .. })) {
+                    return Err(PluginError::new(codes::INCOMPATIBLE, "color_param must name a declared color param"));
+                }
+            }
         }
         let mut pk = self.context.periods.clone();
         pk.sort();
@@ -778,12 +1052,30 @@ impl Descriptor {
         bk.sort();
         bk.dedup();
         if bk.len() != self.context.book.len() || (!bk.is_empty() && !self.is_book()) {
-            return Err(PluginError::new(codes::INCOMPATIBLE, "duplicate book metadata or book metadata on a bar descriptor"));
+            return Err(PluginError::new(
+                codes::INCOMPATIBLE,
+                "duplicate book metadata or book metadata on a bar descriptor",
+            ));
+        }
+        if self.context.book_delta && !self.is_book() {
+            return Err(PluginError::new(codes::INCOMPATIBLE, "book_delta requires the order_book input"));
         }
         let mut pkeys = std::collections::BTreeSet::new();
         for p in &self.params {
             if !pkeys.insert(p.key.as_str()) {
                 return Err(PluginError::new(codes::INCOMPATIBLE, "duplicate parameter key"));
+            }
+            match p.kind.chart_default_ok() {
+                Some(_) if self.is_book() => {
+                    return Err(PluginError::new(
+                        codes::INCOMPATIBLE,
+                        "time, price, color and anchor_point parameters require a bar descriptor",
+                    ));
+                }
+                Some(false) => {
+                    return Err(PluginError::new(codes::INCOMPATIBLE, "invalid chart parameter default"));
+                }
+                _ => {}
             }
         }
         for (key, by_opt) in &self.context.book_requires {
@@ -792,9 +1084,9 @@ impl Descriptor {
                 _ => None,
             });
             let ok = options.is_some_and(|o| {
-                by_opt.iter().all(|(opt, f)| {
-                    o.contains(opt) && !f.is_empty() && f.iter().all(|x| self.context.book.contains(x))
-                })
+                by_opt
+                    .iter()
+                    .all(|(opt, f)| o.contains(opt) && !f.is_empty() && f.iter().all(|x| self.context.book.contains(x)))
             });
             if !ok {
                 return Err(PluginError::new(

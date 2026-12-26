@@ -31,7 +31,7 @@ test('historical windows ignore live tail chart writes and retain complete new d
     h.run('modeConnectionsReady = true')
     h.run(`setBars(${JSON.stringify(Array.from({ length: 16000 }, (_, index) => bar((index + 1) * 60)))}, {from:7000,to:7020})`)
     h.flushFrames(); h.writes.length = 0
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(960060, 150))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(960060, 150))}})`)
     assert.equal(h.run('page.bars.length'), 16001)
     assert.equal(h.run('page.newestTime'), 960060)
     // Only the timestamp backbone extends (one incremental update); no price/
@@ -54,7 +54,7 @@ test('long-history prepend preserves the viewport moved during the request witho
     h.run('chart.timeScale().setVisibleLogicalRange({from:7100,to:7120})')
     const priceData = h.series[0].data
     h.writes.length = 0
-    h.run(`historyResponse({ok:true,json:async()=>({bars:${JSON.stringify(Array.from({ length: 400 }, (_, index) => bar((index + 9600) * 60)))},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
+    h.run(`historyResponse({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify(Array.from({ length: 400 }, (_, index) => bar((index + 9600) * 60)))},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
     await loading; h.flushFrames()
     assert.equal(h.run('page.bars.length'), 16400)
     assert.equal(h.run('JSON.stringify(currentChartRange())'), '{"from":7500,"to":7520}')
@@ -65,7 +65,7 @@ test('long-history prepend preserves the viewport moved during the request witho
     assert.equal(h.run('page.bars[Math.floor(currentChartRange().from)].time'), bars[7100].time)
     h.document.hidden = true; h.emit('document', 'visibilitychange')
     h.run(`setBars([${JSON.stringify(bar(9599 * 60))}, ...page.bars], (r => r && { from: r.from + 1, to: r.to + 1 })(currentChartRange()))`)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(26000 * 60))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(26000 * 60))}})`)
     h.document.hidden = false; h.emit('document', 'visibilitychange'); h.flushFrames()
     assert.equal(h.run('currentChartRange().from'), 7501)
     assert.equal(h.run('page.bars[Math.floor(currentChartRange().from)].time'), bars[7100].time)
@@ -209,7 +209,7 @@ test('hidden realtime ticks update data/title but defer every chart write', () =
     const h = harness(); seed(h)
     h.document.hidden = true; h.emit('document', 'visibilitychange')
     h.writes.length = 0
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.equal(h.run('page.newestTime'), 180)
     assert.match(h.document.title, /125\.00/)
     assert.match(h.run('flowSummaryEl.textContent'), flowRe('6', '5', '1'))
@@ -245,7 +245,7 @@ test('hiding cancels already queued LEVELS work instead of replaying it on retur
 
 test('visible live ticks retain incremental updates after initial paint', () => {
     const h = harness(); seed(h)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.ok(h.writes.includes('update'))
     assert.equal(h.writes.filter(value => value === 'update').length, 4,
         'visible price/CVD/Delta/zero update incrementally; hidden Buy-Sell does not')
@@ -281,7 +281,7 @@ test('dataset reload resets historical flow hover while visible or hidden', asyn
         if (hidden) h.emit('document', 'visibilitychange')
         h.writes.length = 0
         const latest = ind({ ...rawBar(240), buy_volume_usdt: 30, sell_volume_usdt: 10, delta_usdt: 20 })
-        h.run(`fetch = async () => ({ok:true,json:async()=>({bars:${JSON.stringify([bar(60), latest])},has_more_before:false,has_more_after:false,realtime_enabled:false})})`)
+        h.run(`fetch = async () => ({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify([bar(60), latest])},has_more_before:false,has_more_after:false,realtime_enabled:false})})`)
         await h.run('reload()')
         assert.equal(h.run('hoveredFlowTime'), null)
         assert.match(h.run('flowSummaryEl.textContent'), flowRe('30', '10', '20'))
@@ -313,7 +313,7 @@ test('hidden mode changes defer chart writes and restore latest summary in one r
     const h = harness(); seed(h)
     h.document.hidden = true; h.emit('document', 'visibilitychange'); h.writes.length = 0
     h.run('flowModeSel.value = "flow/buy_sell"; flowModeSel.onchange()')
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.equal(h.writes.length, 0)
     assert.equal(h.frames.size, 0)
     assert.match(h.run('flowSummaryEl.textContent'), flowRe('6', '5', '1'))
@@ -327,10 +327,10 @@ test('pending prepend viewport survives subsequent hidden live catch-up', async 
     const h = harness(); seed(h)
     h.run('chart.timeScale().setVisibleLogicalRange({from:0,to:1})')
     h.document.hidden = true; h.emit('document', 'visibilitychange')
-    h.run(`fetch = async () => ({ok:true,json:async()=>({bars:${JSON.stringify([bar(30)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
+    h.run(`fetch = async () => ({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify([bar(30)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
     await h.run('loadMoreBefore()')
     assert.equal(h.run('JSON.stringify(pendingChartRange)'), '{"from":1,"to":2}')
-    h.run(`fetch = async () => ({ok:true,json:async()=>({bars:${JSON.stringify([bar(180)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
+    h.run(`fetch = async () => ({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify([bar(180)])},has_more_before:true,has_more_after:false,realtime_enabled:true})})`)
     await h.run('catchUpHistory(wsGeneration, new Map())')
     assert.equal(h.run('JSON.stringify(pendingChartRange)'), '{"from":1,"to":2}')
     h.document.hidden = false; h.emit('document', 'visibilitychange'); h.flushFrames()
@@ -342,7 +342,7 @@ test('pagehide blocks late ticks even before document.hidden changes', () => {
     assert.equal(h.document.hidden, false)
     h.emit('window', 'pagehide', { persisted: true })
     h.writes.length = 0
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
     assert.equal(h.writes.length, 0)
     assert.equal(h.frames.size, 0)
     assert.match(h.document.title, /125\.00/)
@@ -410,8 +410,8 @@ test('unselected flow mode receives no chart data until revealed', () => {
     const h = harness(); seed(h)
     const snapshot = name => JSON.parse(JSON.stringify(h.run(`${name}.data`)))
     const buySellBefore = snapshot('buySellSeries')
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 125))}})`)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(180, 126))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 125))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(180, 126))}})`)
     assert.deepEqual(snapshot('buySellSeries'), buySellBefore, 'unselected Buy-Sell untouched')
     assert.equal(h.writes.filter(v => v === 'update').length, 7, 'price/CVD/Delta twice; zero backbone only for the new timestamp')
     h.writes.length = 0
@@ -526,7 +526,7 @@ function startAt(h, list, range) {
     h.flushFrames(); h.writes.length = 0
 }
 function respond(bars, extra = {}) {
-    return `({ok:true,json:async()=>({bars:${JSON.stringify(bars)},has_more_before:true,has_more_after:false,realtime_enabled:true,...${JSON.stringify(extra)}})})`
+    return `({ok:true,json:async()=>({series:'spot-v1',epoch:1,bars:${JSON.stringify(bars)},has_more_before:true,has_more_after:false,realtime_enabled:true,...${JSON.stringify(extra)}})})`
 }
 
 test('loadMoreAfter interior insert keeps the timestamp anchor captured at response time', async () => {
@@ -589,8 +589,8 @@ test('timeline backbone tracks full timestamp membership, not just length/first/
     h.writes.length = 0
     h.run('const zero = deltaZeroSeries.data; setBars(page.bars.map(b => ({...b, price_close: 101})), {from:2,to:3})')
     assert.equal(h.run('deltaZeroSeries.data === zero'), true, 'value-only replacement does not resubmit backbone')
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(360))}})`)
-    h.run(`applyRealtimePayload({bar:${JSON.stringify(bar(360, 105))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(360))}})`)
+    h.run(`applyRealtimePayload({series:'spot-v1',epoch:1,rev:0,bar:${JSON.stringify(bar(360, 105))}})`)
     assert.deepEqual(times(h, 'deltaZeroSeries.data'), [60, 120, 181, 240, 300, 360])
     h.run('setBars(page.bars.map((b, i) => i === 1 ? {...b, time: 121} : b), {from:2,to:3})')
     assert.deepEqual(times(h, 'deltaZeroSeries.data'), [60, 121, 181, 240, 300, 360], 'snapshot follows tail appends')
@@ -638,7 +638,7 @@ for (const hidden of [false, true]) for (const [from, to] of [['flow/buy_sell', 
         assert.deepEqual(JSON.parse(h.run(`JSON.stringify(${other}.data.map(p => p.time))`)), [60, 120])
         h.document.hidden = hidden
         if (hidden) h.emit('document', 'visibilitychange')
-        h.run(`fetch = async () => ({ ok: true, json: async () => ({ series: 'spot-v1', bars: ${JSON.stringify([bar(300), bar(600)])}, has_more_before: false, has_more_after: false, realtime_enabled: true }) })`)
+        h.run(`fetch = async () => ({ ok: true, json: async () => ({ series: 'spot-v1', epoch: 1, bars: ${JSON.stringify([bar(300), bar(600)])}, has_more_before: false, has_more_after: false, realtime_enabled: true }) })`)
         h.writes.length = 0
         await h.run('reload()')
         if (hidden) {
@@ -655,3 +655,161 @@ for (const hidden of [false, true]) for (const [from, to] of [['flow/buy_sell', 
         assert.deepEqual(JSON.parse(h.run(`JSON.stringify(${other}.data.map(p => p.time))`)), [300, 600], 'revealed mode matches new cache')
     })
 }
+
+// Wide zoom (beyond the default window's spare capacity). `view` mimics a
+// native gesture: LWC moves its own range first, then notifies the app.
+const WIDE_CENTER = 8000
+const wideRange = (width, center = WIDE_CENTER) => ({ from: center - (width - 1) / 2, to: center + (width - 1) / 2 })
+function wideHarness(width, { count = 16000, initial = wideRange(width) } = {}) {
+    const h = harness()
+    const bars = Array.from({ length: count }, (_, index) => bar((index + 1) * 60))
+    h.run('modeConnectionsReady = true')
+    h.run(`setBars(${JSON.stringify(bars)}, ${JSON.stringify(initial)})`)
+    h.flushFrames()
+    h.run('page.reachedStart = true; page.reachedEnd = true')
+    const margin = h.run('CONFIG.RENDER_WINDOW_BUFFER') / 2
+    const size = () => h.run('renderedWindow.bars.length')
+    function view(range) {
+        const before = h.series[0].data
+        h.run(`chart.timeScale().setVisibleLogicalRange(${JSON.stringify(range)})`)
+        h.writes.length = 0
+        h.emit('chart', 'range', range)
+        const queued = h.run('chartRenderFrame !== null')
+        h.flushFrames()
+        const label = `${range.from}..${range.to}`
+        const start = h.run('renderedWindow.start'), data = h.series[0].data
+        assert.ok(range.from - start >= margin, `left margin at ${label}`)
+        assert.ok(start + data.length - 1 - range.to >= margin, `right margin at ${label}`)
+        assert.equal(data[0].time, bars[start].time, `candle coordinates at ${label}`)
+        assert.equal(data.at(-1).time, bars[start + data.length - 1].time, `candle coordinates at ${label}`)
+        assert.deepEqual(JSON.parse(h.run('JSON.stringify(currentChartRange())')), range, `viewport drift at ${label}`)
+        assert.equal(h.writes.includes('range'), false, `native gesture is not overwritten at ${label}`)
+        const reset = data !== before
+        assert.equal(queued, reset, `render callback only for a new window at ${label}`)
+        if (!reset) assert.equal(h.writes.includes('setData'), false, `kept window writes no data at ${label}`)
+        return reset
+    }
+    return { h, view, size }
+}
+
+test('gentle centred zoom-out past the default window reuses spare capacity', () => {
+    const { view } = wideHarness(2200)
+    let resets = 0
+    for (let width = 2200; width <= 2500; width += 10) if (view(wideRange(width))) resets++
+    assert.ok(resets <= 2, `30 wheel steps caused ${resets} full window resets`)
+})
+
+test('large drag while zoomed wide recentres the window exactly once', () => {
+    const { h, view } = wideHarness(2500)
+    const target = wideRange(2500, WIDE_CENTER + 1500)
+    assert.equal(view(target), true)
+    const middle = h.run('renderedWindow.start + renderedWindow.bars.length / 2')
+    assert.ok(Math.abs(middle - (WIDE_CENTER + 1500)) <= 1, `window centre ${middle}`)
+    assert.equal(view(target), false, 'replaying the same range is free')
+})
+
+test('narrowing from a wide zoom releases the oversized window', () => {
+    const jump = wideHarness(6000)
+    assert.ok(jump.size() >= 6000)
+    assert.equal(jump.view(wideRange(20)), true)
+    assert.equal(jump.size(), jump.h.run('CONFIG.RENDER_WINDOW_SIZE'))
+
+    const gradual = wideHarness(4000)
+    let resets = 0
+    for (let width = 4000; width >= 20; width -= 20) if (gradual.view(wideRange(width))) resets++
+    assert.ok(resets <= 4, `gradual narrowing caused ${resets} resets`)
+    assert.ok(gradual.size() <= gradual.h.run('CONFIG.RENDER_WINDOW_SIZE + CONFIG.RENDER_WINDOW_BUFFER'))
+})
+
+for (const [name, first, step] of [['grow', 2200, 10], ['shrink', 4000, -10]]) {
+    test(`wheel jitter around the ${name} threshold does not toggle the window`, () => {
+        const { view } = wideHarness(first)
+        let width = first, steps = 0
+        do { width += step; assert.ok(++steps < 200, `${name} threshold must exist`) } while (!view(wideRange(width)))
+        let resets = 0
+        for (let cycle = 0; cycle < 10; cycle++) for (const next of [width - step, width, width + step, width]) if (view(wideRange(next))) resets++
+        assert.equal(resets, 0)
+    })
+}
+
+test('a short initial window still expands to the default once history is cached', () => {
+    const h = harness()
+    const bars = Array.from({ length: 16000 }, (_, index) => bar((index + 1) * 60))
+    h.run('modeConnectionsReady = true')
+    h.run(`setBars(${JSON.stringify(bars.slice(15000))}, {from:500,to:520})`)
+    h.flushFrames()
+    assert.equal(h.run('renderedWindow.bars.length'), 1000)
+    h.run(`setBars(${JSON.stringify(bars)}, {from:15500,to:15520})`)
+    h.flushFrames()
+    assert.equal(h.run('renderedWindow.bars.length'), 3200)
+})
+
+// Panning/zooming around a centred view must stay inside one submitted window.
+// Returns the check for one gesture: same window, same candles, no setData.
+function retainedWindow({ h, view }) {
+    const snapshot = () => JSON.stringify(h.series[0].data)
+    const selected = range => JSON.parse(h.run(`JSON.stringify(selectRenderWindow(${JSON.stringify(range)}))`))
+    const start = h.run('renderedWindow.start'), end = start + h.run('renderedWindow.bars.length')
+    const candles = snapshot()
+    return (range, label) => {
+        assert.deepEqual(selected(range), { start, end }, `${label} selects the retained window`)
+        assert.equal(view(range), false, `${label} submits no data`)
+        assert.equal(snapshot(), candles, `${label} keeps the same candles`)
+    }
+}
+
+test('retained window: 4000 cached bars pan 720 older and back without resubmitting', () => {
+    const wide = wideHarness(30, { count: 4000, initial: { from: 3970, to: 3999 } })
+    assert.equal(wide.h.run('renderedWindow.start'), 800)
+    assert.equal(wide.size(), 3200)
+    const center = 1999.5
+    wide.view(wideRange(1800, center)) // may submit once to fill the new viewport
+    const kept = retainedWindow(wide)
+    kept(wideRange(1800, center - 720), 'pan older')
+    kept(wideRange(1800, center), 'pan back')
+})
+
+test('retained window: 9600 cached bars absorb +/-600 pans and a 2600 zoom, then recentre at the edge', () => {
+    const wide = wideHarness(30, { count: 9600, initial: { from: 9570, to: 9599 } })
+    const center = 4799.5
+    assert.equal(wide.view(wideRange(2400, center)), true, 'centring far from the tail submits once')
+    assert.ok(wide.size() < 9600, 'the window stays bounded')
+    const kept = retainedWindow(wide)
+    for (const [width, offset] of [[2200, 0], [2200, 600], [2200, -600], [2200, 0], [2600, 0], [2200, 0], [2400, 0]]) {
+        kept(wideRange(width, center + offset), `width ${width} offset ${offset}`)
+    }
+    // Boundary guard: one bar inside the minimum margin must still recentre.
+    const from = wide.h.run('renderedWindow.start + CONFIG.RENDER_WINDOW_BUFFER / 2') - 1
+    const edge = { from, to: from + 2199 }
+    assert.equal(wide.view(edge), true, 'crossing the margin recentres')
+    assert.equal(wide.view(edge), false, 'replaying the edge range is free')
+})
+
+for (const width of [2400, 4000]) test(`retained window: a whole 4000-bar cache submitted at ${width} survives zooming in`, () => {
+    const wide = wideHarness(width, { count: 4000, initial: wideRange(width, 1999.5) })
+    assert.equal(wide.size(), 4000)
+    const kept = retainedWindow(wide)
+    for (const next of [1200, 969, 1200, 900, 60, 1200]) kept(wideRange(next, 1999.5), `width ${next}`)
+})
+
+test('retained whole cache stays bounded under live growth and prepend', () => {
+    const tail = (from, count) => JSON.stringify(Array.from({ length: count }, (_, index) => bar((from + index + 1) * 60)))
+    const narrowed = () => {
+        const wide = wideHarness(2400, { count: 4000, initial: wideRange(2400, 1999.5) })
+        assert.equal(wide.view(wideRange(60, 1999.5)), false)
+        return wide
+    }
+    const live = narrowed()
+    live.h.run('chart.timeScale().setVisibleLogicalRange({from:3940,to:3999})')
+    const append = (from, count) => { live.h.run(`applyTailBars(${tail(from, count)})`); live.h.flushFrames(); return live.size() }
+    assert.equal(append(4000, 224), 4224, 'grows incrementally up to nominal plus two buffers')
+    assert.equal(append(4224, 1), 3200, 'then compacts once')
+    assert.equal(append(4225, 512), 3712)
+    assert.equal(append(4737, 1), 3200, 'later growth follows the default compaction rule')
+
+    const older = narrowed()
+    const bars = Array.from({ length: 4200 }, (_, index) => bar((index - 199) * 60))
+    older.h.run(`setBars(${JSON.stringify(bars)}, ${JSON.stringify(wideRange(60, 2199.5))})`)
+    older.h.flushFrames()
+    assert.equal(older.size(), 3200, 'a prepended cache is not retained whole')
+})

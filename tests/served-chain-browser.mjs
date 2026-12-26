@@ -30,6 +30,7 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { WasmOracleClient, inputBar } from './wasm-oracle-client.mjs'
 import { teardown } from './harness-teardown.mjs'
+import { historyPageErrors, wireViolations } from './runtime-replay-lib.mjs'
 
 const DIR = process.env.CVD_SERVED_CHAIN_DIR
 const STATIC = process.env.CVD_SERVED_STATIC_DIR
@@ -56,7 +57,7 @@ function verifyManifest(m, files) {
   return null
 }
 
-let exit = 1, chrome, profile, oracle, ws, info, seq = 0
+let exit = 1, chrome, chromeClosed, profile, oracle, ws, info, seq = 0
 let id = 0; const pending = new Map(); const exceptions = []; const external = []; const seen = []
 async function mailbox(cmd) {
   const n = seq++
@@ -109,11 +110,13 @@ try {
 
   oracle = await WasmOracleClient.spawn(path.join(W, 'cvd_indicator_cvd.wasm'))
   const ctx = oracle.descriptor.context?.bars ?? 0
+  const pageErrors = []; let pages = 0
   async function allBars(tf) {
     let bars = [], before = null
     for (let i = 0; i < 20; i++) {
-      const q = new URLSearchParams({ exchange: 'binance', market: 'spot', symbol: 'BTC', tf, limit: '5000', ...(before ? { before: String(before) } : {}) })
+      const q = new URLSearchParams({ exchange: 'binance', market: 'spot', symbol: 'BTC', tf, series: 'spot-v1', limit: '5000', ...(before ? { before: String(before) } : {}) })
       const h = await (await fetchT(`${BASE}/history?${q}`)).json()
+      pages++; pageErrors.push(...historyPageErrors(h))
       bars = [...h.bars, ...bars]
       if (!h.has_more_before || !h.bars.length) break
       before = h.bars[0].time
@@ -135,6 +138,7 @@ try {
 
   profile = fs.mkdtempSync(path.join(os.tmpdir(), 'served-chain-'))
   chrome = spawn(CHROMIUM, ['--headless=new', '--no-sandbox', '--disable-gpu', `--user-data-dir=${profile}`, '--remote-debugging-port=0', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+  chromeClosed = new Promise(r => chrome.once('close', () => r('closed')))
   const wsUrl = await new Promise((resolve, reject) => { let b = ''; const t = setTimeout(() => reject(new Error('chromium start timeout')), 20000); chrome.stderr.on('data', d => { b += d; const m = b.match(/DevTools listening on (ws:\/\/\S+)/); if (m) { clearTimeout(t); resolve(m[1]) } }) })
   const targets = await (await fetchT(`http://${new URL(wsUrl).host}/json/list`)).json()
   ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl)
@@ -256,16 +260,28 @@ try {
   check('no_page_exceptions', exceptions.length === 0, exceptions.join('\n'))
   const keyed = seen.filter(u => { try { return new URL(u).searchParams.has('key') || u.includes(LEGACY) } catch { return true } })
   check('no_legacy_key_transmitted', keyed.length === 0 && seen.some(u => u.includes('/history?')) && seen.some(u => /^wss?:.*\/ws\?/.test(u)), JSON.stringify(keyed))
-  check('fresh_local_wasm_22_urls', seen.some(u => u.includes('v=local-wasm-22')) && !seen.some(u => u.includes('local-wasm-21')))
-  // Narrow allowlist: only the existing product Google Fonts stylesheet/font GETs.
-  const allowed = e => e.method === 'GET' && ((e.url.startsWith('https://fonts.googleapis.com/css2?') && e.type === 'Stylesheet') || (e.url.startsWith('https://fonts.gstatic.com/') && e.type === 'Font'))
-  const ext = external.filter(e => !allowed(e))
-  console.log(`NOTE allowlisted Google Fonts GET requests: ${external.length - ext.length} (existing product typography; not plugin/data traffic)`)
-  check('no_external_requests_outside_font_allowlist', ext.length === 0, JSON.stringify(ext))
+  const legacyWire = wireViolations(seen)
+  check('requests_use_current_wire', legacyWire.length === 0, legacyWire.slice(0, 3).join(' '))
+  check('history_pages_use_current_wire', pages > 0 && pageErrors.length === 0, pageErrors.slice(0, 3).join(' '))
+  // The assembled index names one content-derived token; every versioned request must use it.
+  const indexVersions = (await evaluate(`[...new Set([...document.documentElement.outerHTML.matchAll(/[?]v=([^"'&<> ]+)/g)].map(m => m[1]))].join(',')`))
+  const requested = seen.flatMap(u => { try { const x = new URL(u); return x.searchParams.has('v') ? [[x.pathname, x.searchParams.get('v')]] : [] } catch { return [] } })
+  check('fresh_content_version_urls', /^local-wasm-\d{64}$/.test(indexVersions) && requested.some(([p]) => p === '/js/app.js') && requested.some(([p]) => p === '/wasm-host/cvd_browser_host.wasm') && requested.every(([, v]) => v === indexVersions), JSON.stringify({ indexVersions, requested }))
+  check('no_external_requests', external.length === 0, JSON.stringify(external))
   exit = checks.every(c => c.ok) ? 0 : 1
 } catch (e) { console.log('FAIL harness', e.stack); exit = 1 } finally {
   try { if (info) await bounded(mailbox({ op: 'stop' }), 15000, 'stop') } catch (e) { console.log('FAIL stop mailbox', e.message); exit = 1 }
   try { oracle?.close() } catch {}
+  // Let Chromium flush and stop its helpers before teardown; signals remain the fallback.
+  if (chrome && ws?.readyState === WebSocket.OPEN) {
+    let timer
+    try {
+      const refused = new Promise(r => { pending.set(++id, m => { if (m.error) r(`refused: ${JSON.stringify(m.error)}`) }) })
+      ws.send(JSON.stringify({ id, method: 'Browser.close' }))
+      const how = await Promise.race([chromeClosed, refused, new Promise(r => { timer = setTimeout(r, 10000, 'timeout 10000ms') })])
+      console.log(`BROWSER_CLOSE ${how}`)
+    } catch (e) { console.log(`BROWSER_CLOSE error: ${e.message}`) } finally { clearTimeout(timer) }
+  }
   try { ws?.close() } catch {}
   if (chrome) {
     const td = await teardown({ child: chrome, profileDir: profile })

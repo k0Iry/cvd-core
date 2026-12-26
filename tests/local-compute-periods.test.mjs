@@ -23,7 +23,7 @@ const scope = { exchange: 'binance', market: 'spot', symbol: 'BTCUSDT', tf: '1m'
 const scope2 = { ...scope, symbol: 'ETHUSDT' }
 const tick = (n = 6) => new Promise(r => { let i = 0; const f = () => ++i >= n ? r() : setTimeout(f, 0); f() })
 // Real HistoryPayload (crates/cvd-server/src/models.rs) for after=B-1, limit=1.
-const payload = (bars, { epoch = 7, invalid = [], validity = [] } = {}) => ({ series: 'usdt', bars, has_more_before: true, has_more_after: true,
+const payload = (bars, { epoch = 7, invalid = [], validity = [] } = {}) => ({ series: 'spot-v1', bars, has_more_before: true, has_more_after: true,
   oldest_time: bars[0]?.time ?? null, newest_time: bars.at(-1)?.time ?? null, realtime_enabled: true, invalid_times: invalid,
   coverage_from: B, coverage_to: bars.at(-1)?.time ?? null, epoch, validity })
 const cache = n => Array.from({ length: n }, (_, i) => bar(MON + 600 + i * 60 + 59))
@@ -74,6 +74,9 @@ test('B1: non-OK, network, malformed and foreign epoch are retryable (no null, n
     () => Promise.reject(new TypeError('Failed to fetch')),
     () => ok({ bars: 'nope' }),
     () => ok(payload([bar(B)], { epoch: 8 })),           // another producer incarnation
+    () => ok({ ...payload([bar(B)]), series: undefined }),
+    () => ok({ ...payload([bar(B)]), series: 'contracts-drb-v1' }),
+    () => ok({ ...payload([bar(B)]), epoch: undefined }),
   ]) {
     const a = app(); let t = 0
     a.serve(fail)
@@ -94,6 +97,7 @@ test('B1: non-OK, network, malformed and foreign epoch are retryable (no null, n
     bars = [...bars, bar(bars.at(-1).time + 60)]; demand(c, 9, 1, bars); await tick(10)
     assert.equal(a.requests.length, 2)
     assert.equal(a.requests[1].url.searchParams.get('after'), String(B - 1))
+    assert.equal(a.requests[1].url.searchParams.get('series'), 'spot-v1')
     assert.equal(pending.length, 1)
     assert.equal(value(pending[0]), B, 'real value after recovery')
     assert.equal(a.h.run('producerEpoch'), 7, 'side lookup never adopts an epoch')
@@ -107,11 +111,15 @@ test('B1: authoritative absence (current epoch, no exact row) is null and cached
   demand(c, 1, 1, bars); await tick(10)
   assert.equal(value(take(pending)), null)
   await tick()
-  demand(c, 2, 1, bars); await tick(10)      // same history basis: cached absence, no request
+  demand(c, 2, 1, bars); await tick(10)      // identical non-live resend: history reused, no recomputation
+  assert.equal(a.requests.length, 1)
+  assert.equal(pending.length, 0, 'no recomputation for unchanged data')
+  bars = bars.map((b, i) => i === bars.length - 1 ? { ...b, price_close: (b.price_close ?? 0) + 1 } : b)
+  demand(c, 3, 1, bars); await tick(10)      // real numeric change, same basis: cached absence, no request
   assert.equal(a.requests.length, 1)
   assert.equal(value(take(pending)), null)
   await tick()
-  demand(c, 3, 2, bars); await tick(10)      // new history basis (reseed): refetched
+  demand(c, 4, 2, bars); await tick(10)      // new history basis (reseed): refetched
   assert.equal(a.requests.length, 2)
 })
 

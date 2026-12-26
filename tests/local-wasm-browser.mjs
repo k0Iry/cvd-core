@@ -23,6 +23,7 @@ import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { teardown } from './harness-teardown.mjs'
+import { compactHistory, historyPageErrors, metaPayload, wireViolations } from './runtime-replay-lib.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SRC = path.resolve(path.join(HERE, '../static'))
@@ -52,7 +53,7 @@ function makeBar(i) {
     bvb: buy / price, svb: sell / price, abvb: 2 * buy / price, asvb: 2 * sell / price, trades: 10 }
 }
 let dataset = Array.from({ length: TOTAL }, (_, i) => makeBar(i))
-const control = { history: [], other: [], wsUpgrades: 0, uploads: [] }
+const control = { wire: [], pageErrors: [], history: [], other: [], wsUpgrades: 0, uploads: [] }
 const BOGUS = 999999
 function historyPage(params) {
   const limit = Math.min(control.pageCap || 5000, Number(params.get('limit') || 1600))
@@ -77,8 +78,8 @@ function historyPage(params) {
   const invalidTimes = lastInvalid.filter(inCov)
   const validity = [...(control.marks ?? new Map())].filter(([t]) => inCov(t)).map(([time, m]) => ({ time, rev: m.rev, valid: m.valid }))
   const times = rows.map(b => b.time)
-  return { series: 'spot-v1', bars: rows, invalid_times: invalidTimes, coverage_from: coverageFrom, coverage_to: coverageTo, has_more_after: hasMoreAfter, epoch: control.epoch ?? 7, validity, oldest_time: times[0] ?? null, newest_time: times.at(-1) ?? null, realtime_enabled: true, has_more_before: hasMoreBefore,
-    indicator_api_version: 1, indicators: { cvd: { version: '9', modes: { source: { status: 'ok', output: { times, series: { cvd: { type: 'line', values: times.map(() => BOGUS) } } } } } } } }
+  return compactHistory({ series: 'spot-v1', bars: rows, invalid_times: invalidTimes, coverage_from: coverageFrom, coverage_to: coverageTo, has_more_after: hasMoreAfter, epoch: control.epoch ?? 7, validity, oldest_time: times[0] ?? null, newest_time: times.at(-1) ?? null, realtime_enabled: true, has_more_before: hasMoreBefore,
+    indicator_api_version: 1, indicators: { cvd: { version: '9', modes: { source: { status: 'ok', output: { times, series: { cvd: { type: 'line', values: times.map(() => BOGUS) } } } } } } } })
 }
 const sockets = new Set()
 function wsSend(socket, text) {
@@ -100,21 +101,23 @@ function pushLive(bar) {
 }
 // Raw producer frame (validity suite): sent verbatim on every open socket.
 function pushRaw(frame) { const text = JSON.stringify(frame); for (const s of sockets) wsSend(s, text) }
+setInterval(() => pushRaw({ type: 'heartbeat' }), 15000).unref()
 function nextRev() { return ++baseRev }
 function dropSockets() { for (const s of sockets) s.destroy(); sockets.clear() }
 function releaseHeld() { const h = control.held ?? []; control.held = []; for (const x of h) x.send(); return h.map(x => x.search) }
 const BRIDGE = `\nwindow.__cvd = { page, renderers: () => renderers, chart, loadMoreBefore, values: () => localValues, compute: () => localCompute, host: () => localHost, records: () => localRecords, notice: () => importNotice, revision: () => dataRevision, historyRevision: () => historyRevision, noteDataChanged, olderPages: () => localOlderPages, coverage: () => localCoverage, registryFromRecords, renderIndicatorMenu, pluginState: () => pluginStateEl && pluginStateEl.title, fmtReadout: (key, v) => { const o = registry.panes.flatMap(p => p.outputs).find(o => o.key === key); return o ? readoutText(o, v) : null }, setMode: m => { aggToggle.checked = m === 'aggregate'; aggToggle.onchange() }, db: () => localDb, toggleReceipts: () => (typeof toggleReceipts === 'undefined' ? null : toggleReceipts), poison: () => [...invalidPoison.keys()], epoch: () => producerEpoch, fetchSkip: (l, b, a) => fetchHistorySkippingInvalid(l, b, a), validAuth: t => validAuth.get(t) ?? null, refresh: (ids, sc, touched) => refreshPluginOutputs(ids, sc, touched), window: () => renderedWindow.bars }\n`
 const appSource = fs.readFileSync(process.env.CVD_APP_OVERRIDE || path.join(SRC, 'js/app.js'), 'utf8').replace(/\ninit\(\)\s*$/, BRIDGE + '\ninit()\n')
-const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8').replace(/<link[^>]*fonts\.(googleapis|gstatic)[^>]*>/g, '')
+const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   if (req.method !== 'GET' && req.method !== 'HEAD') control.uploads.push(`${req.method} ${url.pathname}`)
-  if (url.pathname === '/meta') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ contract_series: 'contracts-drb-v1', exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: ['BTC'] }] })) }
+  if (url.pathname === '/meta') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(metaPayload(['spot']))) }
   if (url.pathname === '/history') {
-    control.history.push(url.search)
+    control.history.push(url.search); control.wire.push(req.url)
     // Validity suite: scripted verbatim bodies (real producer pages) or a
     // request-time snapshot HELD to model a delayed/overlapping observation.
     const body = control.script?.length ? control.script.shift() : historyPage(url.searchParams)
+    control.pageErrors.push(...historyPageErrors(body))
     const send = () => { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)) }
     if (control.holdNext) { control.holdNext--; (control.held ??= []).push({ search: url.search, send }); return }
     return send()
@@ -133,7 +136,7 @@ const server = http.createServer((req, res) => {
 })
 server.on('upgrade', (req, socket) => {
   const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
-  control.wsUpgrades++
+  control.wsUpgrades++; control.wire.push(req.url)
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
   sockets.add(socket); socket.on('data', () => {}); socket.on('close', () => sockets.delete(socket)); socket.on('error', () => sockets.delete(socket))
 })
@@ -218,7 +221,7 @@ try {
   })
   await call('Network.enable'); await call('Runtime.enable'); await call('DOM.enable'); await call('Page.enable')
   await call('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
-  const open = async () => { await call('Page.navigate', { url: `http://127.0.0.1:${PORT}/` }); await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && !!__cvd.host()`) }
+  const open = async () => { await call('Page.navigate', { url: `http://127.0.0.1:${PORT}/` }); await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && !!__cvd.host() && !!window.__cvdLocal`) } // bars render before the plugin restore
   await open()
   if (process.env.CVD_LOCAL_SUITE === 'p2') {
     const { runP2Cases } = await import('./local-p2-cases.inc.mjs')
@@ -407,15 +410,24 @@ try {
   check('tab_enters_popup', await evaluate(`document.getElementById('plugin-menu').contains(document.activeElement)`))
   await key('Escape', 'Escape', 27)
 
-  // 10. Hidden/resume: no chart writes needed while hidden, values intact on resume.
+  // 10. Hidden/resume: the bar is buffered while hidden with no compute and no
+  // chart write; resume computes and paints that exact bar without another tick.
   await call('Emulation.setFocusEmulationEnabled', { enabled: false })
+  await waitFor(settled)
   await evaluate(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange'))`)
-  pushLive({ ...makeBar(TOTAL + 1), time: liveT + 2 * STEP })
-  await waitFor(`__cvd.values().get('cvd/cvd|source')?.has(${liveT + 2 * STEP}) && ${settled}`)
+  const hiddenT = liveT + 2 * STEP, hiddenBar = { ...makeBar(TOTAL + 1), time: hiddenT }
+  await evaluate(`(() => { const h = __cvd.host(), s = __cvd.renderers().get('cvd/cvd').seriesHandle(); window.__hid = { computes: 0, writes: 0 }
+    const c = h.compute.bind(h); h.compute = (...a) => { window.__hid.computes++; return c(...a) }
+    for (const m of ['setData', 'update']) { const o = s[m].bind(s); s[m] = (...a) => { window.__hid.writes++; return o(...a) } } })()`)
+  pushLive(hiddenBar)
+  await waitFor(`__cvd.page.bars.at(-1)?.time === ${hiddenT}`); await sleep(200)
+  const hid = await evaluate(`({ ...window.__hid, buffered: __cvd.page.bars.at(-1).cvd_usdt, computed: !!__cvd.values().get('cvd/cvd|source')?.has(${hiddenT}) })`)
   await evaluate(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange'))`)
-  await sleep(300)
+  await waitFor(`(() => { const p = __cvd.renderers().get('cvd/cvd').seriesHandle().data().at(-1); return __cvd.values().get('cvd/cvd|source')?.get(${hiddenT}) === ${hiddenBar.cvd_usdt} && p?.time === ${hiddenT} && p.value === ${hiddenBar.cvd_usdt} && ${settled} })()`, 10000).catch(() => {})
   const tail = await evaluate(`__cvd.renderers().get('cvd/cvd').seriesHandle().data().at(-1)`)
-  check('hidden_compute_then_resume_paint', tail && tail.time === liveT + 2 * STEP && Object.is(tail.value, dataset.at(-1).cvd_usdt), JSON.stringify(tail))
+  const resumed = { value: (await valuesOf('cvd/cvd'))[hiddenT], computes: await evaluate('window.__hid.computes') }
+  check('hidden_compute_then_resume_paint', Object.is(hid.buffered, hiddenBar.cvd_usdt) && hid.computes === 0 && hid.writes === 0 && !hid.computed &&
+    resumed.computes > 0 && Object.is(resumed.value, hiddenBar.cvd_usdt) && tail && tail.time === hiddenT && Object.is(tail.value, hiddenBar.cvd_usdt), JSON.stringify({ hid, resumed, tail }))
 
   // 11. Reload persistence: rows, enable intent, params survive; computes again.
   await open()
@@ -482,6 +494,9 @@ try {
   check('no_external_network', external.length === 0, external.join(','))
   check('no_page_exceptions', consoleErrors.length === 0, consoleErrors.join('\n'))
   }
+  const legacyWire = wireViolations(control.wire)
+  check('requests_use_current_wire', ['/history?', '/ws?'].every(p => control.wire.some(u => u.startsWith(p))) && legacyWire.length === 0, legacyWire.slice(0, 3).join(' '))
+  check('history_fixtures_use_current_wire', control.pageErrors.length === 0, control.pageErrors.slice(0, 3).join(' '))
   exitCode = checks.every(c => c.ok) ? 0 : 1
 } catch (error) {
   check('harness_completed', false, error.stack)

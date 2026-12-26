@@ -73,6 +73,7 @@ fn glue_lifecycle_and_bounds() {
     assert_eq!(o.times, vec![120, 180]);
     assert_eq!(g.invoke(99, &req()), STATUS_INVALID_ARGUMENT);
     assert_eq!(g.invoke(OP_BOOK, &req()), STATUS_INVALID_ARGUMENT, "wrong domain op");
+    assert_eq!(g.invoke(OP_BOOK_UPDATE, &req()), STATUS_INVALID_ARGUMENT, "wrong domain op");
     assert_eq!(g.invoke(OP_HISTORY, b"{not json"), STATUS_ERROR);
     let e: PluginError = serde_json::from_slice(g.result()).unwrap();
     assert_eq!(e.code, "invalid_input");

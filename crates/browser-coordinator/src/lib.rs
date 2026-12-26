@@ -184,6 +184,10 @@ pub struct Coordinator {
     sessions: BTreeMap<String, Session>,
     pending: BTreeMap<String, Session>,
     next_revision: u64,
+    /// Oldest bar time the last `plan_live_checked` could not express on the
+    /// session ("rewrite" reinit: inserted inside its span, or touched without
+    /// its available context); taken by the scheduler.
+    inserted: Option<i64>,
     /// Rust-owned plugin scheduling/result authority (see `sched`).
     sched: sched::Scheduler,
     /// Rust-owned order-book planning/admission (see `book`).
@@ -202,7 +206,8 @@ impl Coordinator {
     pub fn has_session(&self, plugin: &str) -> bool { self.sessions.contains_key(plugin) }
 
     /// Plan the next live step for `plugin` from the cache tail. `tail` must
-    /// be the newest canonical bars (oldest first), at least the SDK window cap.
+    /// be the newest canonical bars (oldest first), at least the SDK window cap
+    /// plus one when the cache holds more (tells a cut window from the start).
     pub fn plan_live(&mut self, plugin: &str, scope_key: &str, scope: &Scope, context: usize, tail: &[Value]) -> Result<LivePlan, CoordError> {
         self.plan_live_checked(plugin, scope_key, scope, context, tail, &[])
     }
@@ -223,6 +228,7 @@ impl Coordinator {
             return Ok(LivePlan { op: 0, body: String::new(), seq: 0, session_revision: 0, reason: "empty", touched: vec![] });
         }
         self.pending.remove(plugin);
+        self.inserted = None;
         let newest_invalid = invalid_in_span(invalid_times, window[0].time, window[window.len() - 1].time).into_iter().max();
         if let Some(li) = newest_invalid {
             window.retain(|b| b.time > li);
@@ -259,6 +265,13 @@ impl Coordinator {
                 Some(_) => {}
             }
         }
+        // A bar that appeared strictly INSIDE the session span (late backfill of
+        // a missing bucket) cannot be expressed as append/replace: reinit.
+        let s_first = s.window.first().map(|b| b.time).unwrap_or(i64::MAX);
+        if let Some(t) = window.iter().map(|b| b.time).find(|&t| t > s_first && t < last && s.window.binary_search_by_key(&t, |x| x.time).is_err()) {
+            self.inserted = Some(t);
+            return self.init(plugin, scope_key, scope, window, "rewrite");
+        }
         let appended: Vec<&InputBar> = window.iter().filter(|b| b.time > last).collect();
         if appended.len() == window.len() && !s.window.is_empty() {
             // No overlap at all: the delta exceeds what the session can express.
@@ -281,6 +294,18 @@ impl Coordinator {
             match slot_of.get(t) { Some(&i) => w[i] = nb, None => w.push(nb) }
         }
         if w.len() > cap { w.drain(..w.len() - cap); }
+        // The session must offer the first touched bar the context the cache
+        // holds. Shorter: it began before older bars or an invalid bucket
+        // arrived, or the bar lies in a full window's warm-up prefix. Longer: it
+        // still holds an oldest bar the cache dropped as invalid. Reinit; the
+        // scheduler recomputes from that bar on through History.
+        let first = touched.iter().copied().min().expect("ops touch a bar");
+        let dropped = w[0].time < window[0].time;
+        let deeper = window[0].time < w[0].time || (start > 0 && newest_invalid.is_none());
+        if dropped || (deeper && w.partition_point(|b| b.time < first) < context) {
+            self.inserted = Some(first);
+            return self.init(plugin, scope_key, scope, window, "rewrite");
+        }
         next.window = w;
         let body = serde_json::json!({ "revision": s.revision, "seq": next.seq, "ops": ops }).to_string();
         let plan = LivePlan { op: OP_LIVE_UPDATE, body, seq: next.seq, session_revision: s.revision, reason: "delta", touched };
@@ -334,15 +359,33 @@ pub fn approve(descriptor: &Value, params: &Value, strict: bool) -> Result<Value
     let resolve = |d: &Descriptor, m: &Map<String, Value>| {
         resolve_params(d, &serde_json::to_vec(m).unwrap()).map(|v| v.0).map_err(|e| params_err(e.message))
     };
+    // Per-parameter resolution on ONE reusable one-parameter descriptor
+    // (linear in the parameter count; never a full descriptor clone or an
+    // all-keys scan per parameter). Same SDK resolver, same order/messages.
+    let mut one = Descriptor { params: Vec::new(), ..desc.clone() };
     let out = if strict {
+        let known: std::collections::BTreeSet<&str> = desc.params.iter().map(|p| p.key.as_str()).collect();
+        if let Some((k, v)) = raw.iter().find(|(k, _)| !known.contains(k.as_str())) {
+            // The SDK's own unknown-key error (first unknown key in key order).
+            let m: Map<String, Value> = std::iter::once((k.clone(), v.clone())).collect();
+            return Err(resolve(&one, &m).err().unwrap_or_else(|| params_err(format!("unknown parameter `{k}`"))));
+        }
         if let Some(p) = desc.params.iter().find(|p| raw.get(&p.key).is_some_and(|v| unsafe_int(p, v))) {
             return Err(params_err(format!("`{}` must be an integer", p.key)));
         }
-        resolve(&desc, &raw)?
+        let mut out = Map::new();
+        for p in &desc.params {
+            one.params = vec![p.clone()];
+            let given: Map<String, Value> = raw.get(&p.key).map(|v| (p.key.clone(), v.clone())).into_iter().collect();
+            let mut m = resolve(&one, &given)?;
+            let v = m.remove(&p.key).ok_or_else(|| params_err(format!("`{}` unresolved", p.key)))?;
+            out.insert(p.key.clone(), v);
+        }
+        out
     } else {
         let mut out = Map::new();
         for p in &desc.params {
-            let one = Descriptor { params: vec![p.clone()], ..desc.clone() };
+            one.params = vec![p.clone()];
             let given: Map<String, Value> =
                 raw.get(&p.key).filter(|v| !unsafe_int(p, v)).map(|v| (p.key.clone(), v.clone())).into_iter().collect();
             // Invalid supplied value: fall back to the default, resolved by the

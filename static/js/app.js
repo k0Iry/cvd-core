@@ -5,9 +5,10 @@
 // view. Descriptor/renderer/readout presentation lives in ./chart.js.
 import * as LightweightCharts from "lightweight-charts"
 import { createDualRangeHistogramSeries } from "@tradingview/lwc-plugin-dual-range-histogram-series"
-import { activeGroupOutput, buildRegistry, readoutText, createOutputRenderer, createTimeLabelFormatters, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint } from "./chart.js?v=local-wasm-22"
-import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-22"
-import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-22"
+import { activeGroupOutput, buildRegistry, describePlugin, heldByLayout, readoutText, createOutputRenderer, createPriceAutoscale, createTimeLabelFormatters, createDisplayTimes, displayTimeZone, decodeHistoryQuality, mergeHistoryQuality, qualityDisplay, sourceStatusDisplay, PRICE_UP_COLOR, PRICE_DOWN_COLOR, CURRENT_PRICE_COLOR, barClose, candlePoint, barOpenTime, TF_SECONDS } from "./chart.js?v=local-wasm-27"
+import { createBookPanel, isBookDescriptor, optionAvailability } from "./book-panel.js?v=local-wasm-27"
+import { composeScreenshot } from "./screenshot.js?v=local-wasm-27"
+import { WasmPluginHost, createCoordinator, createLocalCompute, openPluginDb, checkImportFile, classifyImport, sha256Hex, sameBytes, importMessage, validRecord, parseParamInput, diagText } from "/wasm-host/host-bridge.js?v=local-wasm-27"
 
 // ============================================================ configuration
 const CONFIG = {
@@ -25,6 +26,23 @@ const CONFIG = {
     FETCH_COOLDOWN: 300,
     // Periodic live catch-up: reconciles the open socket against stored history.
     LIVE_RECONCILE_MS: 30000,
+    // Bounded canonical cache for long sessions: once it exceeds the cap, the
+    // oldest side (never the viewport, its render buffer or declared warm-up
+    // context) is dropped down to cap - trim, so full resets stay rare.
+    CACHE_MAX_BARS: 9600,
+    CACHE_TRIM_BARS: 1600,
+    // Bounds one /history request including its response body.
+    HISTORY_TIMEOUT_MS: 15000,
+    // First-load retry backoff (doubles per failure, capped).
+    INITIAL_RETRY_MS: 1000,
+    INITIAL_RETRY_MAX_MS: 30000,
+    // Half-open socket detection. The server sends {type:"heartbeat"} every
+    // 15 s. The silent-socket watchdog is armed from onopen and any frame
+    // restarts the window, so an opened socket that never speaks (and one that
+    // never opens) cannot stay "syncing".
+    WS_HEARTBEAT_STALE_MS: 45000,
+    WS_LIVENESS_CHECK_MS: 5000,
+    WS_CONNECT_TIMEOUT_MS: 20000,
 }
 
 const THEMES = {
@@ -64,7 +82,7 @@ const FALLBACK_EXCHANGE_META = {
 }
 
 // Stable source identities. Metadata must match the complete descriptor before
-// a new market is offered; legacy fallback deliberately contains no new USDC.
+// a market is offered; the offline fallback deliberately excludes Binance USDC.
 const source = (exchange, market, symbol) => {
     const category = market === "spot" || market === "spot_usdc" ? "spot" : "contract"
     const quote_asset = exchange === "coinbase" ? (market === "spot" ? "USD" : "USDC")
@@ -98,7 +116,7 @@ const bookCapable = src => {
     return !!SOURCE_INSTRUMENTS[key] && SOURCE_BOOK[key] === true
 }
 const sourceSeries = market => market === "spot" || market === "spot_usdc" ? "spot-v1" : "contracts-drb-v1"
-const legacySource = descriptor => descriptor.market !== "spot_usdc" && descriptor.market !== "usdm_usdc"
+const fallbackSource = descriptor => descriptor.market !== "spot_usdc" && descriptor.market !== "usdm_usdc"
 function validInstrument(item) {
     if (!item || typeof item !== "object") return false
     const expected = SOURCE_INSTRUMENTS[sourceKey(item.exchange, item.market, item.symbol)]
@@ -108,25 +126,8 @@ const STORAGE_KEY = "cvd_prefs_v1"
 const DEFAULT_TITLE = "CVD"
 
 // ============================================================ DOM controls
-const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
-const { exchangeSel, symbolSel, marketSel, tfSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
-
-// ============================================================ preferences
-// One-time migration of pre-plugin preferences (cvd_prefs_v1 written by the
-// fixed-indicator UI) into the generic plugin preference shape. This is the
-// ONLY place that names historical indicator ids; renderers stay generic.
-// Runs only when the stored prefs have no `plugins` block yet; the next save
-// writes the new shape, so it never re-applies.
-const LEGACY_FLOW_MODES = { "buy-sell": "flow/buy_sell", delta: "flow/delta" }
-
-function migrateLegacyPrefs(prefs) {
-    if (!prefs || typeof prefs !== "object" || prefs.plugins) return prefs
-    const plugins = { enabled: {}, modes: {} }
-    if (typeof prefs.showLevels === "boolean") plugins.enabled.levels = prefs.showLevels
-    if (Object.hasOwn(LEGACY_FLOW_MODES, prefs.flowMode)) plugins.modes["flow:flow"] = LEGACY_FLOW_MODES[prefs.flowMode]
-    const { showLevels, flowMode, ...rest } = prefs
-    return { ...rest, plugins }
-}
+const elements = Object.fromEntries(Object.entries({ exchangeSel: "exchange", symbolSel: "symbol", marketSel: "market", tfSel: "tf", displayTzSel: "display-tz", aggToggle: "toggle-agg", pluginControlsEl: "plugin-controls", pluginMenuEl: "plugin-menu", pluginStateEl: "plugin-state", screenshotBtn: "screenshot-btn", screenshotToggle: "screenshot-toggle", screenshotMenuEl: "screenshot-menu", screenshotCopy: "screenshot-copy", screenshotDownload: "screenshot-download", screenshotNoticeEl: "screenshot-notice", screenshotSuccessEl: "screenshot-success", screenshotErrorEl: "screenshot-error", screenshotFallback: "screenshot-fallback", screenshotDismiss: "screenshot-dismiss", bookPanelEl: "book-panel", statusEl: "status", qualityStateEl: "quality-state", sourceStateEl: "source-state", sourceSeriesEl: "source-series", chartEl: "chart", paneLabels: "pane-labels" }).map(([key, id]) => [key, document.getElementById(id)]))
+const { exchangeSel, symbolSel, marketSel, tfSel, displayTzSel, aggToggle, pluginControlsEl, pluginMenuEl, pluginStateEl, screenshotBtn, screenshotToggle, screenshotMenuEl, screenshotCopy, screenshotDownload, screenshotNoticeEl, screenshotSuccessEl, screenshotErrorEl, screenshotFallback, screenshotDismiss, bookPanelEl, statusEl, qualityStateEl, sourceStateEl, sourceSeriesEl, chartEl, paneLabels } = elements
 
 // ============================================================ indicator menu
 // Compact indicator multiselect: one trigger button in the toolbar and one
@@ -140,7 +141,7 @@ function migrateLegacyPrefs(prefs) {
 // items: [{ id, name, meta, title, checked, disabled, fault?, params? }]
 // Local packages: an always-present "Import .wasm…" control (trusted native
 // file input, nothing uploaded), a status notice, and per-row Params/Remove.
-function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUninstall = null, onParams = null, parseParam = null, label = "Indicators" }) {
+function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUninstall = null, onParams = null, parseParam = null, onPick = null, candleLabel = null, formatPrice = String, label = "Indicators" }) {
     const doc = globalThis.document
     const win = globalThis.window ?? {}
     const make = (tag, className) => { const el = doc.createElement(tag); if (className) el.className = className; return el }
@@ -229,6 +230,15 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         }
         r.id = item.id
         r.item = item
+        // A replacement package with a different parameter schema invalidates the
+        // draft. Rows without a params list keep theirs.
+        if (r.fields && item.params && r.schema !== paramSchema(item.params)) {
+            if (!r.panel.hidden && item.params.length) {
+                const focused = r.panel.contains?.(doc.activeElement)
+                fillParams(r, "Parameters changed with the new version; unsaved edits were discarded.")
+                if (focused) r.paramsBtn.focus?.()
+            } else { r.panel.hidden = true; r.panel.replaceChildren(); r.fields = null }
+        }
         if (r.panel && !r.panel.hidden) refreshOptions(r)
         if (r.paramsBtn) r.paramsBtn.hidden = !(item.params?.length)
         if (r.removeBtn) r.removeBtn.setAttribute("aria-label", `Remove ${item.name} from this browser`)
@@ -247,10 +257,135 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         return r.el
     }
 
-    // Generic parameter form from descriptor ParamSpec (int/float/bool/choice).
-    function fillParams(r) {
+    const paramSchema = specs => JSON.stringify(specs.map(s => [s.key, s.type, s.label, s.min, s.max, s.options, s.default]))
+
+    // Inline feedback only; Rust stays the validator on Apply.
+    function timeNote(text) {
+        const t = String(text).trim() === "" ? NaN : Number(text)
+        if (!Number.isFinite(t)) return { error: "Enter UTC seconds" }
+        if (!Number.isInteger(t)) return { error: "Time must be whole seconds" }
+        if (t < 0 || t > 253402300799) return { error: "Time must be within 1970–9999 UTC" }
+        const utc = `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")} UTC`
+        return { text: [candleLabel?.(t), utc].filter(Boolean).join(" · ") }
+    }
+    function priceNote(text) {
+        const v = String(text).trim() === "" ? NaN : Number(text)
+        if (!Number.isFinite(v)) return { error: "Enter a price" }
+        return v > 0 ? { text: "" } : { error: "Price must be above 0" }
+    }
+
+    // time / price / color / anchor_point: labelled inputs, a live note (the
+    // chart candle at that time, if any, and exact UTC, or the reason a value
+    // is invalid) and one Pick button.
+    // A price may be shown shortened. dataset.raw then holds the exact number,
+    // which is what Apply reads until the user edits the field.
+    function chartField(r, spec) {
+        const name = spec.label || spec.key
+        const anchor = spec.type === "anchor_point"
+        const wrap = make("span", "plugin-param plugin-param-chart")
+        // The row is a <label> for the enable checkbox: clicks on plain text
+        // or gaps in here must not toggle the indicator.
+        wrap.onclick = ev => { if (!ev.target?.closest?.(".plugin-param-part, button")) ev.preventDefault?.() }
+        const note = make("span", "plugin-param-note")
+        note.id = `${popup.id || "plugin-menu"}-${r.id}-${spec.key}-note`
+        const parts = []
+        const show = (type, input, value) => {
+            const raw = String(value ?? "")
+            input.value = type === "price" && Number.isFinite(value) ? formatPrice(value) : raw
+            const short = input.value !== raw && type === "price"
+            if (short) input.dataset.raw = raw; else delete input.dataset.raw
+            input.title = short ? `Exact price: ${raw}` : ""
+        }
+        const exact = input => input.dataset.raw ?? input.value
+        const part = (type, text, value) => {
+            const box = make("label", "plugin-param-part")
+            const caption = make("span"); caption.textContent = text
+            const input = make("input")
+            input.type = type === "color" ? "color" : "number"
+            if (type !== "color") { input.min = "0"; input.step = type === "time" ? "1" : "any"; input.setAttribute("aria-describedby", note.id) }
+            if (type === "time") input.max = "253402300799"
+            show(type, input, value)
+            input.dataset.param = spec.key
+            if (anchor) { input.dataset.part = type; input.setAttribute("aria-label", `${name} ${type === "time" ? "time (UTC seconds)" : "price"}`) }
+            input.oninput = () => { delete input.dataset.raw; input.title = ""; sync() }
+            box.append(caption, input)
+            wrap.append(box)
+            parts.push({ type, input })
+            return input
+        }
+        function sync() {
+            const notes = parts.filter(p => p.type !== "color").map(p => {
+                const n = p.type === "time" ? timeNote(p.input.value) : priceNote(exact(p.input))
+                p.input.setAttribute("aria-invalid", String(!!n.error))
+                return n
+            })
+            const text = notes.map(n => n.error ?? n.text).filter(Boolean).join(" · ")
+            if (note.textContent !== text) note.textContent = text
+            note.dataset.invalid = String(notes.some(n => n.error))
+            note.hidden = !note.textContent
+        }
+        if (anchor) {
+            wrap.setAttribute("role", "group")
+            wrap.setAttribute("aria-label", name)
+            const title = make("span", "plugin-param-title"); title.textContent = name
+            wrap.append(title)
+            part("time", "Time", spec.value?.time)
+            part("price", "Price", spec.value?.price)
+        } else part(spec.type, name, spec.value)
+        const field = { spec, input: parts[0].input, wrap }
+        if (onPick && spec.type !== "color") {
+            const pick = make("button", "plugin-menu-action plugin-param-pick")
+            pick.type = "button"; pick.textContent = "Pick"
+            pick.title = "Pick on the chart"
+            pick.setAttribute("aria-label", `Pick ${name} on the chart`)
+            pick.dataset.action = "pick"; pick.dataset.param = spec.key
+            pick.onclick = ev => { ev.preventDefault?.(); startPick(r, spec) }
+            wrap.append(pick)
+            field.pick = pick
+        }
+        wrap.append(note)
+        const read = p => parseParam({ ...spec, type: p.type }, exact(p.input))
+        field.read = () => anchor ? Object.fromEntries(parts.map(p => [p.type, read(p)])) : read(parts[0])
+        field.set = point => { for (const p of parts) show(p.type, p.input, point[p.type]); sync() }
+        field.sync = sync
+        sync()
+        return field
+    }
+
+    // Close, let the controller pick one point, then reopen the same draft.
+    // Only the draft changes; Apply commits. A cancelled pick, or one whose
+    // indicator was removed or got another schema meanwhile, changes nothing.
+    function startPick(r, spec) {
+        const schema = r.schema
+        let settled = false
+        const done = point => {
+            if (settled) return
+            settled = true
+            if (!point) {
+                const at = doc.activeElement
+                if (!open && (!at || at === doc.body || at.closest?.(".chart-pick-hint"))) trigger.focus?.()
+                return
+            }
+            const field = rows.get(r.id) === r && r.schema === schema ? r.fields?.find(f => f.spec.key === spec.key) : null
+            if (!field) return
+            field.set(point)
+            r.panel.hidden = false
+            setOpen(true)
+            field.pick?.focus?.()   // not the input: no touch keyboard
+        }
+        setOpen(false)
+        try { onPick(r.id, spec, done) } catch (e) {
+            settled = true
+            r.err.textContent = String(e?.message ?? e)
+            setOpen(true)
+        }
+    }
+
+    // Generic parameter form from descriptor ParamSpec.
+    function fillParams(r, message = "") {
         const specs = r.item?.params ?? []
         const fields = specs.map(spec => {
+            if (["time", "price", "color", "anchor_point"].includes(spec.type)) return chartField(r, spec)
             const wrap = make("label", "plugin-param")
             const caption = make("span"); caption.textContent = spec.label || spec.key
             let input
@@ -278,17 +413,17 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
             return { spec, input, wrap }
         })
         const apply = make("button", "plugin-menu-action"); apply.type = "button"; apply.textContent = "Apply"; apply.dataset.action = "apply"
-        const err = make("span", "plugin-param-error"); err.setAttribute("role", "alert")
+        const err = make("span", "plugin-param-error"); err.setAttribute("role", "alert"); err.textContent = message
         apply.onclick = ev => {
             ev.preventDefault?.()
             const values = {}
-            for (const { spec, input } of fields) values[spec.key] = parseParam(spec, spec.type === "bool" ? input.checked : input.value)
+            for (const { spec, input, read } of fields) values[spec.key] = read ? read() : parseParam(spec, spec.type === "bool" ? input.checked : input.value)
             // onParams approves synchronously (Rust, strict) and throws on rejection.
             try { onParams?.(r.id, values) } catch (e) { err.textContent = String(e?.message ?? e); return }
             err.textContent = ""
         }
         r.panel.replaceChildren(...fields.map(f => f.wrap), apply, err)
-        r.fields = fields
+        Object.assign(r, { fields, err, schema: paramSchema(specs) })
     }
 
     // In-place availability refresh of an OPEN form's choice options (metadata
@@ -306,6 +441,12 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
                 if (w) o.dataset.unavailable = w; else delete o.dataset.unavailable
             }
         }
+    }
+
+    // Candle labels follow the loaded bars, timeframe and display zone. Notes
+    // only: values and unsaved edits are untouched.
+    function refreshNotes() {
+        for (const r of rows.values()) if (open && r.panel && !r.panel.hidden) for (const f of r.fields ?? []) f.sync?.()
     }
 
     function render(items, selected, status = null) {
@@ -326,6 +467,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         const text = `${label} · ${selected}`
         if (triggerText.textContent !== text) triggerText.textContent = text
         trigger.title = `${selected} of ${items.filter(item => !item.disabled).length} indicators selected`
+        refreshNotes()
         if (open) position()
     }
 
@@ -351,6 +493,7 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
         popup.hidden = !open
         trigger.setAttribute("aria-expanded", String(open))
         trigger.classList.toggle?.("active", open)
+        refreshNotes()
         if (open) position()
         if (!open && focusTrigger) trigger.focus?.()
     }
@@ -407,19 +550,19 @@ function createIndicatorMenu({ container, popup, onToggle, onImport = null, onUn
     win.visualViewport?.addEventListener?.("scroll", reposition) // pinch-zoom pan
     doc.addEventListener?.("scroll", reposition, true) // includes toolbar scroll
 
-    return { render, trigger, handleKeydown, handlePointer, isOpen: () => open, close: () => setOpen(false) }
+    return { render, refreshNotes, trigger, handleKeydown, handlePointer, isOpen: () => open, close: () => setOpen(false) }
 }
 
 // Pure placement math (unit-tested with synthetic viewports). rect: trigger
 // client rect; view: visible region {x, y, width, height} in layout-viewport
 // coordinates; layoutH: layout viewport height (for CSS `bottom`).
-function placeIndicatorMenu(rect, view, layoutH) {
+function placeIndicatorMenu(rect, view, layoutH, maxWidth = 340, minBelow = 180) {
     const gap = 4, margin = 8
     const vLeft = view.x, vTop = view.y, vRight = view.x + view.width, vBottom = view.y + view.height
-    const width = Math.min(340, view.width - margin * 2)
+    const width = Math.min(maxWidth, view.width - margin * 2)
     const below = vBottom - Math.max(rect.bottom, vTop) - gap - margin
     const above = Math.min(rect.top, vBottom) - vTop - gap - margin
-    const up = below < 180 && above > below
+    const up = below < minBelow && above > below
     const maxHeight = Math.max(80, Math.min(420, up ? above : below, view.height - margin * 2))
     const left = Math.round(Math.min(Math.max(vLeft + margin, rect.left), vRight - width - margin))
     const top = Math.round(Math.max(vTop + margin, Math.min(rect.bottom + gap, vBottom - margin - maxHeight)))
@@ -429,7 +572,7 @@ function placeIndicatorMenu(rect, view, layoutH) {
 
 // ============================================================ application
 
-const fallbackInstruments = Object.values(SOURCE_INSTRUMENTS).filter(legacySource)
+const fallbackInstruments = Object.values(SOURCE_INSTRUMENTS).filter(fallbackSource)
 let availableInstruments = fallbackInstruments
 let exchangeMeta = { ...FALLBACK_EXCHANGE_META }
 let prefsHydrated = false
@@ -505,22 +648,27 @@ function setSelectOptions(sel, options, preferValue) {
     else sel.value = options[0]
 }
 
-function updateSourceSeriesLabel(note = "") {
+function updateSourceSeriesLabel() {
     const descriptor = SOURCE_INSTRUMENTS[sourceKey(exchangeSel.value, marketSel.value, symbolSel.value)]
     const market = marketSel.value
     const name = marketLabel(exchangeSel.value, market)
-    sourceSeriesEl.textContent = `${name}${market === "usdc" && exchangeSel.value === "coinbase" ? " · independent series" : ""}${note ? " · separate series · INTX retired" : ""}`
-    sourceSeriesEl.title = `${exchangeSel.value} ${descriptor?.native_symbol ?? "unsupported"}; source quote turnover ${descriptor?.quote_asset ?? "unknown"}. New USDC sources have independent history; missing history is not zero or complete. Aggregate is nominal USD/USDT/USDC quote turnover without FX conversion; Coinbase INTX history is retired. ${note}`
+    sourceSeriesEl.textContent = `${name}${market === "usdc" && exchangeSel.value === "coinbase" ? " · independent series" : ""}`
+    sourceSeriesEl.title = `${exchangeSel.value} ${descriptor?.native_symbol ?? "unsupported"}; source quote turnover ${descriptor?.quote_asset ?? "unknown"}. New USDC sources have independent history; missing history is not zero or complete. Aggregate is nominal USD/USDT/USDC quote turnover without FX conversion; Coinbase INTX history is retired.`
 }
 
 function assertSourceSeries(payload, market, exchange = exchangeSel.value, symbol = symbolSel.value) {
     const expected = sourceSeries(market)
-    if (payload?.series !== expected && !(market === "spot" && payload != null && !Object.prototype.hasOwnProperty.call(payload, "series"))) {
-        throw new Error(`Source series mismatch: expected ${expected}`)
-    }
+    if (payload?.series !== expected) throw new Error(`Source series mismatch: expected ${expected}`)
+    if (!Number.isSafeInteger(payload.epoch)) throw new Error("Source epoch missing or invalid")
     for (const [field, selected] of [["exchange", exchange], ["market", market], ["symbol", symbol]]) {
         if (Object.hasOwn(payload, field) && payload[field] !== selected) throw new Error(`Source identity mismatch: ${field}`)
     }
+}
+
+// Every realtime bar/invalidation frame: source identity plus an explicit rev.
+function assertRealtimeFrame(payload, market, exchange, symbol) {
+    assertSourceSeries(payload, market, exchange, symbol)
+    if (!Number.isSafeInteger(payload.rev) || payload.rev < 0) throw new Error("Realtime rev missing or invalid")
 }
 
 function updateOptionsForExchange(preserveContract = false) {
@@ -547,23 +695,18 @@ function updateOptionsForMarket() {
 
 function applyPrefs(prefs) {
     if (!prefs) return
-    prefs = migrateLegacyPrefs(prefs)
     const preferredExchange = Object.prototype.hasOwnProperty.call(exchangeMeta, prefs.exchange)
         ? prefs.exchange : "binance"
     setSelectOptions(exchangeSel, Object.keys(exchangeMeta), preferredExchange)
     updateOptionsForExchange()
-    const retired = exchangeSel.value === "coinbase" && prefs.market === "usdm"
     setSelectOptions(symbolSel, exchangeMeta[exchangeSel.value].symbols, prefs.symbol)
-    const preferredMarket = retired && available(exchangeSel.value, "usdc", symbolSel.value) ? "usdc" : prefs.market
-    setSelectOptions(marketSel, availableMarkets(exchangeSel.value, symbolSel.value), preferredMarket)
+    // An unavailable saved market is never mapped to another contract.
+    setSelectOptions(marketSel, availableMarkets(exchangeSel.value, symbolSel.value), prefs.market)
     updateOptionsForMarket()
     tfSel.value = ["1m", "5m", "15m", "30m", "1h"].includes(prefs.tf) ? prefs.tf : "1m"
     if (typeof prefs.showAgg === "boolean") aggToggle.checked = prefs.showAgg
     pluginPrefs = sanitizePluginPrefs(prefs.plugins)
     updateOptionsForExchange()
-    if (retired) updateSourceSeriesLabel(marketSel.value === "usdc"
-        ? "Retired Coinbase INTX usdm preference moved to DRB USDC; old history/CVD was not carried over."
-        : "Retired Coinbase INTX usdm unavailable; DRB USDC not advertised. Spot is separate.")
 }
 
 async function loadMeta() {
@@ -572,16 +715,15 @@ async function loadMeta() {
         if (!response.ok) throw new Error(`meta ${response.status}`)
         const payload = await response.json()
         if (payload.contract_series !== "contracts-drb-v1") throw new Error("stale meta contract series")
+        if (payload.spot_series !== "spot-v1") throw new Error("stale meta spot series")
+        if (!Array.isArray(payload.instruments)) throw new Error("meta instruments missing")
+        const advertised = payload.instruments.filter(validInstrument)
         const nextMeta = {}
-        const hasInstruments = Array.isArray(payload.instruments) && payload.spot_series === "spot-v1"
-        const advertised = hasInstruments ? payload.instruments.filter(validInstrument) : fallbackInstruments
         const nextInstruments = []
         for (const item of payload.exchanges || []) {
             if (!Object.hasOwn(FALLBACK_EXCHANGE_META, item?.exchange)) continue
-            const supported = FALLBACK_EXCHANGE_META[item.exchange]
-            const markets = (Array.isArray(item.markets) ? item.markets : []).filter(v =>
-                (supported.markets.includes(v) || (hasInstruments && ["spot_usdc", "usdm_usdc"].includes(v) && item.exchange === "binance")))
-            const symbols = (Array.isArray(item.symbols) ? item.symbols : []).filter(v => supported.symbols.includes(v))
+            const markets = Array.isArray(item.markets) ? item.markets : []
+            const symbols = Array.isArray(item.symbols) ? item.symbols : []
             const pairs = advertised.filter(instrument => instrument.exchange === item.exchange &&
                 markets.includes(instrument.market) && symbols.includes(instrument.symbol))
             if (pairs.length) {
@@ -634,9 +776,41 @@ chart.timeScale().applyOptions({ rightOffset: 2, minBarSpacing: 0.5 })
 // open time (display only). labelTf is the tf the chart data was rendered
 // with, falling back to the selector before the first render.
 let labelTf = null
-const timeLabels = createTimeLabelFormatters(() => labelTf ?? tfSel.value)
+// Display zone: browser local (default) or UTC, kept under its own key because
+// it never affects what is loaded.
+const DISPLAY_TZ_KEY = "cvd_display_tz"
+let displayTz = "local"
+try {
+    if (localStorage.getItem(DISPLAY_TZ_KEY) === "utc") displayTz = "utc"
+} catch (error) {
+    console.warn("display time zone could not be read", error)
+}
+let displayZone = displayTimeZone(displayTz)
+const getLabelTf = () => labelTf ?? tfSel.value
+const timeLabels = createTimeLabelFormatters(getLabelTf, () => displayZone)
+const displayTimes = createDisplayTimes(getLabelTf, () => displayZone)
 chart.applyOptions({ localization: { timeFormatter: timeLabels.timeFormatter } })
 chart.timeScale().applyOptions({ tickMarkFormatter: timeLabels.tickMarkFormatter })
+
+// Relabels only: no reload, series write or viewport change.
+function setDisplayTz(value) {
+    displayTz = value === "utc" ? "utc" : "local"
+    displayZone = displayTimeZone(displayTz)
+    try {
+        localStorage.setItem(DISPLAY_TZ_KEY, displayTz)
+    } catch (error) {
+        console.warn("display time zone could not be saved", error)
+    }
+    // Re-applying the same formatters drops the library's cached labels.
+    chart.applyOptions({ localization: { timeFormatter: timeLabels.timeFormatter }, timeScale: { tickMarkFormatter: timeLabels.tickMarkFormatter } })
+    updateQualityReadout()
+    indicatorMenu?.refreshNotes()
+    if (sourceEvidence) renderSourceStatus(sourceStatusDisplay(...sourceEvidence, displayTimes))
+}
+if (displayTzSel) {
+    displayTzSel.value = displayTz
+    displayTzSel.onchange = () => setDisplayTz(displayTzSel.value)
+}
 
 function onMediaQueryChange(mq, handler) {
     if (typeof mq.addEventListener === "function") {
@@ -653,6 +827,18 @@ applyTheme(mq.matches ? "night" : "day")
 onMediaQueryChange(mq, e => applyTheme(e.matches ? "night" : "day"))
 
 
+// Price-pane scale mode: a global view preference, like the display zone.
+const PRICE_SCALE_KEY = "cvd_price_scale"
+const PRICE_SCALE_MODES = [["balanced", "Balanced"], ["fit", "Fit Indicators"], ["price", "Price Only"]]
+const priceAutoscale = createPriceAutoscale()
+let priceScaleMode = "balanced"
+let priceScaleToggle = null
+try {
+    priceScaleMode = priceAutoscale.setMode(localStorage.getItem(PRICE_SCALE_KEY))
+} catch (error) {
+    console.warn("price scale mode could not be read", error)
+}
+// Added before every overlay: see createPriceAutoscale.
 const priceSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
     upColor: PRICE_UP_COLOR,
     downColor: PRICE_DOWN_COLOR,
@@ -665,6 +851,7 @@ const priceSeries = chart.addSeries(LightweightCharts.CandlestickSeries, {
     priceLineStyle: LightweightCharts.LineStyle.Dashed,
     priceLineVisible: true,
     lastValueVisible: true,
+    autoscaleInfoProvider: priceAutoscale.candles,
 }, 0)
 // Host-owned stable timeline backbone: one hidden native series in the price
 // pane holding a hidden numerical-zero point for EVERY cached timestamp.
@@ -686,10 +873,13 @@ const backboneSeries = chart.addSeries(LightweightCharts.LineSeries, {
 // ------------------------------------------------------------ indicator plugins
 let registry = buildRegistry([])
 let renderers = new Map()          // output key -> renderer
+let reservedPanes = []             // native panes kept open while they hold no series
 let pluginPrefs = { enabled: {}, modes: {} }
 let indicatorsUnavailable = ""
 let paneSummaryEls = []
+let priceReadout = null // { button, panel } while the Price pane has readouts
 let pluginLayoutGeneration = 0
+let layoutPending = false // enabled set changed while hidden: registry rebuilt at the next paint
 const currentMode = () => useAggregateMode() ? "aggregate" : "source"
 // Renderers read results by canonical bar time; base bars are never modified.
 // Browser-computed results ONLY (server indicator outputs are ignored).
@@ -728,7 +918,7 @@ function baseSuperseded(time, rev) {
 function pruneBaseRevs(time) {
     if (Number.isSafeInteger(time)) for (const t of [...baseRevs.keys()]) if (t < time) baseRevs.delete(t)
 }
-const renderDeps = { LightweightCharts, createDualRangeHistogramSeries, outputValue: storeValue }
+const renderDeps = { LightweightCharts, createDualRangeHistogramSeries, outputValue: storeValue, overlayAutoscale: priceAutoscale.overlay }
 
 function sanitizePluginPrefs(raw) {
     const clean = { enabled: {}, modes: {} }
@@ -769,7 +959,9 @@ function outputActive(output) {
     if (!plugin || !pluginEnabled(plugin) || pluginFault(plugin)) return false
     if (!output.groupKey) return true
     const group = registry.panes[paneIndexFor(output)].groups.get(output.groupKey)
-    return activeGroupOutput(group, pluginPrefs.modes[group.key]) === output
+    // Compare by key: a same-signature registry swap keeps the old renderers
+    // (and their output objects), so identity would never match again.
+    return activeGroupOutput(group, pluginPrefs.modes[group.key])?.key === output.key
 }
 
 function paneIndexFor(output) {
@@ -783,7 +975,12 @@ function forEachRenderer(callback) {
 // Replace the whole registry only when the descriptor signature changes;
 // renderers for removed/changed plugins are destroyed so nothing stale stays.
 // readout_only outputs get no renderer (never drawn, no native series).
+// LWC only keeps panes that hold a series, so a pane whose outputs may have none
+// (readouts, segmented lines) is reserved; panes are created in registry order.
+// With the same panes as before (a price overlay came or went) their
+// proportions stay, including ones the user dragged.
 function applyPluginDescriptors(descriptors, error = "") {
+    layoutPending = false
     indicatorsUnavailable = error
     const next = buildRegistry(descriptors)
     if (next.signature === registry.signature) {
@@ -791,16 +988,22 @@ function applyPluginDescriptors(descriptors, error = "") {
         renderPluginControls()
         return false
     }
+    const samePanes = paneHeightsInitialized && next.panes.map(p => p.id).join() === registry.panes.map(p => p.id).join()
+    const stretch = samePanes ? chart.panes().map(p => p.getStretchFactor?.()) : []
     forEachRenderer(renderer => renderer.destroy())
     renderers = new Map()
+    for (const pane of reservedPanes) chart.removePane(pane.paneIndex())
+    reservedPanes = []
     registry = next
     for (const pane of registry.panes) {
+        if (pane.index > 0 && pane.outputs.every(o => o.readoutOnly || o.kind === "segmented_lines")) reservedPanes.push(chart.addPane(true))
         for (const output of pane.outputs) {
             if (!output.readoutOnly) renderers.set(output.key, createOutputRenderer(chart, renderDeps, output, pane.index))
         }
     }
     pluginLayoutGeneration += 1
-    paneHeightsInitialized = false
+    paneHeightsInitialized = stretch.length > 0 && stretch.every(Number.isFinite)
+    if (paneHeightsInitialized) chart.panes().forEach((pane, index) => pane.setStretchFactor(stretch[index]))
     renderedMode = null
     renderPluginControls()
     syncPaneLayout()
@@ -849,7 +1052,7 @@ async function fetchPeriodBar(scope, time, signal) {
     u.searchParams.set("market", scope.market)
     u.searchParams.set("tf", scope.tf)
     u.searchParams.set("limit", 1)
-    if (scope.market !== "spot") u.searchParams.set("series", sourceSeries(scope.market))
+    u.searchParams.set("series", sourceSeries(scope.market))
     u.searchParams.set("after", time - 1)
     const ctl = new AbortController()
     let timedOut = false
@@ -861,7 +1064,7 @@ async function fetchPeriodBar(scope, time, signal) {
         if (!r.ok) return { unavailable: `http ${r.status}` }
         const data = await r.json()
         if (ctl.signal.aborted) throw new DOMException("aborted", "AbortError")
-        return admitPeriodPage(data, time)
+        return admitPeriodPage(data, time, scope.market)
     } catch (error) {
         if (signal?.aborted) throw error
         return { unavailable: timedOut ? "timeout" : "network" }
@@ -870,16 +1073,14 @@ async function fetchPeriodBar(scope, time, signal) {
         signal?.removeEventListener?.("abort", onAbort)
     }
 }
-function admitPeriodPage(data, time) {
-    if (!data || typeof data !== "object" || !Array.isArray(data.bars) || !Array.isArray(data.invalid_times)) return { unavailable: "malformed" }
-    // Epoch: only the established current producer incarnation is authority
-    // (an epoch-less legacy page follows frameEpoch: current).
-    let epoch = producerEpoch
-    if (data.epoch !== undefined) {
-        if (!Number.isSafeInteger(data.epoch)) return { unavailable: "malformed" }
-        if (producerEpoch == null || data.epoch !== producerEpoch) return { unavailable: "foreign_epoch" }
-        epoch = data.epoch
-    }
+function admitPeriodPage(data, time, market) {
+    if (!data || typeof data !== "object" || !Array.isArray(data.bars) || !Array.isArray(data.invalid_times)
+        || data.series !== sourceSeries(market) || !Number.isSafeInteger(data.epoch)) return { unavailable: "malformed" }
+    // Validation only: the coordinator never reads quality, so the row stays plain.
+    try { decodeHistoryQuality(data) } catch { return { unavailable: "malformed" } }
+    // Only the established current producer incarnation is authority.
+    const epoch = data.epoch
+    if (epoch !== producerEpoch) return { unavailable: "foreign_epoch" }
     const mark = (Array.isArray(data.validity) ? data.validity : []).find(m => m?.time === time && Number.isSafeInteger(m?.rev))
     const invalid = { bars: [], invalid_times: [time] }
     if (mark && !mark.valid) return invalid
@@ -904,27 +1105,44 @@ function scopeNow() {
 // by LiveUpdate); anything else changes the history basis (load/prepend).
 let historyRevision = 0
 let lastDemandBasis = null
-function noteDataChanged(kind = "history") {
+function noteDataChanged(kind = "history", changedFrom = null) {
     // Metadata-only notifications (labels/health relabel, same scope, same
     // canonical array and exhaustion) are not a data change: no revision bump,
     // no History recompute, live overlay stays authoritative.
     const basis = { bars: page.bars, len: page.bars.length, exhausted: !!page.reachedStart, scopeKey: JSON.stringify(scopeNow()) }
     if (kind === "meta" && lastDemandBasis && lastDemandBasis.bars === basis.bars && lastDemandBasis.len === basis.len &&
         lastDemandBasis.exhausted === basis.exhausted && lastDemandBasis.scopeKey === basis.scopeKey) return
+    const prior = lastDemandBasis
     lastDemandBasis = basis
     dataRevision += 1
-    if (kind !== "tail") historyRevision += 1   // "meta" reaching here = real scope/mode/cache change
+    // "patch" = same-time in-place correction of existing bars from index
+    // `changedFrom` on (patchInteriorBars): same history basis, sparse tail.
+    if (kind !== "tail" && kind !== "patch") historyRevision += 1   // "meta" reaching here = real scope/mode/cache change
     const scope = scopeNow()
     const scopeKey = JSON.stringify(scope)
+    // Pure warm-up prepend while declared context is still missing: the
+    // History it would start is superseded by the next warm-up page, so only
+    // continue the warm-up (see deferWarmupDemand).
+    if (kind === "history" && deferWarmupDemand(prior, basis)) return
     // A scope change clears the accepted values in Rust (view.clear via onView).
-    publishLocalDemand(scope, scopeKey)
+    publishLocalDemand(scope, scopeKey, kind === "patch" ? changedFrom : null)
 }
-function publishLocalDemand(scope = scopeNow(), scopeKey = JSON.stringify(scope)) {
+// Oldest cached bar time of each published history basis (historyRevision),
+// so a reported `needBefore` can be reduced by the context prepended since.
+const demandOldest = new Map()
+let warmupFlushTimer = null
+function publishLocalDemand(scope = scopeNow(), scopeKey = JSON.stringify(scope), changedFrom = null) {
+    clearTimeout(warmupFlushTimer); warmupFlushTimer = null
     if (!localCompute) return
+    demandOldest.set(historyRevision, page.bars[0]?.time ?? null)
+    if (demandOldest.size > 16) demandOldest.delete(demandOldest.keys().next().value)
     // stablePrefix: within one historyRevision page.bars changes only via
-    // applyTailBars (replace newest / append); every other mutation (older
-    // correction, prepend, removal, reset, merge) bumps historyRevision.
+    // applyTailBars (replace newest / append) or patchInteriorBars (same-time
+    // replacement of existing rows, announced with `changedFrom`); every other
+    // mutation (insertion, prepend, removal, reset, deep correction) bumps
+    // historyRevision.
     localCompute.setDemand({ scope, scopeKey, revision: dataRevision, historyRevision, bars: page.bars, stablePrefix: true,
+        ...(changedFrom != null ? { changedFrom } : {}),
         invalidTimes: [...invalidPoison.keys()].sort((a, b) => a - b),
         exhausted: !!page.reachedStart, ...canonicalRequestedRange(page.bars) })
 }
@@ -946,6 +1164,38 @@ let warmupPrepending = false
 // basis (exactly what a user-driven fetch of it would have been), so valid
 // cached candles never stay blank merely because they arrived as warm-up.
 let localWarmupPages = []
+// Context still missing for one reported coverage: its `needBefore` minus the
+// bars prepended before that basis's oldest bar since (unknown basis: as
+// reported). Never below what was reported when nothing was prepended.
+function warmupRemaining(c) {
+    const need = c.needBefore || 1
+    return c.oldest == null ? need : need - lowerBoundByTime(page.bars, c.oldest)
+}
+// Warm-up coalescing: a merge that ONLY prepended a warm-up (context-only)
+// page in front of the unchanged previous cache, same scope, not exhausted,
+// while some enabled plugin's reported context is still not covered, is not
+// published; the warm-up continues and the demand is published once the
+// context is complete, exhaustion is reached, or any other change happens
+// (every other notification publishes the full current cache). A bounded
+// fallback publishes it if the warm-up chain stops (request failure).
+function deferWarmupDemand(prior, basis) {
+    if (!localCompute || !prior || page.reachedStart || prior.scopeKey !== basis.scopeKey || prior.exhausted !== basis.exhausted) return false
+    const k = basis.len - prior.len
+    if (k <= 0 || prior.bars === basis.bars) return false
+    for (let i = 0; i < prior.len; i++) if (basis.bars[k + i] !== prior.bars[i]) return false
+    const first = basis.bars[0].time, last = basis.bars[k - 1].time
+    if (!localWarmupPages.some(p => p.from <= first && p.to >= last)) return false
+    let missing = false
+    for (const [id, c] of localCoverage) {
+        const r = localRecords.get(id)
+        if (r?.enabled && !isBookRecord(r) && c.coverage !== "ready" && c.oldest != null && warmupRemaining(c) > 0) missing = true
+    }
+    if (!missing) return false
+    clearTimeout(warmupFlushTimer)
+    warmupFlushTimer = setTimeout(() => { warmupFlushTimer = null; publishLocalDemand() }, CONFIG.HISTORY_TIMEOUT_MS + CONFIG.FETCH_COOLDOWN + 100)
+    maybeWarmup()
+    return true
+}
 function promoteExposedWarmup(fromIndex) {
     if (!localWarmupPages.length || !page.bars.length) return
     const t = page.bars[Math.max(0, Math.min(page.bars.length - 1, Math.floor(fromIndex)))].time
@@ -977,6 +1227,38 @@ function invalidateLocalAt(times) {
 // plugins only through the coordinator. Neither path ever sees the other kind.
 let bookPanel = null
 const isBookRecord = r => isBookDescriptor(r?.descriptor)
+// Enabled bar plugins over the layout budget (id -> reason): kept as stored,
+// but not registered, drawn or run until there is space. Records are in import
+// order, in this session and after a reload.
+let heldBars = new Map()
+// A toggle that is not stored yet may still be reverted, so its indicator keeps
+// its share of the budget (not its panes or Worker) until the write settles.
+const usesBudget = r => !isBookRecord(r) && (r.enabled || pendingToggles.has(incarnations.get(r.id)))
+const heldAmong = records => heldByLayout([...records.values()].filter(usesBudget).map(r => r.descriptor))
+const barRuns = r => !!r?.enabled && !isBookRecord(r) && !heldBars.has(r.id)
+const laidOut = () => [...localRecords.values()].filter(barRuns).map(descriptorView)
+// Why these records (new or changed) cannot be laid out: one would be held
+// itself, or push out an indicator that is laid out now. "" = fits.
+function layoutIssue(...changed) {
+    const next = new Map(localRecords)
+    for (const r of changed) next.set(r.id, r)
+    return [...heldAmong(next)].find(([id]) => changed.some(r => r.id === id) || !heldBars.has(id))?.[1] ?? ""
+}
+// An import must fit on its own even when disabled; the page budget only
+// matters for replacing an enabled indicator.
+function importLayoutIssue(descriptor) {
+    const { id } = descriptor
+    const alone = isBookDescriptor(descriptor) ? "" : heldByLayout([descriptor]).get(id)
+    return alone || layoutIssue({ ...localRecords.get(id), id, descriptor })
+}
+// Replacement already checked but not swapped in yet: whatever is enabled
+// meanwhile must fit beside both versions.
+let pendingSwap = null
+function enableLayoutIssue(record) {
+    const on = { ...record, enabled: true }
+    const swap = pendingSwap && { ...(pendingSwap.id === record.id ? on : localRecords.get(pendingSwap.id)), ...pendingSwap }
+    return layoutIssue(on) || (swap ? layoutIssue(on, swap) : "")
+}
 function bookSource() { return { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value } }
 function syncBookPanel() {
     if (!bookPanel) return
@@ -996,7 +1278,7 @@ function bookRequires(r) {
 function syncLocalCompute() {
     syncBookPanel()
     if (!localCompute) return
-    localCompute.setPlugins([...localRecords.values()].filter(r => r.enabled && !isBookRecord(r)).map(r => ({
+    localCompute.setPlugins([...localRecords.values()].filter(barRuns).map(r => ({
         id: r.id, bytes: r.bytes, params: r.params, loadKey: `${r.sha256}|${JSON.stringify(r.params)}`,
         // Content hash only (the driver keeps a 12-hex prefix for fault diagnostics).
         digest: r.sha256,
@@ -1014,7 +1296,7 @@ function dropLocalValues(id) {
 // then paint (rendering scope only: shape change = rebuild, else the changed
 // times inside the rendered window).
 function onLocalResult(id, mode, view, want, meta = {}) {
-    if (meta.coverage) localCoverage.set(id, { coverage: meta.coverage, needBefore: meta.needBefore ?? 0 })
+    if (meta.coverage) localCoverage.set(id, { coverage: meta.coverage, needBefore: meta.needBefore ?? 0, oldest: demandOldest.get(want?.historyRevision) })
     applyLocalView(view)
     if (view.shape || view.drop?.length) {
         forEachRenderer(renderer => { if (renderer.output.pluginId === id) renderer.dirty = true })
@@ -1046,7 +1328,7 @@ let warmupTimer = null
 function maybeWarmup() {
     if (page.reachedStart || !page.bars.length) return
     let need = 0
-    for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && c.coverage !== "ready") need = Math.max(need, c.needBefore || 1)
+    for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && c.coverage !== "ready") need = Math.max(need, warmupRemaining(c))
     if (need <= 0) return
     if (page.loadingOlder || Date.now() - lastBeforeFetchAt < CONFIG.FETCH_COOLDOWN) {
         // Bounded continuation: a quiet feed must not strand warm-up.
@@ -1067,35 +1349,94 @@ function approveMeta(descriptor, params, strict = false) {
     return localCoord.approve(descriptor, params, strict)
 }
 
-function registryFromRecords() {
-    applyPluginDescriptors([...localRecords.values()].filter(r => !isBookRecord(r)).map(r => r.descriptor), localUnavailable)
+// What the chart draws: an output bound to a declared colour parameter takes the
+// stored colour as its first one. A copy; the stored descriptor never changes.
+function descriptorView({ descriptor, params }) {
+    if (!descriptor?.outputs?.some(o => o.color_param)) return descriptor
+    const chosen = key => {
+        const spec = descriptor.params?.find(p => p.key === key && p.type === "color")
+        return spec && [params?.[key], spec.default].find(v => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v))?.toLowerCase()
+    }
+    return { ...descriptor, outputs: descriptor.outputs.map(o => {
+        const color = o.color_param ? chosen(o.color_param) : null
+        return color ? { ...o, colors: [color, ...(o.colors ?? []).slice(1)] } : o
+    }) }
 }
 
-function setImportNotice(kind, text) {
-    importNotice = { kind, text, seq: importNotice.seq + 1, op: currentOp }
+function registryFromRecords() {
+    heldBars = heldAmong(localRecords)
+    applyPluginDescriptors(laidOut(), localUnavailable)
+    // Uninstalled or replaced: the form that asked for the pick is gone.
+    if (chartPick && localRecords.get(chartPick.id)?.descriptor !== chartPick.descriptor) cancelChartPick()
+}
+
+// The enabled set changed: only running indicators have panes, series and a
+// Worker. While hidden the chart part waits for the next visible paint.
+function relayout() {
+    if (visualWorkSuspended()) { heldBars = heldAmong(localRecords); layoutPending = true }
+    else registryFromRecords()
+    syncLocalCompute()
+    applyPluginVisibility()
+}
+
+// A saved parameter can only change bound colours: recolour that indicator's live
+// series in place, so panes, heights, scales and the viewport stay as they are.
+// A renderer keeps its own style object; the registry takes the new signature,
+// so a later replacement still compares against what is drawn.
+function recolorFromRecords(id) {
+    const next = buildRegistry(laidOut())
+    if (!layoutPending && next.signature !== registry.signature) {
+        for (const { key, style } of next.plugins.find(p => p.id === id)?.outputs ?? []) {
+            const renderer = renderers.get(key)
+            if (!renderer || JSON.stringify(renderer.output.style) === JSON.stringify(style)) continue
+            Object.assign(renderer.output.style, style)
+            const { color, upColor, downColor, fillColor } = style
+            renderer.seriesHandle().applyOptions(fillColor ? { color, upColor, downColor, fillColor } : { color })
+        }
+        registry = next
+    }
+    renderPluginControls()
+}
+
+// Notices are bounded to 160 code points; the middle goes, so both the subject
+// and the trailing error/outcome stay readable.
+function setImportNotice(kind, text, op = currentOp) {
+    const chars = [...text]
+    if (chars.length > 160) text = `${chars.slice(0, 80).join("")}…${chars.slice(-79).join("")}`
+    importNotice = { kind, text, seq: importNotice.seq + 1, op }
     renderIndicatorMenu()
 }
 
+// Trusted runtime modules carry the shared frontend asset version in their URL
+// (like every script/style); a rebuilt module needs a new version.
+const fetchTrustedWasm = async file => (await fetch(`/wasm-host/${file}?v=local-wasm-27`)).arrayBuffer()
+
 let localInit = null
+let localStarting = false   // host start + restore pending: no menu yet, state badge says so
 let localUnavailable = ""   // sticky: host/storage start failure (actionable, no server fallback)
-function loadIndicators() { return localInit ??= initLocalPlugins() }
-async function initLocalPlugins() {
+function loadIndicators(configured) { return localInit ??= initLocalPlugins(configured) }
+// Runs beside the market feed, which never waits for it. The runtime download
+// starts at once; stored records are restored only after `configured` (source
+// selection + preferences applied), then warm from the bars already cached.
+async function initLocalPlugins(configured = null) {
+    localStarting = true
+    renderPluginState()
+    let compute = null
     try {
-        const coordBytes = await (await fetch("/wasm-host/cvd_browser_coordinator.wasm", { cache: "no-cache" })).arrayBuffer()
-        localCoord = await createCoordinator(coordBytes)
-        const hostBytes = await (await fetch("/wasm-host/cvd_browser_host.wasm", { cache: "no-cache" })).arrayBuffer()
-        localHost = await WasmPluginHost.create(hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-22", location.origin) })
+        const coordBytes = fetchTrustedWasm("cvd_browser_coordinator.wasm")
+        const hostBytes = fetchTrustedWasm("cvd_browser_host.wasm")
+        hostBytes.catch(() => {})   // reported by the await below, unless the coordinator failed first
+        localCoord = await createCoordinator(await coordBytes)
+        localHost = await WasmPluginHost.create(await hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-27", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
-        localCompute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
-        // Adopt the CURRENT page lifecycle before any plugin/demand admission:
-        // visibilitychange/pagehide may already have fired during the awaits above.
-        syncLocalComputeLifecycle()
+        compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
     } catch (error) {
         console.warn("local plugin host unavailable", error)
         localUnavailable = "local plugin host unavailable (unsupported or failed to load)"
     }
+    await configured
     try {
         localDb = await openPluginDb()
         let invalidRestored = 0
@@ -1116,10 +1457,17 @@ async function initLocalPlugins() {
     } catch (error) {
         localUnavailable ||= `local plugins unavailable: ${importMessage(error).text}`
     }
+    // Published together with the restored records (no await from here on), so
+    // live ticks during startup cannot post a demand the restore supersedes.
+    localCompute = compute
+    localStarting = false
+    // Adopt the CURRENT page lifecycle before any plugin/demand admission:
+    // visibilitychange/pagehide may already have fired during the awaits above.
+    syncLocalComputeLifecycle()
     window.__cvdLocal = { book: () => bookPanel, compute: () => localCompute, host: () => localHost, values: () => localValues, records: () => localRecords, revision: () => dataRevision }
     registryFromRecords()
     syncLocalCompute()
-    // Seed demand from an already-loaded page (quiet feed after late init).
+    // Seed demand from the bars that arrived first (also on a quiet feed).
     if (page.bars.length) noteDataChanged()
 }
 
@@ -1142,6 +1490,9 @@ async function importLocalFileNow(file) {
         const decision = classifyImport([...localRecords.values()], { id: approved.descriptor.id, sha256 })
         if (decision.action === "same" && sameBytes(decision.previous.bytes, bytes)) { setImportNotice("info", `${desc.name || desc.id} ${desc.version} is already imported`); return }
         const previous = decision.previous
+        const issue = importLayoutIssue(approved.descriptor)
+        if (issue) { setImportNotice("error", `${file.name}: ${issue} — ${previous ? "previous version kept" : "not imported"}`); return }
+        if (previous) pendingSwap = { id: previous.id, descriptor: approved.descriptor }
         // Replacement: validate the ACTUAL migrated params against the new
         // package (plugin create) BEFORE the durable swap; on rejection the
         // previous package stays installed and running unchanged.
@@ -1179,6 +1530,8 @@ async function importLocalFileNow(file) {
         try { localHost.disable(probe) } catch (_) {}
         const msg = importMessage(error)
         setImportNotice("error", `${file?.name ?? "file"}: ${msg.text}`)
+    } finally {
+        pendingSwap = null
     }
 }
 
@@ -1189,10 +1542,12 @@ async function uninstallLocalPluginNow(id) {
     // Durable delete first: on storage failure the row stays (truthful state).
     try { await localDb.delete(id) } catch (error) { setImportNotice("error", `${record.name}: removal not saved (${importMessage(error).text})`); return }
     localRecords.delete(id)
+    pendingToggles.delete(incarnations.get(id))
     incarnations.delete(id); latestToggle.delete(id); committedEnabled.delete(id)
     dropLocalValues(id)
-    syncLocalCompute()
+    // Registry first: the freed space may admit held plugins, which then start.
     registryFromRecords()
+    syncLocalCompute()
     setImportNotice("ok", `Removed ${record.name}`)
 }
 
@@ -1221,6 +1576,7 @@ async function setLocalParamsNow(id, values) {
     committedEnabled.set(id, writtenEnabled)
     dropLocalValues(id)
     localCompute?.clearFault(id)
+    recolorFromRecords(id)
     syncLocalCompute()
     refreshPluginOutputs(new Set([id]), true)
     setImportNotice("ok", `${record.name}: parameters saved`)
@@ -1230,6 +1586,7 @@ function pluginStateSummary() {
     const notes = []
     if (indicatorsUnavailable) notes.push(`Indicators unavailable: ${indicatorsUnavailable}`)
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
+    for (const [id, reason] of heldBars) if (localRecords.get(id)?.enabled) notes.push(`${localRecords.get(id).name ?? id} not running: ${reason}`)
     for (const plugin of registry.plugins) {
         const fault = pluginFault(plugin)
         if (fault && pluginEnabled(plugin)) { const dt = pluginDiagText(plugin); notes.push(`${plugin.label} ${faultText(fault)}${dt ? ` · diagnostic: ${dt}` : ""}`) }
@@ -1240,8 +1597,9 @@ function pluginStateSummary() {
 function renderPluginState() {
     if (!pluginStateEl) return
     const notes = pluginStateSummary()
-    setText(pluginStateEl, "textContent", notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
-    setText(pluginStateEl, "title", notes.join("\n"))
+    const loading = localStarting && !notes.length
+    setText(pluginStateEl, "textContent", loading ? "Indicators loading…" : notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
+    setText(pluginStateEl, "title", loading ? "Loading the indicator runtime and saved indicators; price data does not wait for them." : notes.join("\n"))
     setText(pluginStateEl.dataset, "state", notes.length ? "attention" : "quiet")
 }
 
@@ -1255,22 +1613,28 @@ function renderPluginControls() {
 }
 
 function renderIndicatorMenu() {
+    // Before the restore an empty menu would claim that nothing is imported.
+    if (localStarting) return
     if (!pluginControlsEl || !pluginMenuEl || typeof document.createElement !== "function") return
     indicatorMenu ??= createIndicatorMenu({ container: pluginControlsEl, popup: pluginMenuEl, onToggle: setPluginEnabled,
         onImport: file => importLocalFile(file), onUninstall: id => uninstallLocalPlugin(id),
         onParams: (id, values) => { const record = localRecords.get(id); if (record) setLocalParams(id, approveMeta(record.descriptor, values, true).params) },
-        parseParam: parseParamInput })
+        parseParam: parseParamInput, onPick: beginChartPick, candleLabel, formatPrice: formatParamPrice })
+    const rejected = new Set(registry.rejected.map(r => r.id)), registered = new Set(registry.plugins.map(p => p.id))
     const items = [
-        ...registry.plugins.map(plugin => {
+        // Bar plugins in import order, laid out or not. One over the budget says
+        // why it is not running; it can still be unticked, edited or removed.
+        ...[...localRecords.values()].filter(r => !isBookRecord(r) && (registered.has(r.id) || !rejected.has(r.id))).map(record => {
+            const plugin = describePlugin(record.descriptor)
             const fault = pluginFault(plugin)
-            const record = localRecords.get(plugin.id)
+            const held = record.enabled ? heldBars.get(record.id) : undefined
             const state = localCompute?.runtime(plugin.id)?.state
-            const live = pluginEnabled(plugin) && !fault && state === "starting" ? " · starting" : ""
+            const live = held ? ` · not running: ${held}` : record.enabled && !fault && state === "starting" ? " · starting" : ""
             const dt = fault ? pluginDiagText(plugin) : ""
             return { id: plugin.id, name: plugin.label, meta: fault ? `${plugin.version} · ${faultText(fault)}` : `${plugin.version}${live}`,
-                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record?.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}`,
-                checked: pluginEnabled(plugin), disabled: false, fault: !!fault, diag: dt,
-                params: (record?.descriptor?.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
+                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}${held ? `${live}. File and settings are kept.` : ""}`,
+                checked: record.enabled === true, disabled: false, fault: !!fault, diag: dt,
+                params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
         }),
         // Order-book plugins: same import/enable/params/uninstall row, panel status as meta.
         ...[...localRecords.values()].filter(isBookRecord).map(record => {
@@ -1284,23 +1648,151 @@ function renderIndicatorMenu() {
                 params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key], ...(avail[spec.key] ? { unavailable: avail[spec.key] } : {}) })) }
         }),
     ]
-    indicatorMenu.render(items, registry.plugins.filter(pluginEnabled).length + [...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).length, importNotice)
+    indicatorMenu.render(items, items.filter(item => item.checked).length, importNotice)
+}
+
+// ------------------------------------------------- chart pick (form drafts)
+// One pick at a time, for a parameter form that closed its menu. done(result)
+// runs exactly once, after all cleanup: null on cancellation, otherwise the
+// clicked candle canonical time and the unrounded price under the pointer.
+// Listeners exist only while a pick is active and never prevent defaults, so
+// the chart still pans and zooms. Pointer events, not LWC clicks: LWC 5.3 drops
+// a second click elsewhere within 500 ms of the first.
+let chartPick = null
+function cancelChartPick() { chartPick?.finish(null) }
+
+// The price pane's own canvas; null for axes, other panes and overlays.
+function pricePaneCanvas(target) {
+    const canvas = target?.closest?.("canvas")
+    if (!canvas || !priceSeries.getPane().getHTMLElement()?.contains(canvas)) return null
+    // Axis canvases share the row; only the plot is as wide as the time scale.
+    return Math.abs(canvas.getBoundingClientRect().width - chart.timeScale().width()) <= 1 ? canvas : null
+}
+
+function pickedPoint(canvas, event) {
+    const rect = canvas.getBoundingClientRect(), timeScale = chart.timeScale()
+    const x = event.clientX - rect.left, y = event.clientY - rect.top
+    if (!(x >= 0 && x < timeScale.width() && y >= 0 && y < priceSeries.getPane().getHeight())) return null
+    const time = timeScale.coordinateToTime(x)
+    if (time == null) return null
+    // The slot may be whitespace or belong to an indicator: require a loaded
+    // bar and a drawn candle at exactly this time.
+    const bar = page.bars[barIndexByTime(page.bars, time)]
+    const index = timeScale.timeToIndex(time, false)
+    if (!bar || index === null || !Number.isFinite(priceSeries.dataByIndex(index)?.close)) return null
+    const price = priceSeries.coordinateToPrice(y)
+    return Number.isFinite(price) && price > 0 ? { time: bar.time, price } : null
+}
+
+// Open–end of the loaded candle at exactly this canonical end second, in the
+// display zone. Null for any other instant: it is then only an absolute time.
+function candleLabel(time) {
+    const tf = tfSel.value, bar = page.bars[barIndexByTime(page.bars, time)]
+    if (!bar || !(barClose(bar, useAggregateMode()) > 0)) return null
+    const start = barOpenTime(time, tf)
+    if (start + TF_SECONDS[tf] - 1 !== time) return null
+    const from = displayTimes.stamp(start * 1000), to = displayTimes.stamp(time * 1000)
+    const [day, clock, offset] = from.split(" "), [endDay, endClock, endOffset] = to.split(" ")
+    return day === endDay && offset === endOffset ? `Candle ${day} ${clock}–${endClock} ${offset}` : `Candle ${from} – ${to}`
+}
+
+// Parameter price text. A pixel-derived price has some 16 digits: show the two
+// decimals of the price axis, or five significant digits where two would lose
+// a small price. This is not the market's tick size. Anything a person would
+// type (up to ten significant digits) is shown whole.
+function formatParamPrice(price) {
+    if (!(price > 0) || Number(price.toPrecision(10)) === price) return String(price)
+    return price.toFixed(Math.min(100, Math.max(2, 4 - Math.floor(Math.log10(price)))))
+}
+
+function beginChartPick(id, spec, done) {
+    cancelChartPick()
+    const record = localRecords.get(id)
+    if (!record) { done(null); return }
+    const hint = document.createElement("div")
+    hint.className = "chart-pick-hint"
+    hint.setAttribute("role", "status")
+    const text = document.createElement("span")
+    text.id = "chart-pick-text"
+    const cancel = document.createElement("button")
+    cancel.type = "button"
+    cancel.className = "toolbar-btn"
+    cancel.dataset.action = "cancel-pick"
+    cancel.textContent = "Cancel"
+    cancel.setAttribute("aria-describedby", text.id)
+    cancel.onclick = cancelChartPick
+    hint.append(text, cancel)
+
+    // One primary press that stays put. LWC pans from 5 px (|dx| + |dy|), so a
+    // press that ever got that far is a drag, even if it comes back.
+    let press = null
+    const onPointerDown = event => {
+        const single = event.isPrimary && event.button === 0 && (!press || press.id === event.pointerId)
+        const canvas = single ? pricePaneCanvas(event.target) : null
+        press = canvas && { id: event.pointerId, x: event.clientX, y: event.clientY, at: event.timeStamp, canvas }
+    }
+    const onPointerMove = event => {
+        if (press?.id === event.pointerId && Math.abs(event.clientX - press.x) + Math.abs(event.clientY - press.y) >= 5) press = null
+    }
+    const onPointerCancel = event => { if (press?.id === event.pointerId) press = null }
+    const onPointerUp = event => {
+        onPointerMove(event)
+        if (press?.id !== event.pointerId) return
+        // LWC 5.3 turns a touch held for 240 ms into its tracking crosshair, not a tap.
+        if (event.pointerType === "touch" && event.timeStamp - press.at >= 240) { press = null; return }
+        const point = pickedPoint(press.canvas, event)
+        press = null
+        if (point) finish(point)
+        else setText(text, "textContent", "No candle there. Select a candle in the price pane.")
+    }
+    // An open popup handles Escape first and marks the event as handled.
+    const onKeydown = event => {
+        if (event.key !== "Escape" || event.defaultPrevented) return
+        event.preventDefault()
+        cancelChartPick()
+    }
+    // On document: a second finger anywhere ends the press.
+    const pointerListeners = [["pointerdown", onPointerDown], ["pointermove", onPointerMove], ["pointerup", onPointerUp], ["pointercancel", onPointerCancel]]
+    function finish(point) {
+        if (chartPick?.finish !== finish) return
+        chartPick = null
+        for (const [type, listener] of pointerListeners) document.removeEventListener(type, listener, true)
+        document.removeEventListener("keydown", onKeydown)
+        pluginControlsEl?.removeEventListener("click", cancelChartPick, true)
+        const refocus = !point && (document.activeElement === document.body || hint.contains(document.activeElement))
+        hint.remove()
+        if (refocus) indicatorMenu?.trigger.focus({ preventScroll: true })
+        done(point)
+    }
+    chartPick = { id, descriptor: record.descriptor, finish }
+    for (const [type, listener] of pointerListeners) document.addEventListener(type, listener, true)
+    document.addEventListener("keydown", onKeydown)
+    // Capture: the pick ends before the trigger reopens the menu.
+    pluginControlsEl?.addEventListener("click", cancelChartPick, true)
+    chartEl.append(hint)
+    // Written after insertion so the live region announces it.
+    const what = spec.type === "time" ? "time" : spec.type === "price" ? "price" : "time and price"
+    text.textContent = `Pick ${what} on a candle`
+    cancel.focus({ preventScroll: true })
 }
 
 // Pane labels: one per pane; exclusive groups get a generic <select>.
 function renderPaneLabels() {
     if (!paneLabels || typeof document.createElement !== "function") return
     paneSummaryEls = []
+    priceReadout = null
     paneLabels.replaceChildren(...registry.panes.map(pane => {
         const el = document.createElement("div")
         el.className = "pane-label"
         el.dataset.pane = pane.id
-        if (pane.id === "price") { el.textContent = "Price"; return el }
-        el.classList.add("plugin-pane-label")
+        const price = pane.id === "price"
+        if (price && !pane.outputs.some(isPriceReadout)) { el.textContent = "Price"; appendPriceScale(el); return el }
+        el.classList.add(price ? "price-pane-label" : "plugin-pane-label")
         const title = document.createElement("span")
         title.className = "pane-title"
         title.textContent = pane.label
         el.append(title)
+        if (price) appendPriceScale(el)
         for (const group of pane.groups.values()) {
             const select = document.createElement("select")
             select.setAttribute("aria-label", `${group.label} mode`)
@@ -1320,9 +1812,109 @@ function renderPaneLabels() {
         summary.dataset.paneSummary = pane.id
         paneSummaryEls.push(summary)
         el.append(summary)
+        if (price) appendPriceReadout(el)
         return el
     }))
     updateFlowReadout()
+}
+
+// An explicit choice returns the price pane to autoscale, even from a manual
+// scale. LWC recalculates an already automatic scale only on a range write, so
+// the current range is written back unchanged.
+function setPriceScaleMode(value) {
+    priceScaleMode = priceAutoscale.setMode(value)
+    try {
+        localStorage.setItem(PRICE_SCALE_KEY, priceScaleMode)
+    } catch (error) {
+        console.warn("price scale mode could not be saved", error)
+    }
+    priceSeries.priceScale().applyOptions({ autoScale: true })
+    const range = chart.timeScale().getVisibleLogicalRange()
+    if (!range) return
+    programmaticRangeChange = true
+    chart.timeScale().setVisibleLogicalRange(range)
+    releaseProgrammaticRangeChange()
+}
+
+// One button and popover, reused by every label rebuild. The panel lives outside
+// the labels, so a rebuild neither closes it nor adds a select to the pane.
+function appendPriceScale(el) {
+    if (!priceScaleToggle) {
+        const button = document.createElement("button"), panel = document.createElement("div")
+        if (!("popover" in panel)) return
+        const label = document.createElement("label"), select = document.createElement("select")
+        button.type = "button"
+        button.className = "price-scale-toggle"
+        button.title = "Price scale"
+        button.setAttribute("aria-label", button.title)
+        select.id = "price-scale-mode"
+        for (const [value, text] of PRICE_SCALE_MODES) {
+            const option = document.createElement("option")
+            option.value = value
+            option.textContent = text
+            select.append(option)
+        }
+        select.value = priceScaleMode
+        select.onchange = () => setPriceScaleMode(select.value)
+        label.htmlFor = select.id
+        label.textContent = "Price scale"
+        panel.className = "price-scale-panel"
+        panel.popover = "auto"
+        panel.append(label, select)
+        button.popoverTargetElement = panel
+        panel.addEventListener("beforetoggle", event => {
+            if (event.newState !== "open") return
+            const box = button.getBoundingClientRect()
+            panel.style.left = `${Math.max(8, Math.min(box.left, innerWidth - 248))}px`
+            panel.style.top = `${Math.max(8, Math.min(box.bottom + 4, innerHeight - 72))}px`
+        })
+        document.body.append(panel)
+        priceScaleToggle = button
+    }
+    el.classList.add("price-pane-label")
+    el.append(priceScaleToggle)
+}
+
+// The Price summary may be ellipsized; this native popover shows it in full,
+// one line per output. The browser owns Escape, outside dismissal and focus
+// return, and every listener dies with its element on rebuild.
+function appendPriceReadout(el) {
+    const button = document.createElement("button"), panel = document.createElement("div")
+    if (!("popover" in panel)) return
+    button.type = "button"
+    button.className = "price-readout-toggle"
+    button.textContent = "⋯"
+    button.title = "Show all Price readouts"
+    button.setAttribute("aria-label", button.title)
+    button.hidden = true
+    panel.className = "price-readout-panel"
+    panel.popover = "auto"
+    panel.tabIndex = 0 // Keyboard scrolling.
+    panel.setAttribute("role", "group")
+    panel.setAttribute("aria-label", "Price readouts")
+    button.popoverTargetElement = panel
+    panel.addEventListener("beforetoggle", event => {
+        if (event.newState !== "open") return
+        const box = el.getBoundingClientRect()
+        panel.style.setProperty("--readout-x", `${Math.max(8, box.left)}px`)
+        panel.style.setProperty("--readout-y", `${Math.max(8, Math.min(box.bottom + 4, innerHeight - 160))}px`)
+    })
+    el.addEventListener("focusout", event => {
+        if (event.relatedTarget && !el.contains(event.relatedTarget)) panel.hidePopover()
+    })
+    el.append(button, panel)
+    priceReadout = { button, panel }
+}
+
+function updatePriceReadout(parts) {
+    if (!priceReadout) return
+    const { button, panel } = priceReadout
+    const empty = !parts.some(Boolean)
+    if (empty) panel.hidePopover()
+    if (button.hidden !== empty) button.hidden = empty
+    while (panel.children.length > parts.length) panel.lastElementChild.remove()
+    while (panel.children.length < parts.length) panel.append(document.createElement("div"))
+    parts.forEach((text, index) => setText(panel.children[index], "textContent", text))
 }
 
 // Toggle applies immediately (stop/release on disable is never delayed by
@@ -1336,29 +1928,42 @@ function renderPaneLabels() {
 // equality); a superseded failure never overrides newer intent. Every op ends
 // in a receipt: pending -> committed (IDB transaction complete) | failed |
 // superseded | dropped. The UI never claims durable success before commit.
-const toggleReceipts = []
+// Enabling over the layout budget is refused up front: no receipt, no write.
+const toggleReceipts = []         // diagnostics only: the last 200
+const pendingToggles = new Map()   // incarnation -> toggles not settled yet (absent = none)
 const latestToggle = new Map()     // id -> seq of latest toggle intent
 const committedEnabled = new Map() // id -> last durably stored enabled
 const incarnations = new Map()     // id -> token (kept by replacement, new on import/uninstall)
 let incarnationSeq = 0
 function incarnationOf(id) { if (!incarnations.has(id)) incarnations.set(id, ++incarnationSeq); return incarnations.get(id) }
 let toggleSeq = 0
+function settleToggle(receipt, state) {
+    if (receipt.state === "pending") {
+        const left = (pendingToggles.get(receipt.inc) ?? 0) - 1   // uninstall already cleared it
+        if (left > 0) pendingToggles.set(receipt.inc, left)
+        else pendingToggles.delete(receipt.inc)
+    }
+    receipt.state = state
+}
 function setPluginEnabled(pluginId, enabled) {
     const record = localRecords.get(pluginId)
     if (!record || record.enabled === enabled) return
+    const issue = enabled ? enableLayoutIssue(record) : ""
+    if (issue) { setImportNotice("error", `${record.name}: ${issue} — not enabled`, { type: "toggle", id: pluginId }); return }
     const receipt = { seq: ++toggleSeq, id: pluginId, inc: incarnationOf(pluginId), requested: enabled, state: "pending" }
     toggleReceipts.push(receipt)
     if (toggleReceipts.length > 200) toggleReceipts.splice(0, toggleReceipts.length - 200)
+    pendingToggles.set(receipt.inc, (pendingToggles.get(receipt.inc) ?? 0) + 1)
     latestToggle.set(pluginId, receipt.seq)
     applyEnabled(record, enabled)
     return registryOp({ type: "toggle", id: pluginId, seq: receipt.seq }, async () => {
         const current = () => incarnations.get(pluginId) === receipt.inc ? localRecords.get(pluginId) : undefined
         let target = current()
-        if (!localDb || !target) { receipt.state = "dropped"; return }
+        if (!localDb || !target) { settleToggle(receipt, "dropped"); return }
         try {
             await localDb.put({ ...target, enabled })
             committedEnabled.set(pluginId, enabled)
-            receipt.state = "committed"
+            settleToggle(receipt, "committed")
             // Same-plugin stale toggle failure no longer describes the current
             // outcome once a later toggle commits; other receipts untouched.
             if (importNotice.kind === "error" && importNotice.op?.type === "toggle" && importNotice.op.id === pluginId && latestToggle.get(pluginId) === receipt.seq)
@@ -1366,24 +1971,26 @@ function setPluginEnabled(pluginId, enabled) {
         } catch (error) {
             target = current()
             if (latestToggle.get(pluginId) === receipt.seq && target) {
-                receipt.state = "failed"
+                settleToggle(receipt, "failed")
                 const stored = committedEnabled.get(pluginId) ?? !enabled
                 if (target.enabled !== stored) applyEnabled(target, stored)
                 setImportNotice("error", `${record.name}: ${enabled ? "enable" : "disable"} not saved (${importMessage(error).text}) — reverted`)
             } else {
-                receipt.state = "superseded"
+                settleToggle(receipt, "superseded")
             }
+        } finally {
+            // This write settled, so its share may now go to a held indicator.
+            if (heldBars.size) relayout()
         }
     })
 }
 function applyEnabled(record, enabled) {
     record.enabled = enabled
-    // Disable = stop compute and release the Worker/instance now; row, file
-    // and params stay. Re-enable after a fault is the explicit user retry.
+    // Disable = stop compute and release the Worker, panes and series now; row,
+    // file and params stay. Re-enable after a fault is the explicit user retry.
     localCompute?.clearFault(record.id)
     if (!enabled) dropLocalValues(record.id)
-    syncLocalCompute()
-    applyPluginVisibility()
+    relayout()
 }
 
 function setGroupMode(groupKey, outputKey) {
@@ -1457,9 +2064,12 @@ function refreshPluginOutputs(ids, statusChanged, touched = null) {
     const aggregate = useAggregateMode()
     const window = renderedWindow.bars
     const firstTouched = touched?.length ? Math.min(...touched) : null
-    // Incremental when only the newest rendered bar(s) changed; else re-render.
-    const tailStart = window.length > 1 ? window[window.length - 2].time : window[0]?.time
-    const incremental = !statusChanged && firstTouched !== null && tailStart !== undefined && firstTouched >= tailStart
+    // Incremental (per-point, historical updates) when the touched suffix of
+    // the rendered window is short (newest bars, or a sparse interior
+    // correction within the live replace depth); else re-render.
+    const touchedFrom = firstTouched === null ? -1 : lowerBoundByTime(window, firstTouched)
+    const incremental = !statusChanged && firstTouched !== null && window.length > 0 && firstTouched >= window[0].time &&
+        window.length - touchedFrom <= Math.max(2, LIVE_REPLACE_DEPTH)
     forEachRenderer(renderer => {
         if (!ids.has(renderer.output.pluginId)) return
         // A dirty renderer is filled from the current window by syncPluginSeries
@@ -1486,6 +2096,11 @@ let visualOptionsPending = false
 let renderedWindow = { start: 0, bars: [] }
 let renderedMode = null
 let renderedPreviousBar = null
+// Times of rendered candles whose sparse correction (patchInteriorBars) was
+// applied to the rendered snapshot while painting was suspended/deferred. The
+// snapshot identities then already match the canonical bars, so setBars must
+// repaint these explicitly unless it rebuilds the whole price series anyway.
+const pendingCandleTimes = new Set()
 
 function visualWorkSuspended() {
     return pageAway || document.hidden
@@ -1548,6 +2163,18 @@ new ResizeObserver(() => {
     if (!visualWorkSuspended()) layoutPaneLabels()
 }).observe(chartEl)
 
+// While #wrap overflows, vertical swipes over the plot must scroll it, not pan
+// the price. LWC reads vertTouchDrag live on touchmove and shares it with the
+// price axis, so decide per gesture: axis drags keep scaling, and content that
+// grows without resizing the chart (book panel) is still seen.
+chartEl.addEventListener("touchstart", event => {
+    if (event.touches.length !== 1) return
+    const wrap = chartEl.parentElement
+    const onPlot = event.touches[0].clientX < chartEl.getBoundingClientRect().left + chartEl.clientLeft + chart.timeScale().width()
+    const vertTouchDrag = !(onPlot && wrap.scrollHeight > wrap.clientHeight + 1)
+    if (chart.options().handleScroll.vertTouchDrag !== vertTouchDrag) chart.applyOptions({ handleScroll: { vertTouchDrag } })
+}, { capture: true, passive: true })
+
 function releaseProgrammaticRangeChange() {
     if (rangeReleaseFrame !== null) cancelAnimationFrame(rangeReleaseFrame)
     rangeReleaseFrame = requestAnimationFrame(() => {
@@ -1590,21 +2217,45 @@ function reanchorRange(previous, next, range) {
     return { from, to: from + (range.to - range.from) }
 }
 
+// Every window change resubmits every series, so the current window is kept
+// while it still covers the viewport:
+//  - size: nominal for narrow views. A view over half of nominal gets 2.5 more
+//    buffers, room to pan about half a screen each way; very wide views get one
+//    buffer per side.
+//  - floor: one buffer under the roomy size, or nominal for narrow views, or the
+//    whole cache when that is shorter, so a short first page is replaced once
+//    older history lands.
+//  - guard: half a buffer beyond each visible edge. Real cache edges need none
+//    (overscroll there is whitespace, not missing bars).
+//  - ceiling: one buffer over size, rising with the span to three buffers for
+//    very wide views. A whole cache already submitted for a wide view may stay up
+//    to two buffers over nominal: trimming its ends costs more than keeping it.
+// A roomy window stays roomy until the view falls below a third of nominal, so
+// zoom jitter cannot alternate between the two sizes. A roomy replacement is the
+// whole cache when it would leave out no more than two buffers in total.
 function selectRenderWindow(range) {
     const count = page.bars.length
-    const width = range ? Math.max(1, range.to - range.from + 1) : historyPageSize()
-    const size = Math.min(count, Math.max(CONFIG.RENDER_WINDOW_SIZE, Math.ceil(width) + 2 * CONFIG.RENDER_WINDOW_BUFFER))
-    const previousStart = renderedWindow.bars.length ? barIndexByTime(page.bars, renderedWindow.bars[0].time) : -1
-    const margin = CONFIG.RENDER_WINDOW_BUFFER / 2
-    const previousSize = renderedWindow.bars.length
-    if (range && previousStart >= 0 && previousSize >= size && previousSize <= size + CONFIG.RENDER_WINDOW_BUFFER &&
-        range.from >= previousStart + (previousStart > 0 ? margin : 0) &&
-        range.to <= previousStart + previousSize - 1 - (previousStart + previousSize < count ? margin : 0)) {
-        return { start: previousStart, end: previousStart + previousSize }
+    const nominal = CONFIG.RENDER_WINDOW_SIZE
+    const buffer = CONFIG.RENDER_WINDOW_BUFFER
+    const width = Math.ceil(range ? Math.max(1, range.to - range.from + 1) : historyPageSize())
+    const start = renderedWindow.bars.length ? barIndexByTime(page.bars, renderedWindow.bars[0].time) : -1
+    const end = start < 0 ? start : Math.min(count, start + renderedWindow.bars.length)
+    const kept = end - start
+    const roomyFloor = Math.min(count, nominal + 1.5 * buffer)
+    const roomy = !!range && width > nominal / (start >= 0 && kept >= roomyFloor ? 3 : 2)
+    const size = Math.min(count, Math.max(roomy ? nominal + 2.5 * buffer : nominal, width + 2 * buffer))
+    if (range && start >= 0) {
+        const guard = buffer / 2
+        const covered = (start === 0 || range.from >= start + guard) && (end === count || range.to <= end - 1 - guard)
+        const floor = roomy ? roomyFloor : Math.min(count, nominal)
+        const wholeLimit = renderedWindow.expanded && start === 0 && renderedWindow.bars.length === count ? nominal + 2 * buffer : 0
+        const ceiling = Math.max(size + buffer, width + 5 * buffer, wholeLimit)
+        if (covered && kept >= floor && kept <= ceiling) return { start, end }
     }
+    if (roomy && count <= size + 2 * buffer) return { start: 0, end: count }
     const center = range ? (range.from + range.to) / 2 : count - size / 2
-    const start = Math.max(0, Math.min(count - size, Math.floor(center - size / 2)))
-    return { start, end: start + size }
+    const next = Math.max(0, Math.min(count - size, Math.floor(center - size / 2)))
+    return { start: next, end: next + size }
 }
 
 function refreshRenderWindow(range) {
@@ -1648,6 +2299,43 @@ function resetViewport() {
 }
 
 let programmaticRangeChange = false
+// Last observed visible logical range (programmatic or native) plus the
+// timeScale width/barSpacing at that moment, when LWC exposes them. The
+// left-edge trigger pages older history only on real leftward motion: a pan
+// (both edges move left) or a zoom out (span grows at an unchanged width).
+// A passive reflow (resize, price-scale width settle, hidden->visible layout)
+// changes the width at a constant barSpacing and never pages. An unfilled
+// viewport (from < 0) pages once per oldest bar, so identical replays of a
+// short page never repeat the request while each landed page re-checks.
+let observedRange = null
+let unfilledPagedFor = null
+function viewportMetrics() {
+    const ts = chart.timeScale()
+    const width = typeof ts.width === 'function' ? ts.width() : null
+    const barSpacing = typeof ts.options === 'function' ? ts.options()?.barSpacing : null
+    return {
+        width: Number.isFinite(width) ? width : null,
+        barSpacing: Number.isFinite(barSpacing) ? barSpacing : null,
+    }
+}
+function observeRange(r) {
+    return r ? { from: r.from, to: r.to, ...viewportMetrics() } : null
+}
+function wantsOlderPage(r, previous) {
+    if (r.from > CONFIG.EDGE_TRIGGER) return false
+    if (r.width === 0) return false                          // hidden: no layout yet
+    const eps = 1e-6
+    const reflow = previous !== null && r.width !== null && previous.width !== null &&
+        Math.abs(r.width - previous.width) > 0.5 &&
+        !(r.barSpacing !== null && previous.barSpacing !== null && r.barSpacing < previous.barSpacing - eps)
+    const movedLeft = previous !== null && !reflow && r.from < previous.from - eps &&
+        (r.to < previous.to - eps || r.to - r.from > previous.to - previous.from + eps)
+    if (movedLeft) return true
+    // Fallback only for a genuinely unfilled viewport (short page): a full
+    // page reflowing a hair past its first bar is not a request for history.
+    const unfilled = r.from < 0 && page.bars.length < r.to - r.from
+    return unfilled && unfilledPagedFor !== page.oldestTime
+}
 let lastBeforeFetchAt = 0
 let lastAfterFetchAt = 0
 let ws = null
@@ -1683,7 +2371,7 @@ function setText(element, key, value) {
 }
 
 function updateQualityReadout(bar = hoveredBar()) {
-    const badge = qualityDisplay(bar, useAggregateMode(), Date.now(), hoveredFlowTime === null || bar === page.bars.at(-1), { exchange: exchangeSel.value, market: marketSel.value })
+    const badge = qualityDisplay(bar, useAggregateMode(), Date.now(), hoveredFlowTime === null || bar === page.bars.at(-1), { exchange: exchangeSel.value, market: marketSel.value }, displayTimes)
     setText(qualityStateEl, "textContent", badge.label)
     setText(qualityStateEl, "title", badge.tooltip)
     setText(qualityStateEl.dataset, "state", ['Quality ·', 'Quality unknown', 'Source ·', 'Source unknown'].includes(badge.label) ? 'quiet' : 'attention')
@@ -1704,6 +2392,7 @@ const SOURCE_TIMEOUT_MS = 8000
 let sourceTimer = null
 let sourceController = null
 let sourceGeneration = 0
+let sourceEvidence = null // last rendered sourceStatusDisplay arguments
 function renderSourceStatus(display) {
     setText(sourceStateEl, "textContent", display.label)
     setText(sourceStateEl, "title", display.tooltip)
@@ -1715,18 +2404,22 @@ async function pollSourceStatus() {
     const scope = { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value }
     const controller = sourceController = new AbortController()
     const timeout = setTimeout(() => controller.abort(), SOURCE_TIMEOUT_MS)
-    let display
+    let evidence, display
     try {
         const response = await fetch("/health", { cache: "no-store", signal: controller.signal })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        display = sourceStatusDisplay(await response.json(), scope, Date.now())
+        evidence = [await response.json(), scope, Date.now(), null]
+        display = sourceStatusDisplay(...evidence, displayTimes)
     } catch (error) {
-        display = sourceStatusDisplay(null, scope, Date.now(), error?.name === "AbortError" ? "timeout" : error?.message ?? error)
+        evidence = [null, scope, Date.now(), error?.name === "AbortError" ? "timeout" : error?.message ?? error]
+        display = sourceStatusDisplay(...evidence, displayTimes)
     } finally {
         clearTimeout(timeout)
         if (sourceController === controller) sourceController = null
     }
-    if (generation === sourceGeneration) renderSourceStatus(display)
+    if (generation !== sourceGeneration) return
+    sourceEvidence = evidence
+    renderSourceStatus(display)
 }
 function stopSourceStatus() {
     sourceGeneration++
@@ -1737,37 +2430,44 @@ function stopSourceStatus() {
 }
 function restartSourceStatus() {
     stopSourceStatus()
+    sourceEvidence = null
     renderSourceStatus({ label: "Source checking…", state: "attention", tooltip: "Selected source ingestion state (from /health); not yet observed." })
     if (pageAway) return
     pollSourceStatus()
     sourceTimer = setInterval(() => { if (!pageAway && !document.hidden) pollSourceStatus() }, SOURCE_POLL_MS)
 }
 
+// The Price pane reads out only channels declared for it: its lines are drawn.
+function isPriceReadout(output) { return output.kind === "readout" || output.readoutOnly }
+
 // Per-pane readout of the hovered (or latest) bar for the pane's active
 // outputs, from descriptor readout channels. Faulted outputs say so instead
 // of showing stale or zero values.
-function paneSummaryText(pane, bar) {
+function paneSummaryParts(pane, bar) {
     const parts = []
-    for (const output of pane.outputs) {
+    const outputs = pane.id === "price" ? pane.outputs.filter(isPriceReadout) : pane.outputs
+    for (const output of outputs) {
         const plugin = registry.plugins.find(p => p.id === output.pluginId)
         if (!plugin || !pluginEnabled(plugin) || output.kind === "segmented_lines") continue
         const fault = pluginFault(plugin)
         if (fault) { parts.push(`${output.label} unavailable (${fault.state})`); continue }
         parts.push(readoutText(output, bar ? storeValue(bar, output.key, useAggregateMode()) : undefined))
     }
-    const text = parts.join(" · ")
     const quote = SOURCE_INSTRUMENTS[sourceKey(exchangeSel.value, marketSel.value, symbolSel.value)]?.quote_asset
-    if (!text || !quote || !pane.outputs.some(output => ["cvd", "flow"].includes(output.pluginId))) return text
-    const unit = useAggregateMode() ? "nominal USD/USDT/USDC quote · no FX conversion" : `${quote} quote turnover`
-    return `${text} · ${unit}`
+    if (!parts.join(" · ") || !quote || !outputs.some(output => ["cvd", "flow"].includes(output.pluginId))) return parts
+    parts.push(useAggregateMode() ? "nominal USD/USDT/USDC quote · no FX conversion" : `${quote} quote turnover`)
+    return parts
 }
+function paneSummaryText(pane, bar) { return paneSummaryParts(pane, bar).join(" · ") }
 
 function updateFlowReadout() {
     startQualityTimer()
     const bar = hoveredBar()
     for (const el of paneSummaryEls) {
         const pane = registry.panes.find(p => p.id === el.dataset.paneSummary)
-        if (pane) setText(el, "textContent", paneSummaryText(pane, bar))
+        if (!pane) continue
+        setText(el, "textContent", paneSummaryText(pane, bar))
+        if (pane.id === "price") updatePriceReadout(paneSummaryParts(pane, bar))
     }
     updateQualityReadout(bar)
 }
@@ -1840,6 +2540,7 @@ function scheduleSegmentedRefresh() {
 }
 
 function refreshModeData(keepRange = null) {
+    cancelChartPick()
     // Indicator health is per mode (source/aggregate): relabel on mode change.
     renderPluginControls()
     noteDataChanged("meta")   // data basis bumps only if scope/mode/cache actually changed
@@ -1869,13 +2570,163 @@ function updateDocumentTitle() {
     document.title = `${symbolSel.value} ${arrow} ${lastClose.toFixed(2)} · ${tfSel.value} · live`
 }
 
+// Applied price grouping per enabled order-book plugin, read from its saved
+// params through the descriptor (never from the open, unsaved params form).
+// Tick options are those the descriptor ties to the exchange tick size; a
+// selected one overrides a numeric group width.
+function appliedBookGrouping() {
+    const grouping = new Map()
+    for (const record of localRecords.values()) {
+        if (!record.enabled || !isBookRecord(record)) continue
+        const specs = record.descriptor.params ?? [], requires = record.descriptor.context?.book_requires ?? {}
+        const value = spec => record.params?.[spec.key] ?? spec.default
+        const tick = specs.find(spec => spec.type === "choice" && requires[spec.key]?.[value(spec)]?.includes("tick_size"))
+        if (tick) {
+            const option = String(value(tick)), n = /^(\d+)(?:[_ ]ticks?)?$/.exec(option)?.[1]
+            grouping.set(record.id, n ? `${n} exchange tick${n === "1" ? "" : "s"}` : option.replaceAll("_", " "))
+            continue
+        }
+        const width = specs.find(spec => (spec.type === "float" || spec.type === "int") && /group/i.test(`${spec.key} ${spec.label ?? ""}`))
+        const n = width ? Number(value(width)) : NaN
+        if (Number.isFinite(n)) grouping.set(record.id, n > 0 ? `${n} (manual width)` : "Exact prices")
+    }
+    return grouping
+}
+
+// Bar time (Unix s) behind the pane readouts when it is not the latest bar.
+function historicalReadoutTime() {
+    const bar = hoveredBar()
+    return bar && (bar !== page.bars.at(-1) || !page.reachedEnd) ? bar.time : null
+}
+
+function captureScreenshot(now = new Date()) {
+    const exchange = exchangeSel.value, readoutTime = historicalReadoutTime()
+    return composeScreenshot({
+        canvas: chart.takeScreenshot(), priceAxisWidth: chart.priceScale("right").width(),
+        readoutLabel: readoutTime === null ? null : displayTimes.barTime(readoutTime), timeZone: displayZone, chartEl, bookEl: bookPanelEl, labelsEl: paneLabels,
+        symbol: symbolSel.value, exchange: exchange.charAt(0).toUpperCase() + exchange.slice(1),
+        market: marketLabel(exchange, marketSel.value), timeframe: tfSel.value,
+        aggregate: useAggregateMode(), now, grouping: appliedBookGrouping(),
+    })
+}
+
 function downloadChartScreenshot() {
-    const canvas = chart.takeScreenshot()
+    const now = new Date()
+    const canvas = captureScreenshot(now)
+    // Over-limit canvases encode to "data:," without throwing.
+    const url = canvas.toDataURL("image/png")
+    if (!url.startsWith("data:image/png;base64,")) throw new Error("PNG encoding failed")
     const link = document.createElement("a")
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
-    link.href = canvas.toDataURL("image/png")
+    const stamp = now.toISOString().replace(/[:.]/g, "-")
+    link.href = url
     link.download = `cvd-${exchangeSel.value}-${marketSel.value}-${symbolSel.value}-${tfSel.value}-${stamp}.png`
     link.click()
+}
+
+// Must be called directly from the click: Safari only accepts a clipboard
+// write started in the user gesture, so the PNG is passed as a promise.
+// Rejects with a user-facing message.
+async function copyChartScreenshot() {
+    const clipboard = globalThis.navigator?.clipboard
+    if (typeof clipboard?.write !== "function" || typeof globalThis.ClipboardItem !== "function")
+        throw new Error(globalThis.isSecureContext === false
+            ? "Copying images needs HTTPS or localhost. Download the PNG instead."
+            : "This browser cannot copy images. Download the PNG instead.")
+    let encodeFailed = false
+    try {
+        const canvas = captureScreenshot()
+        const png = new Promise((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("PNG encoding failed")), "image/png"))
+        png.catch(() => { encodeFailed = true })
+        await clipboard.write([new ClipboardItem({ "image/png": png })])
+    } catch (error) {
+        console.warn("screenshot copy failed", error)
+        throw new Error(!encodeFailed && error?.name === "NotAllowedError"
+            ? "The browser denied clipboard access. Download the PNG instead."
+            : "The screenshot could not be copied. Download the PNG instead.")
+    }
+}
+
+// Screenshot options: a disclosure of two plain buttons (native Tab order),
+// plus its own notice. Never writes the page/source status badges.
+function setupScreenshotControls() {
+    const items = [screenshotCopy, screenshotDownload]
+    let open = false, attempt = 0, noticeTimer = null
+
+    function notify(kind, text = "", canDownload = false) {
+        clearTimeout(noticeTimer)
+        if (kind) screenshotNoticeEl.dataset.kind = kind
+        else delete screenshotNoticeEl.dataset.kind
+        screenshotSuccessEl.textContent = kind === "success" ? text : ""
+        screenshotErrorEl.textContent = kind === "error" ? text : ""
+        screenshotFallback.hidden = !canDownload
+        screenshotDismiss.hidden = kind !== "error"
+        // Errors stay until dismissed or the next screenshot action.
+        if (kind === "success") noticeTimer = setTimeout(() => notify(null), 4000)
+    }
+    function position() {
+        const vv = window.visualViewport
+        const view = vv ? { x: vv.offsetLeft, y: vv.offsetTop, width: vv.width, height: vv.height }
+            : { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight }
+        if (!view.width || !view.height) return
+        const p = placeIndicatorMenu(screenshotBtn.getBoundingClientRect(), view, window.innerHeight, 190, 110)
+        Object.assign(screenshotMenuEl.style, {
+            width: `${p.width}px`, maxHeight: `${p.maxHeight}px`, left: `${p.left}px`,
+            top: p.up ? "auto" : `${p.top}px`, bottom: p.up ? `${p.bottomPx}px` : "auto",
+        })
+    }
+    function setOpen(next, focusToggle = false) {
+        if (open !== next) {
+            open = next
+            screenshotMenuEl.hidden = !open
+            screenshotToggle.setAttribute("aria-expanded", String(open))
+            screenshotToggle.classList.toggle("active", open)
+            if (open) position()
+        }
+        if (focusToggle) screenshotToggle.focus()
+    }
+    function download() {
+        attempt++ // a still-pending copy no longer reports
+        notify(null)
+        try { downloadChartScreenshot() } catch (error) {
+            console.warn("screenshot download failed", error)
+            notify("error", "The screenshot could not be created. Please try again.")
+        }
+    }
+    function copy() {
+        const id = ++attempt
+        notify(null)
+        copyChartScreenshot().then(
+            () => { if (id === attempt) notify("success", "Screenshot copied to clipboard") },
+            error => { if (id === attempt) notify("error", error.message, true) })
+    }
+
+    screenshotBtn.onclick = () => { setOpen(false); download() }
+    screenshotToggle.onclick = () => setOpen(!open)
+    screenshotCopy.onclick = () => { copy(); setOpen(false, true) }
+    screenshotDownload.onclick = () => { download(); setOpen(false, true) }
+    screenshotFallback.onclick = () => { download(); screenshotToggle.focus() }
+    screenshotDismiss.onclick = () => { notify(null); screenshotToggle.focus() }
+
+    const inside = node => screenshotMenuEl.contains(node) || screenshotToggle.contains(node)
+    function handleArrows(event) {
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+        event.preventDefault()
+        setOpen(true)
+        const i = items.indexOf(event.target), down = event.key === "ArrowDown"
+        items[i < 0 ? (down ? 0 : items.length - 1) : (i + (down ? 1 : -1) + items.length) % items.length].focus()
+    }
+    const closeOnLeave = event => { if (open && event.relatedTarget && !inside(event.relatedTarget)) setOpen(false) }
+    for (const el of [screenshotToggle, screenshotMenuEl]) {
+        el.addEventListener("keydown", handleArrows)
+        el.addEventListener("focusout", closeOnLeave)
+    }
+    document.addEventListener("keydown", event => { if (open && event.key === "Escape") { event.preventDefault(); setOpen(false, true) } })
+    document.addEventListener("pointerdown", event => { if (open && !inside(event.target)) setOpen(false) }, true)
+    const reposition = () => { if (open) position() }
+    window.addEventListener("resize", reposition)
+    window.visualViewport?.addEventListener("resize", reposition)
+    window.visualViewport?.addEventListener("scroll", reposition)
+    document.addEventListener("scroll", reposition, true) // includes toolbar scroll
 }
 
 function setBars(bars, keepRange = null, dataKind = null) {
@@ -1893,6 +2744,7 @@ function setBars(bars, keepRange = null, dataKind = null) {
         queueChartRender(keepRange)
         return
     }
+    if (layoutPending) registryFromRecords()
     // Dataset reset (reload/source/timeframe; deferred to first visible paint
     // when hidden): clear the old dataset's native crosshair BEFORE its data is
     // removed. UI semantics, not a crash guard: on 5.3 without this clear the
@@ -1915,14 +2767,20 @@ function setBars(bars, keepRange = null, dataKind = null) {
     const mode = `${useAggregateMode()}:${tfSel.value}:${pluginLayoutGeneration}`
     const needsData = initialViewportPending || mode !== renderedMode || previousBar !== renderedPreviousBar ||
         visibleBars.length !== renderedWindow.bars.length || visibleBars.some((bar, index) => bar !== renderedWindow.bars[index])
-    renderedWindow = { start: next.start, bars: visibleBars }
+    // Marks a whole cache submitted above the narrow-view ceiling, as opposed to
+    // a default window that live bars grew; see selectRenderWindow.
+    const expanded = visibleBars.length === page.bars.length && visibleBars.length > CONFIG.RENDER_WINDOW_SIZE + CONFIG.RENDER_WINDOW_BUFFER
+    renderedWindow = { start: next.start, bars: visibleBars, expanded }
     renderedMode = mode
     labelTf = tfSel.value
     renderedPreviousBar = previousBar
+    if (needsData) pendingCandleTimes.clear()
+    else if (pendingCandleTimes.size) flushPendingCandles()
     if (needsData) {
         priceSeries.setData(pricePointsForBars(visibleBars, previousBar))
         clearScheduledSegmentedRefresh()
         syncPluginSeries(visibleBars, true, datasetReset)
+        indicatorMenu?.refreshNotes()
     }
     const timelineChanged = syncTimeline(page.bars)
     if (visualOptionsPending) {
@@ -1941,6 +2799,7 @@ function setBars(bars, keepRange = null, dataKind = null) {
         initialViewportPending = false
         resetViewport()
     }
+    if (keepRange || datasetReset) observedRange = observeRange(chart.timeScale().getVisibleLogicalRange())
     releaseProgrammaticRangeChange()
     syncPaneLayout()
 }
@@ -1958,15 +2817,35 @@ async function fetchHistory(limit, before = null, after = null) {
     u.searchParams.set("market", requestedMarket)
     u.searchParams.set("tf", tfSel.value)
     u.searchParams.set("limit", limit)
-    // Legacy USDT spot omits series for older servers; new spot is explicit.
-    if (requestedMarket !== "spot") u.searchParams.set("series", sourceSeries(requestedMarket))
+    u.searchParams.set("series", sourceSeries(requestedMarket))
     if (before != null) u.searchParams.set("before", before)
     if (after != null) u.searchParams.set("after", after)
-    const r = await fetch(u, { signal })
-    if (!r.ok) throw new Error(`History HTTP ${r.status}`)
-    const data = await r.json()
+    // Per-request controller: aborted by a source reset (historyController)
+    // or by the timeout, which bounds headers AND body. A timeout is a real
+    // error (reported, never swallowed as a stale AbortError).
+    const request = new AbortController()
+    const forward = () => request.abort()
+    if (signal.aborted) request.abort()
+    else signal.addEventListener("abort", forward, { once: true })
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; request.abort() }, CONFIG.HISTORY_TIMEOUT_MS)
+    let data
+    try {
+        const r = await untilAborted(fetch(u, { signal: request.signal }), request.signal)
+        if (!r.ok) throw new Error(`History HTTP ${r.status}`)
+        data = await untilAborted(r.json(), request.signal)
+    } catch (error) {
+        if (timedOut && !signal.aborted) throw new Error(`History request timed out after ${CONFIG.HISTORY_TIMEOUT_MS} ms`)
+        throw error
+    } finally {
+        clearTimeout(timer)
+        signal.removeEventListener("abort", forward)
+    }
     if (signal.aborted || generation !== historyGeneration) throw new DOMException("Stale history", "AbortError")
     assertSourceSeries(data, requestedMarket, requestedExchange, requestedSymbol)
+    // Throws on corrupt evidence before any epoch, validity or row admission.
+    // This freshly parsed JSON is ours alone, so its bars are reused, not copied.
+    data = decodeHistoryQuality(data, { owned: true })
     absorbHistoryValidity(data)
     if (data.foreign_epoch) {
         // Rejected whole BEFORE any merge: rows, exhaustion flags and cursors
@@ -1975,9 +2854,20 @@ async function fetchHistory(limit, before = null, after = null) {
         error.foreignEpoch = true
         throw error
     }
-    // Server-computed `indicators` blocks (legacy backend, removed in lane E)
-    // are deliberately ignored: only browser WASM outputs are displayed.
     return data
+}
+
+// Settles with `promise`, or rejects with AbortError once `signal` aborts
+// (covers fetch implementations or bodies that ignore the signal).
+function untilAborted(promise, signal) {
+    if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"))
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"))
+        signal.addEventListener("abort", onAbort, { once: true })
+        promise.then(
+            value => { signal.removeEventListener("abort", onAbort); resolve(value) },
+            error => { signal.removeEventListener("abort", onAbort); reject(error) })
+    })
 }
 
 // ---- Canonical validity (producer -> browser boundary) ----
@@ -2017,9 +2907,9 @@ function adoptConnectionEpoch(payload, generation) {
     if (payload.epoch === producerEpoch) { epochGeneration = generation; return }
     if (producerEpoch == null || epochGeneration !== generation) { producerEpoch = payload.epoch; epochGeneration = generation }
 }
-// Authority epoch of an observation, or undefined when it is foreign.
+// Authority epoch of an observation, or undefined when it is foreign or missing.
 function frameEpoch(payload) {
-    if (!Number.isSafeInteger(payload?.epoch)) return producerEpoch
+    if (!Number.isSafeInteger(payload?.epoch)) return undefined
     if (producerEpoch == null) producerEpoch = payload.epoch
     return payload.epoch === producerEpoch ? producerEpoch : undefined
 }
@@ -2116,7 +3006,7 @@ function applyRealtimeInvalidation(payload) {
     // Foreign-epoch invalidation is rejected: it records nothing and never
     // deletes a current row (a rejected observation cannot mutate).
     if (epoch === undefined) return
-    if (!acceptInvalid(t, payload.rev ?? 0, epoch)) return
+    if (!acceptInvalid(t, payload.rev, epoch)) return
     removeCacheTimes([t])
 }
 // Withdraw a plugin's values on a window the coordinator refused.
@@ -2190,7 +3080,168 @@ function mergeHistoryBars(bars) {
 function setMergedBars(bars, keepRange = null) {
     const previous = page.bars
     keepRange = reanchorRange(previous, bars, keepRange)
-    if (bars === previous && !initialViewportPending) return
+    if (bars === previous && !initialViewportPending) { boundCache(keepRange); return }
+    const patched = !initialViewportPending && applyInteriorPrefix(previous, bars)
+    applyMergedBars(bars, keepRange, previous)
+    if (patched) updateFlowReadout()
+    boundCache(keepRange)
+}
+
+// Interior (non-newest) bars of the merged array at the SAME index and time
+// as the current cache (no inserted/removed bucket, same newest time) are
+// patched in place by patchInteriorBars: no setBars, no chart setData. Any
+// structural difference leaves everything untouched for the full path. The
+// newest bar keeps its tail contract (applyMergedBars).
+function applyInteriorPrefix(previous, bars) {
+    if (!previous.length || bars.length < previous.length || bars[previous.length - 1]?.time !== previous.at(-1).time) return false
+    const patches = []
+    for (let index = 0; index < previous.length - 1; index++) {
+        const old = previous[index], next = bars[index]
+        if (old === next) continue
+        if (!old || !next || old.time !== next.time) return false
+        patches.push({ index, bar: next })
+    }
+    if (!patches.length) return false
+    patchInteriorBars(patches)
+    return true
+}
+
+// Canonical fields that are compute/chart inputs only in Agg mode (source
+// mode reads the source columns; a mode toggle re-sends the full cache).
+const AGGREGATE_ONLY_FIELDS = new Set(["apo", "aph", "apl", "apc", "ac", "ad", "abvb", "asvb", "agb", "ags"])
+// Newest bars a live plugin session can still Replace in place: its window is
+// context + 1 + SDK LIVE_REPLACE_SLACK (64); context 0 is the lower bound.
+// Older corrections take the history-basis fallback (full History recompute).
+const LIVE_REPLACE_DEPTH = 65
+const changedInputKeys = (old, next) => [...new Set([...Object.keys(old), ...Object.keys(next)])]
+    .filter(key => key !== "quality" && !equalBarData(old[key], next[key]))
+// Shared classification for same-time corrections (interior and newest): a
+// change is a compute/chart input only if it touches a non-quality field read
+// in the current mode. Anything else (quality set/changed/null/removed,
+// aggregate-only fields with Agg off) is display-only canonical state.
+const inputChanged = (old, next, aggregate = useAggregateMode()) =>
+    changedInputKeys(old, next).some(key => aggregate || !AGGREGATE_ONLY_FIELDS.has(key))
+
+// Sparse same-time correction of existing non-newest canonical bars
+// (`patches`: [{index, bar}], bar.time === page.bars[index].time). The
+// canonical and rendered arrays are patched in place; only changed candles
+// (and their successor, whose colour follows the previous close) are updated
+// on the chart. Changes relevant to the current mode (`quality` never is;
+// aggregate-only fields only with Agg on) first withdraw derived values from
+// the earliest changed bucket on (Rust invalidate policy), then reach WASM
+// as a sparse tail demand from that index under the same history basis
+// (non-live: History recompute; live: in-window Replace, output from the
+// earliest touched bar on, i.e. cumulative downstream). Irrelevant changes
+// are canonical-only: no demand, no recompute.
+function repaintRenderedCandles(indices) {
+    const bars = renderedWindow.bars
+    const lastTime = bars.at(-1)?.time
+    for (const i of [...indices].sort((x, y) => x - y)) {
+        const bar = bars[i]
+        if (!bar) continue
+        const point = pricePointForBar(bar, i > 0 ? bars[i - 1] : renderedPreviousBar)
+        priceSeries.update(point, point.time < lastTime)
+    }
+}
+
+function flushPendingCandles() {
+    const indices = new Set()
+    for (const time of pendingCandleTimes) {
+        const i = barIndexByTime(renderedWindow.bars, time)
+        if (i >= 0) indices.add(i)
+    }
+    pendingCandleTimes.clear()
+    repaintRenderedCandles(indices)
+}
+
+function patchInteriorBars(patches) {
+    if (!patches.length) return
+    const aggregate = useAggregateMode()
+    const relevant = patches.filter(({ index, bar }) => inputChanged(page.bars[index], bar, aggregate))
+    const relevantIndices = new Set(relevant.map(p => p.index))
+    invalidateLocalAt(relevant.map(p => p.bar.time))
+    const suspended = visualWorkSuspended() || chartNeedsRender
+    const repaint = new Set()
+    for (const { index, bar } of patches) {
+        const old = page.bars[index]
+        page.bars[index] = bar
+        const rendered = index - renderedWindow.start
+        if (renderedWindow.bars[rendered] === old) {
+            renderedWindow.bars[rendered] = bar
+            if (relevantIndices.has(index)) { repaint.add(rendered); repaint.add(rendered + 1) }
+        }
+        if (renderedPreviousBar === old) {
+            renderedPreviousBar = bar
+            // The first rendered candle's colour follows this close.
+            if (relevantIndices.has(index)) repaint.add(0)
+        }
+    }
+    if (!relevant.length) return
+    if (suspended) {
+        for (const i of repaint) {
+            const time = renderedWindow.bars[i]?.time
+            if (time !== undefined) pendingCandleTimes.add(time)
+        }
+        queueChartRender()
+    } else repaintRenderedCandles(repaint)
+    const from = Math.min(...relevant.map(p => p.index))
+    noteDataChanged(page.bars.length - from <= LIVE_REPLACE_DEPTH ? "patch" : "history", from)
+    const ids = new Set()
+    forEachRenderer(renderer => ids.add(renderer.output.pluginId))
+    if (ids.size) refreshPluginOutputs(ids, false, [page.bars[from].time])
+    updateFlowReadout()
+}
+
+function maxWarmupContext() {
+    let need = 0
+    for (const record of localRecords.values()) {
+        const bars = Number(record?.enabled && !heldBars.has(record.id) ? record.descriptor?.context?.bars : 0)
+        if (Number.isFinite(bars) && bars > need) need = Math.ceil(bars)
+    }
+    for (const [id, c] of localCoverage) if (localRecords.get(id)?.enabled && Number.isFinite(c.needBefore)) need = Math.max(need, Math.ceil(c.needBefore))
+    return need
+}
+
+// Enabled bar (non-book) plugins compute from canonical requested origins
+// (localRequestedFrom, user older pages); window-origin-sensitive results are
+// only stable for the same origin, so those origins are never advanced.
+const hasOriginDependentPlugins = () => [...localRecords.values()].some(barRuns)
+
+// Long sessions: drop the oldest cached side once over the cap. Never while
+// an older/warm-up page is being merged, never inside the viewport, its render
+// buffer, the edge trigger or declared warm-up context. With origin-dependent
+// plugins only bars older than every requested origin's full context go
+// (origins untouched; retained warm-up stays a promotable warm-up page);
+// without them the cache start simply becomes the requested origin, so no
+// retained bar is ever unreachable. Timestamps reanchor the viewport.
+function boundCache(keepRange = null) {
+    const count = page.bars.length
+    if (count <= CONFIG.CACHE_MAX_BARS || initialViewportPending || page.loadingOlder) return
+    const range = keepRange ?? currentChartRange()
+    if (!range || !Number.isFinite(range.from) || !Number.isFinite(range.to)) return
+    const context = maxWarmupContext()
+    const margin = context + CONFIG.RENDER_WINDOW_BUFFER + CONFIG.EDGE_TRIGGER
+    let cut = Math.min(count - (CONFIG.CACHE_MAX_BARS - CONFIG.CACHE_TRIM_BARS), Math.floor(range.from) - margin)
+    const dependent = hasOriginDependentPlugins()
+    if (dependent) {
+        const origins = [localRequestedFrom ?? page.bars[0].time, ...localOlderPages.map(p => p.from)]
+        cut = Math.min(cut, lowerBoundByTime(page.bars, Math.min(...origins)) - context)
+    }
+    if (cut <= 0) return
+    const bars = page.bars.slice(cut)
+    const start = bars[0].time
+    if (dependent) {
+        localWarmupPages = localWarmupPages.filter(p => p.to >= start).map(p => p.from < start ? { from: start, to: p.to } : p)
+    } else {
+        localRequestedFrom = start
+        localOlderPages = []
+        localWarmupPages = []
+    }
+    page.reachedStart = false
+    setBars(bars, { from: range.from - cut, to: range.to - cut })
+}
+
+function applyMergedBars(bars, keepRange, previous) {
     if (initialViewportPending || !previous.length || bars.length < previous.length ||
         previous.some((bar, index) => index < previous.length - 1 && bar !== bars[index]) ||
         bars[previous.length - 1]?.time !== previous.at(-1).time) {
@@ -2221,22 +3272,22 @@ function applyHistoryPage(data, keepRange = null, confirmedBars = data.bars || [
 }
 
 function applyRealtimePayload(payload) {
-    if (payload?.action === "invalidate") { assertSourceSeries(payload, marketSel.value); applyRealtimeInvalidation(payload); return }
+    if (payload?.action === "invalidate") { assertRealtimeFrame(payload, marketSel.value); applyRealtimeInvalidation(payload); return }
     applyRealtimeBase(payload)
 }
 
 function applyRealtimeBase(payload) {
-    assertSourceSeries(payload, marketSel.value)
+    assertRealtimeFrame(payload, marketSel.value)
     const b = payload?.bar
     if (!b?.time) return
     // A live base frame predating an accepted historical replacement of this
     // bar is stale: displaying it would detach the bar from its results.
-    if (baseSuperseded(b.time, payload?.rev)) return
+    if (baseSuperseded(b.time, payload.rev)) return
     // Validity: a frame older than an invalidation of this bucket is stale;
     // a newer one is the validated repair (re-inserted, History recomputed).
     const epoch = frameEpoch(payload)
     const wasPoisoned = invalidPoison.has(b.time)
-    if (!acceptValid(b.time, payload.rev ?? 0, epoch)) return
+    if (!acceptValid(b.time, payload.rev, epoch)) return
     if (wasPoisoned) {
         const lastTime = page.bars.at(-1)?.time
         if (lastTime != null && b.time < lastTime) {
@@ -2245,8 +3296,9 @@ function applyRealtimeBase(payload) {
             return
         }
         noteBaseRev(payload)
-        applyTailBars([b])
+        applyTailBars([b], null, true)
         noteDataChanged("history")
+        boundCache()
         return
     }
     noteBaseRev(payload)
@@ -2257,21 +3309,53 @@ function applyRealtimeBase(payload) {
     if (sameShown) return
     if (last && b.time < last.time) {
         const index = barIndexByTime(page.bars, b.time)
-        if (index >= 0 && !equalBarData(page.bars[index], b)) {
-            page.bars[index] = b
-            // In-place correction of an older canonical bar: a real data change.
-            setBars(page.bars, currentChartRange(), "history")
-        }
+        // Same-time correction of an older canonical bar: sparse patch.
+        if (index >= 0 && !equalBarData(page.bars[index], b)) patchInteriorBars([{ index, bar: b }])
+        else if (index < 0) insertLateRealtimeBar(b)
         return
     }
     applyTailBars([b])
     if (statusEl.textContent === "no stored history yet") statusEl.textContent = "live · history starting"
+    boundCache()
 }
 
-function applyTailBars(bars, keepRange = null) {
+// Late realtime bucket strictly inside the cached span (absent, not poisoned):
+// structural insert with History recompute. Bars at/before the cache start
+// were evicted (or never paged) and are never resurrected here. The viewport
+// stays on the same timestamps: logical indices at/after the insertion shift.
+function insertLateRealtimeBar(b) {
+    const first = page.bars[0]?.time
+    if (first == null || !(b.time > first)) return
+    const at = lowerBoundByTime(page.bars, b.time)
+    const range = currentChartRange()
+    const keep = range && Number.isFinite(range.from) && Number.isFinite(range.to)
+        ? { from: range.from >= at ? range.from + 1 : range.from, to: range.to >= at ? range.to + 1 : range.to }
+        : range
+    setBars(mergeHistoryBars([b]), keep, "history")
+}
+
+// Same-time replacement of the newest bar with no input change for the
+// current mode: canonical, rendered window, hover and quality readouts only.
+// No data change, no invalidation, no demand, no price or history reset.
+function replaceNewestDisplayOnly(b) {
+    const old = page.bars.at(-1)
+    page.bars[page.bars.length - 1] = b
+    const last = renderedWindow.bars.length - 1
+    if (last >= 0 && renderedWindow.bars[last] === old) renderedWindow.bars[last] = b
+    if (renderedPreviousBar === old) renderedPreviousBar = b
+    updateFlowReadout()
+}
+
+// `force`: an invalidation repair is always a data change (never display-only).
+function applyTailBars(bars, keepRange = null, force = false) {
+    const newest = page.bars.at(-1)
+    if (!force && bars.length === 1 && newest && newest.time === bars[0].time && !inputChanged(newest, bars[0])) {
+        replaceNewestDisplayOnly(bars[0])
+        return
+    }
     const suspended = visualWorkSuspended() || chartNeedsRender
     const paintsTail = renderedWindow.start + renderedWindow.bars.length === page.bars.length
-    invalidateLocalAt(bars.filter(b => page.bars.at(-1)?.time === b.time).map(b => b.time))
+    invalidateLocalAt(bars.filter(b => newest?.time === b.time && (force || inputChanged(newest, b))).map(b => b.time))
     for (const b of bars) {
         if (page.bars.at(-1)?.time === b.time) page.bars[page.bars.length - 1] = b
         else page.bars.push(b)
@@ -2353,6 +3437,18 @@ function retryOlderSoon(forWarmup) {
     olderRetryTimer = setTimeout(() => { olderRetryTimer = null; if (forWarmup) warmupPrepending = true; loadMoreBefore() }, CONFIG.FETCH_COOLDOWN + 50)
 }
 
+// Delayed user paging (pan rejected by cooldown): one pending page at most,
+// cancelled when the view leaves the edge or the dataset reloads.
+let userOlderTimer = null
+function cancelUserOlder() { clearTimeout(userOlderTimer); userOlderTimer = null }
+function deferUserOlder(wait) {
+    if (userOlderTimer) return
+    userOlderTimer = setTimeout(() => {
+        userOlderTimer = null
+        if (observedRange && observedRange.from <= CONFIG.EDGE_TRIGGER) loadMoreBefore()
+    }, wait + 50)
+}
+
 async function loadMoreBefore() {
     const forWarmup = warmupPrepending
     warmupPrepending = false
@@ -2375,8 +3471,8 @@ async function loadMoreBefore() {
         const newBars = older.filter(b => b.time < page.oldestTime)
         const merged = [...newBars, ...page.bars]
         // A user-driven older page extends the canonical requested range; a
-        // warm-up page only supplies context (old server basis: context rows
-        // are not part of the requested page).
+        // warm-up page only supplies context (context rows are not part of the
+        // requested page).
         if (newBars.length) (forWarmup ? localWarmupPages : localOlderPages).push({ from: newBars[0].time, to: newBars.at(-1).time })
 
         // setMergedBars reanchors the current range by timestamp (no pre-shift)
@@ -2413,12 +3509,23 @@ async function loadMoreAfter() {
 }
 
 chart.timeScale().subscribeVisibleLogicalRangeChange(r => {
+    const previousRange = observedRange
+    if (r) observedRange = observeRange(r)
     if (programmaticRangeChange) return
     if (!r || !page.bars.length) return
     refreshRenderWindow(r)
     promoteExposedWarmup(r.from)
 
-    if (r.from <= CONFIG.EDGE_TRIGGER) loadMoreBefore()
+    if (r.from > CONFIG.EDGE_TRIGGER) cancelUserOlder()   // left the edge
+    if (wantsOlderPage(observedRange, previousRange)) {
+        const oldest = page.oldestTime
+        // A pan rejected only by the fetch cooldown stays pending: a stationary
+        // replay after cooldown no longer counts as movement.
+        const wait = CONFIG.FETCH_COOLDOWN - (Date.now() - lastBeforeFetchAt)
+        if (wait > 0 && !page.loadingOlder && !page.reachedStart && page.oldestTime) deferUserOlder(wait)
+        loadMoreBefore()
+        if (r.from < 0 && page.loadingOlder) unfilledPagedFor = oldest
+    }
 
     const maxIndex = page.bars.length - 1
     const rightIndex = Math.min(r.to, maxIndex)
@@ -2437,6 +3544,10 @@ chart.subscribeCrosshairMove(param => {
 
 function stopRealtimeSocket() {
     wsGeneration += 1
+    if (wsReleaseTimers) {
+        wsReleaseTimers()
+        wsReleaseTimers = null
+    }
     if (pingTimer) {
         clearInterval(pingTimer)
         pingTimer = null
@@ -2447,6 +3558,8 @@ function stopRealtimeSocket() {
         socket.close()
     }
 }
+
+let wsReleaseTimers = null
 
 async function catchUpHistory(generation, buffered) {
     let after = page.confirmedTime == null ? null : page.confirmedTime - 1
@@ -2499,7 +3612,7 @@ function connectWs() {
     url.searchParams.set("symbol", requestedSymbol)
     url.searchParams.set("market", requestedMarket)
     url.searchParams.set("tf", tfSel.value)
-    if (requestedMarket !== "spot") url.searchParams.set("series", sourceSeries(requestedMarket))
+    url.searchParams.set("series", sourceSeries(requestedMarket))
 
     const generation = ++wsGeneration
     // Live fences are per connection; results already stored stay valid.
@@ -2507,10 +3620,27 @@ function connectWs() {
     const socket = new WebSocket(url)
     ws = socket
     let syncing = true
+    // One reconciler per connection: the foreign-epoch retry, the periodic
+    // timer and onopen never run catch-up concurrently.
+    let reconciling = false
     const buffered = new Map()
     let historySyncTimer = null
+    let resyncTimer = null
+    let livenessTimer = null
+    let connectTimer = null
+    let lastFrameAt = null
+    const releaseTimers = () => {
+        clearInterval(historySyncTimer)
+        clearTimeout(resyncTimer)
+        clearInterval(livenessTimer)
+        clearTimeout(connectTimer)
+        historySyncTimer = resyncTimer = livenessTimer = connectTimer = null
+    }
+    wsReleaseTimers = releaseTimers
 
     const syncHistory = async () => {
+        if (reconciling || generation !== wsGeneration) return
+        reconciling = true
         syncing = true
         try {
             if (!await catchUpHistory(generation, buffered)) return
@@ -2527,54 +3657,25 @@ function connectWs() {
             // tied to this connection instead of recycling the socket.
             if (error?.foreignEpoch) {
                 statusEl.textContent = "resyncing"
-                setTimeout(() => { if (generation === wsGeneration && syncing) syncHistory() }, 1000)
+                clearTimeout(resyncTimer)
+                resyncTimer = setTimeout(() => {
+                    resyncTimer = null
+                    if (generation === wsGeneration && syncing) syncHistory()
+                }, 1000)
                 return
             }
             reportHistoryError(error)
             socket.close()
+        } finally {
+            reconciling = false
         }
     }
 
-    socket.onopen = async () => {
-        if (generation !== wsGeneration) return
-        statusEl.textContent = "syncing"
-        if (pingTimer) clearInterval(pingTimer)
-        pingTimer = setInterval(() => {
-            if (ws?.readyState === WebSocket.OPEN) ws.send("ping")
-        }, 15000)
-        await syncHistory()
-        if (generation !== wsGeneration || syncing) return
-        historySyncTimer = setInterval(() => {
-            if (!syncing) syncHistory()
-        }, CONFIG.LIVE_RECONCILE_MS)
-    }
-
-    socket.onmessage = ev => {
-        if (generation !== wsGeneration) return
-        try {
-            const payload = JSON.parse(ev.data)
-            // Legacy server indicator frames are ignored (browser computes).
-            if (typeof payload?.type === "string" && payload.type.startsWith("indicator")) return
-            assertSourceSeries(payload, requestedMarket, requestedExchange, requestedSymbol)
-            const frameTime = payload?.action === "invalidate" ? payload.invalid_time : payload?.bar?.time
-            if (!frameTime) return
-            adoptConnectionEpoch(payload, generation)
-            if (syncing) {
-                // Keep the newest revision per bucket (an older frame never displaces it).
-                const held = buffered.get(frameTime)
-                if (!held || (payload.rev ?? 0) >= (held.rev ?? 0)) buffered.set(frameTime, payload)
-                if (buffered.size > 10000) socket.close()
-            } else applyRealtimePayload(payload)
-        } catch (error) {
-            console.warn("invalid realtime message", error)
-            socket.close()
-        }
-    }
-
-    socket.onclose = () => {
-        if (historySyncTimer) clearInterval(historySyncTimer)
+    const handleClose = () => {
+        releaseTimers()
         if (generation !== wsGeneration) return
         wsGeneration += 1
+        wsReleaseTimers = null
         const reconnectGeneration = wsGeneration
         statusEl.textContent = "reconnecting"
         if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
@@ -2583,9 +3684,96 @@ function connectWs() {
             if (reconnectGeneration === wsGeneration && !updatesSuspended) connectWs()
         }, 3000)
     }
+
+    // Half-open socket: no frame (heartbeat or data) within the stale window.
+    // Reconnect now instead of waiting for the close handshake/TCP timeout of
+    // a dead peer. The window runs from onopen, then from the latest frame.
+    const checkLiveness = () => {
+        if (generation !== wsGeneration) return
+        if (Date.now() - lastFrameAt <= CONFIG.WS_HEARTBEAT_STALE_MS) return
+        console.warn("realtime socket silent; reconnecting")
+        try { socket.close() } catch { /* already closing */ }
+        handleClose()
+    }
+
+    connectTimer = setTimeout(() => {
+        connectTimer = null
+        if (generation !== wsGeneration) return
+        console.warn("realtime socket did not open; reconnecting")
+        try { socket.close() } catch { /* already closing */ }
+        handleClose()
+    }, CONFIG.WS_CONNECT_TIMEOUT_MS)
+
+    socket.onopen = async () => {
+        clearTimeout(connectTimer)
+        connectTimer = null
+        if (generation !== wsGeneration) return
+        statusEl.textContent = "syncing"
+        if (pingTimer) clearInterval(pingTimer)
+        pingTimer = setInterval(() => {
+            if (ws?.readyState === WebSocket.OPEN) ws.send("ping")
+        }, 15000)
+        // Installed per connection regardless of how the first catch-up ends
+        // (a foreign-epoch retry still gets periodic reconciliation).
+        historySyncTimer = setInterval(() => {
+            if (generation === wsGeneration && !syncing && !reconciling) syncHistory()
+        }, CONFIG.LIVE_RECONCILE_MS)
+        lastFrameAt = Date.now()
+        livenessTimer = setInterval(checkLiveness, CONFIG.WS_LIVENESS_CHECK_MS)
+        await syncHistory()
+    }
+
+    socket.onmessage = ev => {
+        if (generation !== wsGeneration) return
+        lastFrameAt = Date.now()
+        try {
+            const payload = JSON.parse(ev.data)
+            // Server liveness heartbeat: not a source frame.
+            if (payload?.type === "heartbeat") return
+            assertRealtimeFrame(payload, requestedMarket, requestedExchange, requestedSymbol)
+            const frameTime = payload?.action === "invalidate" ? payload.invalid_time : payload?.bar?.time
+            if (!frameTime) return
+            adoptConnectionEpoch(payload, generation)
+            if (syncing) {
+                // Keep the newest revision per bucket (an older frame never displaces it).
+                const held = buffered.get(frameTime)
+                if (!held || payload.rev >= held.rev) buffered.set(frameTime, payload)
+                if (buffered.size > 10000) socket.close()
+            } else applyRealtimePayload(payload)
+        } catch (error) {
+            console.warn("invalid realtime message", error)
+            socket.close()
+        }
+    }
+
+    socket.onclose = handleClose
+}
+
+let initialRetryTimer = null
+// First page of a source/timeframe. A failure under the current generation
+// retries with capped backoff; any reload (new generation) cancels it.
+async function loadInitialFor(generation, attempt) {
+    try {
+        await loadInitial()
+        if (generation === historyGeneration) {
+            modeConnectionsReady = true
+            ensureModeConnections()
+        }
+    } catch (error) {
+        if (generation !== historyGeneration) return
+        reportHistoryError(error)
+        const delay = Math.min(CONFIG.INITIAL_RETRY_MS * 2 ** attempt, CONFIG.INITIAL_RETRY_MAX_MS)
+        statusEl.textContent = "history error · retrying"
+        clearTimeout(initialRetryTimer)
+        initialRetryTimer = setTimeout(() => {
+            initialRetryTimer = null
+            if (generation === historyGeneration) loadInitialFor(generation, attempt + 1)
+        }, delay)
+    }
 }
 
 async function reload() {
+    cancelChartPick()
     // A hover belongs to the old source/timeframe, not the new dataset. This
     // state reset is safe while hidden; the visual crosshair clears on paint.
     hoveredFlowTime = null
@@ -2597,6 +3785,16 @@ async function reload() {
     historyController.abort()
     historyController = new AbortController()
     const generation = ++historyGeneration
+    clearTimeout(initialRetryTimer)
+    initialRetryTimer = null
+    // Paging/warm-up continuations and plugin coverage belong to the old
+    // market; the new one warms up from its own reported coverage.
+    cancelUserOlder()
+    clearTimeout(olderRetryTimer); olderRetryTimer = null
+    clearTimeout(warmupTimer); warmupTimer = null
+    clearTimeout(warmupFlushTimer); warmupFlushTimer = null
+    warmupPrepending = false
+    localCoverage.clear()
     stopRealtimeSocket()
     restartSourceStatus()
     syncBookPanel()
@@ -2604,24 +3802,21 @@ async function reload() {
     pendingChartRange = null
     initialViewportPending = false
     page.bars = []
-    timelineTimes = []
+    // timelineTimes is NOT reset here: setBars([]) must see the old grid to
+    // clear the backbone (an empty new source would otherwise keep it).
     page.oldestTime = null
     page.newestTime = null
     page.confirmedTime = null
     page.loadingOlder = false
     page.loadingNewer = false
     setBars([])
+    // Paging-trigger state belongs to the old dataset; a new symbol can share
+    // the same oldestTime, so clear it after setBars([]) re-observes.
+    observedRange = null
+    unfilledPagedFor = null
     lastAfterFetchAt = 0
     lastBeforeFetchAt = 0
-    try {
-        await loadInitial()
-        if (generation === historyGeneration) {
-            modeConnectionsReady = true
-            ensureModeConnections()
-        }
-    } catch (error) {
-        if (generation === historyGeneration) reportHistoryError(error)
-    }
+    await loadInitialFor(generation, 0)
 }
 
 async function resumeUpdates() {
@@ -2652,7 +3847,7 @@ tfSel.onchange = () => persistAndReload()
 aggToggle.onchange = () => {
     refreshModeData()
 }
-screenshotBtn.onclick = () => downloadChartScreenshot()
+setupScreenshotControls()
 
 // Local plugin Workers follow page visibility: hidden -> cancel in-flight
 // calls and issue none (Safari suspends Workers while the deadline timer keeps
@@ -2696,6 +3891,7 @@ window.addEventListener("pageshow", () => {
 
 window.addEventListener("pagehide", () => {
     pageAway = true
+    cancelChartPick()
     syncLocalComputeLifecycle()
     stopSourceStatus()
     clearInterval(qualityTimer)
@@ -2704,14 +3900,21 @@ window.addEventListener("pagehide", () => {
     cancelVisualWork()
 })
 
-async function init() {
+async function configure() {
     const prefs = loadPrefs()
     await loadMeta()
     applyPrefs(prefs)
     if (!prefs) updateOptionsForExchange()
-    await loadIndicators()
     prefsHydrated = true
     savePrefs()
+}
+
+// Market data needs only metadata + preferences. Indicators load in parallel
+// and may be slow, fail or never finish without delaying it.
+async function init() {
+    const configured = configure()
+    loadIndicators(configured).catch(error => console.warn("local plugin startup failed", error))
+    await configured
     reload()
 }
 

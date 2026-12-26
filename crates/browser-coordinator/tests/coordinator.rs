@@ -303,3 +303,19 @@ fn ffi_accepts_optional_invalid_times_and_rejects_malformed() {
     assert_eq!(ffi::dispatch(&mut c, &cmd(json!(["x"]))).unwrap_err().code, "invalid_input");
     assert_eq!(ffi::dispatch(&mut c, &cmd(json!(7))).unwrap_err().code, "invalid_input");
 }
+
+#[test]
+fn live_internal_insertion_is_an_explicit_reinit_not_unchanged() {
+    let mut c = Coordinator::new();
+    let ctx = 3;
+    let mut cache = bars(200);
+    c.plan_live("a", "k", &scope(), ctx, &cache).unwrap();
+    c.commit("a", true);
+    // A missing canonical bucket appears INSIDE the session window (backfill).
+    let at = cache.iter().position(|b| b["time"] == 180 * 60).unwrap();
+    cache.insert(at, bar(180 * 60 - 30, 1.5));
+    let p = c.plan_live("a", "k", &scope(), ctx, &cache).unwrap();
+    assert_eq!((p.op, p.reason), (OP_LIVE_INIT, "rewrite"), "insertion cannot be expressed as append/replace");
+    c.commit("a", true);
+    assert_eq!(c.plan_live("a", "k", &scope(), ctx, &cache).unwrap().reason, "unchanged");
+}

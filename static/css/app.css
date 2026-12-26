@@ -31,11 +31,11 @@ body {
         radial-gradient(circle at 80% 0%, #14303a, transparent 40%),
         var(--bg);
     color: var(--text);
-    font-family: "Space Grotesk", "SF Pro Display", "Segoe UI", sans-serif;
+    font-family: system-ui, -apple-system, "SF Pro Display", "Segoe UI", sans-serif;
 }
 
 .bar {
-    padding: 10px 12px;
+    padding: max(10px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 10px max(12px, env(safe-area-inset-left, 0px));
     display: flex;
     gap: 12px;
     align-items: center;
@@ -68,7 +68,7 @@ label {
     overflow: auto; /* Only this area scrolls if even the minimum cannot fit. */
     overscroll-behavior: contain;
     gap: 8px;
-    padding: 8px 8px 12px;
+    padding: 8px max(8px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px));
 }
 
 #chart {
@@ -87,6 +87,7 @@ label {
     position: absolute;
     inset: 10px 12px auto 12px;
     display: grid;
+    grid-template-columns: minmax(0, 1fr); /* Long labels must not widen the track. */
     gap: 0;
     pointer-events: none;
     z-index: 10;
@@ -124,13 +125,18 @@ label {
 }
 
 .plugin-pane-label select {
+    min-width: 0;
+    max-width: 30vw;
     padding: 2px 7px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 600;
+    text-overflow: ellipsis;
 }
 
+/* Takes what the capped title and select leave, so the first reading stays visible. */
 .pane-summary {
+    flex: 1;
     overflow: hidden;
     color: var(--muted);
     font-weight: 500;
@@ -208,6 +214,28 @@ input[type="password"] {
     background: color-mix(in srgb, var(--accent-2) 16%, var(--panel));
 }
 
+/* Split Screenshot button: main action plus an options arrow. */
+.split-btn { display: inline-flex; align-items: stretch; }
+.split-btn .toolbar-btn:first-child { border-radius: 999px 0 0 999px; }
+.split-btn .toolbar-btn:last-child { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; margin-left: -1px; padding: 4px 8px 4px 7px; border-radius: 0 999px 999px 0; }
+.split-btn .toolbar-btn:hover { background: color-mix(in srgb, var(--text) 8%, var(--panel)); }
+.split-btn .toolbar-btn.active { background: color-mix(in srgb, var(--accent-2) 16%, var(--panel)); }
+.split-btn .toolbar-btn:focus-visible, .screenshot-notice .toolbar-btn:focus-visible { position: relative; z-index: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
+.split-caret { width: 6px; height: 6px; margin-top: -3px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+/* Fixed overlay outside .bar; placed from the split button's rect in JS. */
+.screenshot-menu { position: fixed; z-index: 20; display: flex; flex-direction: column; gap: 2px; padding: 5px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); }
+.screenshot-menu[hidden] { display: none; }
+.screenshot-menu button { flex: 0 0 auto; min-height: 34px; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.screenshot-menu button:hover { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.screenshot-menu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (pointer: coarse) { .screenshot-menu button { min-height: 44px; } .split-btn .toolbar-btn:last-child { min-width: 36px; } }
+.screenshot-notice { position: fixed; z-index: 30; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: max-content; max-width: min(520px, calc(100vw - 24px)); font-size: 13px; pointer-events: none; }
+.screenshot-notice[data-kind] { padding: 8px 12px; border: 1px solid #27ae60; border-radius: 10px; background: var(--bg); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); pointer-events: auto; }
+.screenshot-notice[data-kind="error"] { border-color: #eb5757; }
+.screenshot-notice span { min-width: 0; overflow-wrap: anywhere; }
+.screenshot-notice span:empty { position: absolute; }
+.screenshot-notice [hidden] { display: none; }
+
 .plugin-controls { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .plugin-controls:empty, #plugin-state:empty { display: none; }
 .plugin-menu-trigger { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -248,10 +276,27 @@ input[type="password"] {
 .plugin-menu-row:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
 .plugin-menu-row input { accent-color: var(--accent); margin: 0; }
 .plugin-menu-name { overflow-wrap: anywhere; }
-.plugin-menu-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.plugin-menu-meta { max-width: 160px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .plugin-menu-row[data-state="unavailable"] { cursor: default; opacity: 0.7; }
 .plugin-menu-empty { margin: 0; padding: 8px; font-size: 12px; color: var(--muted); }
-.pane-title { white-space: nowrap; }
+.pane-title { max-width: 30vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Clear of the price axis; the chart below keeps the pointer. */
+.price-pane-label { display: inline-flex; align-items: center; gap: 7px; max-width: calc(100% - 70px); }
+.price-pane-label .pane-title { flex: none; }
+.price-pane-label .pane-summary { text-transform: none; }
+.price-pane-label .pane-summary:empty { display: none; }
+.price-scale-toggle { flex: none; position: relative; width: 24px; height: 24px; margin: -4px -6px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; line-height: 1; cursor: pointer; pointer-events: auto; }
+.price-scale-toggle::before { content: "\2195"; }
+.price-scale-toggle:hover { color: var(--text); }
+.price-scale-toggle:focus-visible { outline: 2px solid var(--accent); }
+.price-scale-panel { position: fixed; inset: auto; margin: 0; box-sizing: border-box; max-width: calc(100vw - 16px); padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); font-size: 12px; }
+.price-scale-panel:popover-open { display: flex; align-items: center; gap: 8px; }
+@media (pointer: coarse) { .price-scale-toggle::after { content: ""; position: absolute; inset: -10px; } .price-scale-panel select { height: 44px; font-size: 16px; } }
+.price-readout-toggle { flex: none; position: relative; width: 24px; height: 24px; margin: -4px -6px -4px 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; line-height: 1; cursor: pointer; pointer-events: auto; }
+.price-readout-toggle[hidden] { display: none; }
+.price-readout-toggle:focus-visible, .price-readout-panel:focus-visible { outline: 2px solid var(--accent); }
+@media (pointer: coarse) { .price-readout-toggle::after { content: ""; position: absolute; inset: -10px; } }
+.price-readout-panel { position: fixed; inset: var(--readout-y, 8px) auto auto var(--readout-x, 8px); margin: 0; box-sizing: border-box; width: max-content; max-width: min(420px, calc(100vw - var(--readout-x, 8px) - 8px)); max-height: min(50vh, calc(100vh - var(--readout-y, 8px) - 8px)); overflow: auto; overscroll-behavior: contain; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); font-weight: 500; line-height: 1.5; letter-spacing: 0; text-transform: none; overflow-wrap: anywhere; pointer-events: auto; user-select: text; }
 
 /* Local WASM plugin packages (import/params/remove) */
 
@@ -265,6 +310,17 @@ input[type="password"] {
 .plugin-menu-params[hidden] { display: none; }
 .plugin-param { display: inline-flex; gap: 4px; align-items: center; }
 .plugin-param input[type=number] { width: 6em; }
+.plugin-param-chart { flex: 1 1 100%; flex-wrap: wrap; min-width: 0; }
+.plugin-param-title { flex-basis: 100%; overflow-wrap: anywhere; }
+.plugin-param-part { display: inline-flex; flex: 0 1 auto; gap: 4px; align-items: center; min-width: 0; max-width: 100%; }
+.plugin-param-part > span { overflow-wrap: anywhere; }
+.plugin-param .plugin-param-part input[type=number] { width: 9em; min-width: 0; font-size: 12px; }
+.plugin-param-part input[type=color] { flex: none; width: 32px; height: 20px; padding: 1px; border: 1px solid var(--border); border-radius: 4px; background: transparent; cursor: pointer; }
+.plugin-param-part input:focus-visible { outline: 2px solid var(--accent); }
+.plugin-param-note { flex-basis: 100%; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.plugin-param-note[data-invalid="true"] { color: #eb5757; }
+.plugin-param-note[hidden] { display: none; }
+@media (pointer: coarse) { .plugin-param-pick { min-width: 44px; min-height: 32px; } .plugin-param-part input[type=color] { width: 44px; height: 32px; } }
 .plugin-param-error { color: #eb5757; flex-basis: 100%; }
 .plugin-menu-footer { border-top: 1px solid var(--border); padding: 6px 8px 2px; display: flex; flex-direction: column; gap: 4px; }
 .plugin-import-input { display: none; }
@@ -300,3 +356,122 @@ input[type="password"] {
 .book-ask { text-align: left; background: linear-gradient(to right, rgba(235, 87, 87, 0.35) var(--w), transparent var(--w)); }
 .book-spread { text-align: center; padding: 2px 0; border-block: 1px solid var(--border, #2a2f3a); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .book-note { opacity: 0.65; margin-top: 4px; overflow-wrap: anywhere; font-size: 11px; }
+
+/* Small screens: two toolbar rows (instrument + timeframe, then indicators,
+   screenshot and statuses). Everything else folds into the More popover; on
+   wide screens the same controls sit in the toolbar. */
+.bar-more { display: contents; color: inherit; }
+.tz-field { display: inline-flex; align-items: center; gap: 8px; }
+.bar-icon { display: none; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+.bar-more-btn, .bar-details, .book-toggle { display: none; }
+.bar-more:popover-open {
+    position: fixed;
+    inset: calc(54px + env(safe-area-inset-top, 0px)) max(8px, env(safe-area-inset-right, 0px)) auto auto;
+    display: grid;
+    gap: 8px;
+    width: min(340px, calc(100vw - 16px));
+    max-height: calc(100vh - 70px);
+    max-height: calc(100dvh - 70px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    margin: 0;
+    padding: 10px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg);
+    color: var(--text);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.bar-more:popover-open .toggle-pill { min-height: 44px; padding: 0 12px; border-radius: 10px; font-size: 14px; }
+.bar-more:popover-open .tz-field { justify-content: space-between; }
+.bar-more:popover-open .tz-field select { min-width: 120px; height: 44px; font-size: 16px; }
+.bar-more:popover-open .bar-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; margin: 0; padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px; }
+.bar-details dt { color: var(--muted); }
+.bar-details dd { margin: 0; overflow-wrap: anywhere; }
+.bar-details dd[data-state="attention"] { color: #d78a36; }
+.bar-details small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; white-space: pre-line; }
+
+@media (max-width: 899.98px), (max-width: 960px) and (max-height: 500px) {
+    .bar {
+        gap: 4px;
+        padding: max(4px, env(safe-area-inset-top, 0px)) max(8px, env(safe-area-inset-right, 0px)) 4px max(8px, env(safe-area-inset-left, 0px));
+        max-height: min(50%, max(54px, calc(100% - var(--chart-min-height) - var(--chart-wrap-padding))));
+    }
+    /* Labels stay the controls' accessible names. */
+    .bar > label, .bar .btn-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    /* 16px keeps iOS from zooming the page when a select gets focus. */
+    .bar > select { height: 44px; min-width: 0; padding: 0 8px; font-size: 16px; text-overflow: ellipsis; }
+    .bar .toolbar-btn { min-height: 44px; font-size: 13px; }
+    .bar .bar-icon { display: block; }
+    .bar .plugin-menu-trigger { padding: 4px 12px; }
+    .bar .split-btn .toolbar-btn:first-child { display: inline-grid; place-items: center; min-width: 44px; padding: 0 8px 0 12px; }
+    .bar .split-btn .toolbar-btn:last-child { min-width: 40px; }
+    .bar > .pill, .bar > .quality-badge { padding: 3px 7px; font-size: 11px; }
+
+    @supports selector(:popover-open) {
+        .bar-more:not(:popover-open) { display: none; }
+        /* Shown in the More panel instead; anything needing attention stays here. */
+        #page-source, #source-series, #quality-state[data-state="quiet"] { display: none; }
+        .bar .bar-more-btn { display: inline-grid; place-items: center; flex: 0 0 44px; padding: 0; border-radius: 10px; }
+        .bar .bar-more-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+        /* Aggregation changes what the chart means: keep it noticeable when folded. */
+        .bar:has(#toggle-agg:checked) .bar-more-btn { border-color: var(--accent-2); background: color-mix(in srgb, var(--accent-2) 16%, var(--panel)); }
+    }
+
+    /* Collapsing is visual only: the panel stays active and its feed runs. The
+       toggle overlays the panel's top-right corner, so it costs no height. */
+    #wrap:has(> .book-panel:not([hidden])) > .book-toggle { display: grid; }
+    .book-toggle { place-items: center; flex: 0 0 auto; align-self: flex-end; position: relative; z-index: 1; width: 44px; height: 44px; margin-bottom: -52px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--text); cursor: pointer; }
+    .book-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .book-toggle[aria-expanded="false"] .split-caret { margin-top: 3px; transform: rotate(225deg); }
+    .book-head, .book-title { padding-right: 40px; }
+    .book-panel[data-collapsed] { justify-content: center; height: auto; min-height: 44px; padding: 0 8px; }
+    .book-panel[data-collapsed] > .book-head { margin: 0; }
+    .book-panel[data-collapsed] > .book-plugin { display: none; }
+}
+
+/* Phones: the market takes the rest of the first row, so the second row
+   always starts at Indicators. */
+@media (max-width: 599.98px) {
+    #market { flex: 1 1 calc(100% - 270px); min-width: 40px; }
+}
+
+/* Landscape phones: the book sits beside the chart and collapses to a rail. */
+@media (min-width: 560px) and (max-width: 960px) and (max-height: 500px) {
+    :root { --chart-min-height: 220px; }
+    #wrap:has(> .book-panel:not([hidden])) { flex-direction: row; }
+    .book-panel { align-self: stretch; width: 240px; height: auto; }
+    .book-toggle { order: 1; align-self: flex-start; margin: 0 0 0 -52px; }
+    .book-toggle .split-caret { margin: 0 3px 0 0; transform: rotate(-45deg); }
+    .book-toggle[aria-expanded="false"] .split-caret { margin: 0 0 0 3px; transform: rotate(135deg); }
+    .book-panel[data-collapsed] { width: 44px; padding: 0; }
+    .book-panel[data-collapsed] > .book-head { display: none; }
+    /* The rail has no status text; a feed that is not live tints the arrow. */
+    #wrap:has(> .book-panel[data-collapsed] > .book-head:not([data-state="live"])) > .book-toggle { color: var(--accent-2); }
+}
+
+/* chart-pick-hint: a small prompt, not an overlay. Only Cancel takes the
+   pointer, so the chart below still pans, zooms and receives the pick. */
+.chart-pick-hint {
+    position: absolute;
+    top: 38px;
+    left: 12px;
+    z-index: 11;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100% - 96px); /* Clear of the price axis. */
+    padding: 4px 4px 4px 12px;
+    border: 1px solid var(--accent);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
+    color: var(--text);
+    font-size: 13px;
+    pointer-events: none;
+}
+.chart-pick-hint > span { min-width: 0; overflow-wrap: anywhere; }
+.chart-pick-hint > button { flex: 0 0 auto; pointer-events: auto; }
+.chart-pick-hint > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (pointer: coarse) {
+    .chart-pick-hint > button { min-width: 44px; min-height: 44px; }
+}

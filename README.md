@@ -38,15 +38,38 @@ Your browser remembers imported indicators for this site. If you clear site
 data or switch browser, import them again. Updating the server does not update
 them: import a newer `.wasm` to replace one. No server restart is ever needed.
 
+## Take a screenshot
+
+**Screenshot** downloads a PNG of the current chart in one click, including the
+order book panel when it is shown. The arrow beside it opens **Copy to
+clipboard** and **Download PNG**.
+
+Copying needs HTTPS (or `localhost`) and a browser that can copy images; if it
+is unavailable or denied, the app says so and offers the download. Images are
+created in your browser and are not uploaded.
+
 ## Supported markets
 
 BTC and ETH on Binance spot (USDT/USDC), Binance perpetuals (USDT/USDC linear
 and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
 [instruments](docs/instruments.md).
 
+## Operations notes
+
+- **History:** `/history` pages come from PostgreSQL. For closed bars the
+  database's recomputed cross-source aggregates are authoritative; live
+  validity marks withdraw only bars whose inputs really differ, so paging
+  back in a long-running session does not return empty pages.
+- **Browser cache:** the chart keeps a soft cap of about 9,600 bars. Past it,
+  the oldest side outside the visible range is trimmed and re-fetched when
+  you scroll back.
+- **Long outages:** sources recover long gaps on their own. If one reports
+  `needs_backfill`, see [backfill](docs/backfill.md).
+
 ## For developers
 
 - Write your own indicator: see the
   [authoring guide](https://github.com/k0Iry/cvd-indicators/blob/master/docs/authoring.md)
   and the [plugin format reference](docs/plugin-wasm-v1.md).
+- `/history`, `/ws` and `/book` formats: [base-data wire](docs/frontend-plugins.md#base-data-wire).
 - License: Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

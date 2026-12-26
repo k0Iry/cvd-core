@@ -18,6 +18,8 @@ services:
     shm_size: "1gb"
 
   cvd:
+    # The image carries its own liveness HEALTHCHECK. Do not repeat it here: an
+    # older pinned image does not know `cvd livez` and would start a second server.
     # Prebuilt multi-arch (linux/amd64 + linux/arm64) image from CI. Pin with CVD_IMAGE=...:sha-<commit> if wanted.
     image: ${CVD_IMAGE:-ghcr.io/k0iry/cvd-core:latest}
     restart: unless-stopped

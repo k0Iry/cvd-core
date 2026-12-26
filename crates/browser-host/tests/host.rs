@@ -59,6 +59,74 @@ fn sample_flow() -> (PluginSession, WasmGlue<sample_indicator::SampleChannel>) {
     (s, g)
 }
 
+fn reject_descriptor(d: &Descriptor) -> cvd_browser_host::HostError {
+    let mut s = PluginSession::new();
+    s.accept_abi(1).unwrap();
+    let e = s.accept_descriptor(STATUS_OK, &serde_json::to_vec(d).unwrap()).unwrap_err();
+    assert_eq!(e.code, "bad_descriptor");
+    assert!(s.is_poisoned());
+    e
+}
+
+#[test]
+fn descriptor_limits_report_closed_reasons() {
+    let base = <sample_indicator::SampleChannel as Indicator>::descriptor();
+    let with = |n: usize, kind: OutputKind| {
+        let mut d = base.clone();
+        let mut o = d.outputs[0].clone();
+        o.kind = kind;
+        d.outputs = (0..n).map(|i| OutputSpec { key: format!("o{i}"), ..o.clone() }).collect();
+        d
+    };
+    let marker = || serde_json::from_value(serde_json::json!({"type": "marker", "shape": "circle"})).unwrap();
+    let band = |fill_opacity| OutputKind::Band { style: Default::default(), fill_opacity, color_param: None };
+    let segments = |layers| OutputKind::SegmentedLines { layers, tail_marker: false };
+    let wide = |w| {
+        let mut d = with(1, OutputKind::Line);
+        d.outputs[0].widths = vec![w];
+        d
+    };
+    let context = |bars| {
+        let mut d = base.clone();
+        d.context.bars = bars;
+        d
+    };
+    for (reason, ok, bad) in [
+        ("marker_outputs", with(MAX_MARKER_OUTPUTS, marker()), with(MAX_MARKER_OUTPUTS + 1, marker())),
+        ("output_count", with(64, OutputKind::Line), with(65, OutputKind::Line)),
+        ("segmented_layers", with(1, segments(32)), with(1, segments(33))),
+        ("line_width", wide(MAX_LINE_WIDTH), wide(MAX_LINE_WIDTH + 1)),
+        ("fill_opacity", with(1, band(MAX_FILL_OPACITY)), with(1, band(MAX_FILL_OPACITY + 1))),
+        (
+            "readout_precision",
+            with(1, OutputKind::Readout { precision: MAX_READOUT_PRECISION }),
+            with(1, OutputKind::Readout { precision: MAX_READOUT_PRECISION + 1 }),
+        ),
+        ("context_bars", context(MAX_CONTEXT_BARS), context(MAX_CONTEXT_BARS + 1)),
+    ] {
+        ok.validate().unwrap_or_else(|e| panic!("{reason}: {}", e.message));
+        assert_eq!(reject_descriptor(&bad).reason, Some(reason));
+    }
+}
+
+#[test]
+fn other_descriptor_failures_have_no_reason() {
+    let mut d = <sample_indicator::SampleChannel as Indicator>::descriptor();
+    d.id = "descriptor must declare at most 8 marker outputs".into();
+    let e = reject_descriptor(&d);
+    assert_eq!(e.reason, None);
+    assert!(serde_json::to_value(&e).unwrap().get("reason").is_none(), "wire shape unchanged without a reason");
+    // A plugin's own error document never supplies one.
+    let mut s = PluginSession::new();
+    s.accept_abi(1).unwrap();
+    let doc = serde_json::json!({
+        "code": "incompatible",
+        "message": "descriptor must declare at most 8 marker outputs",
+        "reason": "marker_outputs",
+    });
+    assert_eq!(s.accept_descriptor(STATUS_ERROR, &serde_json::to_vec(&doc).unwrap()).unwrap_err().reason, None);
+}
+
 fn bars(n: i64) -> Vec<InputBar> {
     (1..=n)
         .map(|i| InputBar {

@@ -1,0 +1,22 @@
+[package]
+name = "paint-load"
+version = "0.0.0-test"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Synthetic drawing load for renderer tests; the PAINT_CASE build variable selects the output mix."
+
+# Standalone: never a member of the root workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cvd-indicator-sdk = { path = "../../../../crates/indicator-sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1

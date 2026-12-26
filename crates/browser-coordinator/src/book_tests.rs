@@ -325,3 +325,207 @@ fn approve_reports_book_requirements() {
     let a = crate::approve(&d, &json!({"group":"5_ticks"}), false).unwrap();
     assert_eq!(a["params"]["group"], "5_ticks");
 }
+
+// ---------------------------------------------------------------- delta base
+
+fn done_for(c: &mut Coordinator, plugin: &str, token: &Value, error: Option<&str>) -> Value {
+    call(c, json!({"cmd":"book_done","plugin":plugin,"token":token,"error":error}))
+}
+/// The single planned action of a response.
+fn only(r: &Value) -> Value {
+    assert_eq!(r["actions"].as_array().map(Vec::len), Some(1), "{r}");
+    r["actions"][0].clone()
+}
+/// The key is omitted (not null) when there is no eligible base.
+fn assert_no_base(a: &Value, why: &str) {
+    assert!(a["token"].is_u64(), "{why}: {a}");
+    assert!(a.get("base_token").is_none(), "{why}: {a}");
+}
+/// Plugin with seq 10 accepted; returns its token.
+fn accepted_at_10(c: &mut Coordinator) -> Value {
+    let a = only(&frame(c, 1, 10, 1_000));
+    assert_no_base(&a, "first compute");
+    assert_eq!(done(c, &a["token"], None)["admit"], true);
+    a["token"].clone()
+}
+
+/// Frames skipped while busy never become a base: the next action names the
+/// accepted compute and targets the latest frame.
+#[test]
+fn base_token_is_last_accepted_across_busy_skips() {
+    let mut c = setup();
+    let mut base = accepted_at_10(&mut c);
+    let mut act = only(&frame(&mut c, 1, 11, 1_100));
+    for k in 0..5u64 {
+        assert_eq!(act["base_token"], base);
+        assert_eq!(frame(&mut c, 1, 12 + 3 * k, 1_200)["actions"], json!([]));
+        assert_eq!(frame(&mut c, 1, 13 + 3 * k, 1_200)["actions"], json!([]));
+        assert_eq!(frame(&mut c, 1, 14 + 3 * k, 1_200)["actions"], json!([]));
+        let r = done(&mut c, &act["token"], None);
+        assert_eq!(r["admit"], true);
+        base = act["token"].clone();
+        act = only(&r);
+        assert_eq!(act["seq"], 14 + 3 * k);
+    }
+    // A wrong-token completion changes neither the in-flight compute nor its base.
+    assert_eq!(done(&mut c, &base, Some("plugin_error"))["admit"], false);
+    assert_eq!(done(&mut c, &act["token"], None)["admit"], true);
+    assert_eq!(only(&frame(&mut c, 1, 99, 1_300))["base_token"], act["token"]);
+}
+
+/// Reload, withdrawal, source switch and new generation all require a full
+/// compute, after which bases resume.
+#[test]
+fn base_token_absent_after_reset_until_next_accept() {
+    for kind in ["reload", "params", "withdraw", "source", "generation"] {
+        let mut c = setup();
+        accepted_at_10(&mut c);
+        let mut generation = 1;
+        match kind {
+            "reload" => {
+                let r = call(&mut c, json!({"cmd":"book_loaded","plugin":"ob","load_key":"k1"}));
+                assert_eq!(r["actions"], json!([]), "latest frame already accepted");
+                assert_eq!(view(&mut c, 1_050)["seq"], 10, "display is unaffected by the lost base");
+            }
+            "params" => {
+                call(&mut c, json!({"cmd":"book_plugins","list":[{"id":"ob","load_key":"k2"}]}));
+                let r = call(&mut c, json!({"cmd":"book_loaded","plugin":"ob","load_key":"k2"}));
+                let a = only(&r);
+                assert_no_base(&a, "new identity");
+                assert_eq!(done(&mut c, &a["token"], Some("superseded"))["admit"], false);
+            }
+            "withdraw" => {
+                call(&mut c, json!({"cmd":"book_withdraw"}));
+            }
+            "source" => {
+                call(&mut c, json!({"cmd":"book_source","source":"binance/usdm/ETH"}));
+                call(&mut c, json!({"cmd":"book_source","source":"binance/usdm/BTC"}));
+            }
+            _ => generation = 2,
+        }
+        let a = only(&frame(&mut c, generation, 11, 1_100));
+        assert_no_base(&a, kind);
+        assert_eq!(done(&mut c, &a["token"], None)["admit"], true, "{kind}");
+        assert_eq!(only(&frame(&mut c, generation, 12, 1_200))["base_token"], a["token"], "{kind}");
+    }
+}
+
+/// Reload while a compute is in flight: the replacement Worker has no book.
+#[test]
+fn base_token_absent_when_reloaded_mid_compute() {
+    let mut c = setup();
+    accepted_at_10(&mut c);
+    let old = only(&frame(&mut c, 1, 11, 1_100));
+    let a = only(&call(&mut c, json!({"cmd":"book_loaded","plugin":"ob","load_key":"k1"})));
+    assert_no_base(&a, "replacement Worker");
+    assert_eq!(done(&mut c, &old["token"], None)["admit"], false);
+    assert_eq!(done(&mut c, &a["token"], None)["admit"], true);
+    assert_eq!(only(&frame(&mut c, 1, 12, 1_200))["base_token"], a["token"]);
+}
+
+/// Any error, and a superseded compute whose Worker state is unknown, drops
+/// the base; superseding keeps the earlier result displayed as before.
+#[test]
+fn base_token_absent_after_fault_or_supersede() {
+    for err in ["plugin_error", "invalid_input", "busy", "superseded", "worker_crashed"] {
+        let mut c = setup();
+        let first = accepted_at_10(&mut c);
+        let a = only(&frame(&mut c, 1, 11, 1_100));
+        assert_eq!(a["base_token"], first);
+        assert_eq!(frame(&mut c, 1, 12, 1_200)["actions"], json!([]));
+        let r = done(&mut c, &a["token"], Some(err));
+        let next = if err == "worker_crashed" {
+            assert_eq!(r["actions"], json!([]));
+            only(&call(&mut c, json!({"cmd":"book_loaded","plugin":"ob","load_key":"k1"})))
+        } else {
+            only(&r)
+        };
+        assert_no_base(&next, err);
+        if err == "superseded" {
+            assert_eq!(view(&mut c, 1_250)["token"], first, "earlier result stays displayed");
+        }
+        assert_eq!(done(&mut c, &next["token"], None)["admit"], true);
+        assert_eq!(only(&frame(&mut c, 1, 13, 1_300))["base_token"], next["token"], "{err}");
+    }
+}
+
+/// A fenced success may have advanced the Worker: neither it nor the older
+/// accepted result is a base afterwards.
+#[test]
+fn base_token_absent_after_stale_completion() {
+    for kind in ["withdraw", "generation"] {
+        let mut c = setup();
+        accepted_at_10(&mut c);
+        let a = only(&frame(&mut c, 1, 11, 1_100));
+        let generation = if kind == "withdraw" {
+            call(&mut c, json!({"cmd":"book_withdraw"}));
+            1
+        } else {
+            2
+        };
+        assert_eq!(frame(&mut c, generation, 12, 1_200)["actions"], json!([]));
+        let r = done(&mut c, &a["token"], None);
+        assert_eq!(r["admit"], false, "{kind}");
+        assert_no_base(&only(&r), kind);
+    }
+}
+
+/// Required metadata lost, both while idle and during a compute.
+#[test]
+fn base_token_absent_after_missing_required_metadata() {
+    const SRC: &str = "binance/usdm/BTC";
+    for busy in [false, true] {
+        let mut c = tick_setup();
+        let a = only(&mframe(&mut c, SRC, 10, 1_000, json!(["tick_size"])));
+        assert_eq!(done(&mut c, &a["token"], None)["admit"], true);
+        if busy {
+            let b = only(&mframe(&mut c, SRC, 11, 1_100, json!(["tick_size"])));
+            assert_eq!(b["base_token"], a["token"]);
+            assert_eq!(mframe(&mut c, SRC, 12, 1_200, json!([]))["actions"], json!([]));
+            let r = done(&mut c, &b["token"], None);
+            assert_eq!((r["admit"].clone(), r["actions"].clone()), (json!(false), json!([])));
+        } else {
+            assert_eq!(mframe(&mut c, SRC, 12, 1_200, json!([]))["actions"], json!([]));
+        }
+        let n = only(&mframe(&mut c, SRC, 13, 1_300, json!(["tick_size"])));
+        assert_no_base(&n, "metadata returned");
+        assert_eq!(done(&mut c, &n["token"], None)["admit"], true);
+        assert_eq!(only(&mframe(&mut c, SRC, 14, 1_400, json!(["tick_size"])))["base_token"], n["token"]);
+    }
+}
+
+/// Bases are per plugin: a slow plugin keeps its older base, and one plugin's
+/// fault or reload never affects the other's.
+#[test]
+fn base_tokens_are_independent_per_plugin() {
+    let mut c = Coordinator::new();
+    call(&mut c, json!({"cmd":"book_plugins","list":[{"id":"a","load_key":"k"},{"id":"b","load_key":"k"}]}));
+    call(&mut c, json!({"cmd":"book_source","source":"binance/usdm/BTC"}));
+    call(&mut c, json!({"cmd":"book_loaded","plugin":"a","load_key":"k"}));
+    call(&mut c, json!({"cmd":"book_loaded","plugin":"b","load_key":"k"}));
+    let r = frame(&mut c, 1, 10, 1_000);
+    let (a1, b1) = (r["actions"][0].clone(), r["actions"][1].clone());
+    assert_eq!((a1["plugin"].clone(), b1["plugin"].clone()), (json!("a"), json!("b")));
+    assert_no_base(&a1, "a first");
+    assert_no_base(&b1, "b first");
+    done_for(&mut c, "a", &a1["token"], None);
+    // b still busy on 10: only a is planned, on its own base.
+    let a2 = only(&frame(&mut c, 1, 11, 1_100));
+    assert_eq!((a2["plugin"].clone(), a2["base_token"].clone()), (json!("a"), a1["token"].clone()));
+    done_for(&mut c, "a", &a2["token"], None);
+    let b2 = only(&done_for(&mut c, "b", &b1["token"], None));
+    assert_eq!((b2["seq"].clone(), b2["base_token"].clone()), (json!(11), b1["token"].clone()));
+    // b faults: b restarts from a full book, a keeps its base.
+    done_for(&mut c, "b", &b2["token"], Some("plugin_error"));
+    let r = frame(&mut c, 1, 12, 1_200);
+    let (a3, b3) = (r["actions"][0].clone(), r["actions"][1].clone());
+    assert_eq!(a3["base_token"], a2["token"]);
+    assert_no_base(&b3, "b after fault");
+    done_for(&mut c, "a", &a3["token"], None);
+    done_for(&mut c, "b", &b3["token"], None);
+    // a reloads: only a loses its base.
+    call(&mut c, json!({"cmd":"book_loaded","plugin":"a","load_key":"k"}));
+    let r = frame(&mut c, 1, 13, 1_300);
+    assert_no_base(&r["actions"][0], "a after reload");
+    assert_eq!(r["actions"][1]["base_token"], b3["token"]);
+}

@@ -26,7 +26,8 @@ async function harness({ computeImpl, onChange, container = null, catalog = true
   return { panel, sockets, host, calls, advance, coord }
 }
 function rowsFor(b) { return { unit: b.base, best_bid: b.bids[0][0], best_ask: b.asks[0][0], rows: [{ price: b.asks[0][0], bid: 0, ask: b.asks[0][1] }, { price: b.bids[0][0], bid: b.bids[0][1], ask: 0 }] } }
-const frame = (symbol, generation, seq, extra = {}) => ({ data: JSON.stringify({ type: 'book', status: 'live', source: { exchange: 'binance', market: 'usdm', symbol }, base: symbol, quote: 'USDT', generation, seq, exchange_time_ms: 1, depth_limit: 1000,
+let wireRev = 0 // server publish revision: every snapshot carries one
+const frame = (symbol, generation, seq, extra = {}) => ({ data: JSON.stringify({ type: 'book', status: 'live', source: { exchange: 'binance', market: 'usdm', symbol }, base: symbol, quote: 'USDT', generation, seq, rev: ++wireRev, exchange_time_ms: 1, depth_limit: 1000,
   bids: [[100, 1]], asks: [[101, 2]], coverage: { bid_floor: 99, ask_ceiling: 102 }, ...extra }) })
 const flush = () => new Promise(r => setImmediate(r))
 const BTC = { exchange: 'binance', market: 'usdm', symbol: 'BTC' }
@@ -69,7 +70,7 @@ test('live frame computes via OP_BOOK; non-live frame withdraws rows', async () 
   assert.equal(h.calls.compute[0].op, 4)
   assert.equal(h.calls.compute[0].body.source.symbol, 'BTC')
   assert.deepEqual(h.panel.state().plugins[0], { id: 'orderbook', state: 'ready', fault: null, publicCode: null, hint: null, diag: null, missing: [], rows: 2, unit: 'BTC', view: 'live', seq: 10, generation: 1, bestBid: 100, ageMs: 0 })
-  h.sockets[0].onmessage({ data: JSON.stringify({ type: 'book', status: 'stale', reason: 'sequencegap', source: BTC, bids: [], asks: [] }) })
+  h.sockets[0].onmessage({ data: JSON.stringify({ type: 'book', status: 'stale', reason: 'sequencegap', source: BTC, rev: ++wireRev, bids: [], asks: [] }) })
   assert.equal(h.panel.state().status.state, 'stale')
   assert.equal(h.panel.state().plugins[0].rows, 0)
   // negative control: a live-status frame with empty sides is not drawn as live
@@ -515,7 +516,7 @@ test('U: recoverable fault before hide + newer frame while hidden + quiet return
 // descriptor's context.book, `requires` from approved book_requires.
 const tickPlugin = { ...plugin, id: 'grouped', loadKey: 'g5', bookMeta: ['tick_size'], requires: ['tick_size'] }
 const COINM = { exchange: 'binance', market: 'coinm', symbol: 'BTC' }
-const cframe = (src, generation, seq, extra = {}) => ({ data: JSON.stringify({ type: 'book', status: 'live', source: src, base: 'BTC', quote: 'USD', generation, seq, exchange_time_ms: 1,
+const cframe = (src, generation, seq, extra = {}) => ({ data: JSON.stringify({ type: 'book', status: 'live', source: src, base: 'BTC', quote: 'USD', generation, seq, rev: ++wireRev, exchange_time_ms: 1,
   bids: [[100, 1]], asks: [[101, 2]], coverage: { bid_floor: 99, ask_ceiling: 102 }, ...extra }) })
 
 test('tick: projected only to opted-in plugins; old plugins get the exact old body', async () => {

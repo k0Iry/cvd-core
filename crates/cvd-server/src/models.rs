@@ -1,12 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
-pub struct BinanceCombinedMsg {
-    pub stream: String,
-    pub data: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct AggTrade {
     #[serde(rename = "s")]
     pub symbol: Option<String>,

@@ -75,10 +75,12 @@ let dataset = []
 function resetDataset() { dataset = Array.from({ length: TOTAL }, (_, i) => makeBar(i)) }
 globalThis.__dataset = () => dataset
 // assetFault: test-only fault on ONE served static asset (indicator_menu reload
-// controls): { path, delayMs } delays it, { path, status } fails it.
+// controls): { path, delayMs } delays it, { path, status } fails it, { path, hold }
+// keeps it pending until the promise settles. `path` may be a list.
+// assets: URLs of all served static files except the page itself.
 // health: selected-source status fixture (source_status scenario); null => 404.
 // { rows: () => [...], status?: 503, delayNextMs?: n } ; healthLog records every GET /health.
-const control = { tfGrid: false, beforeDelayMs: 0, requests: [], wsUpgrades: 0, assetFault: null, livePushes: 0, health: null, healthLog: [], metaSymbols: ['BTC'], holdInitial: null, ethScale: false }
+const control = { assets: [], tfGrid: false, beforeDelayMs: 0, requests: [], wsUpgrades: 0, assetFault: null, livePushes: 0, health: null, healthLog: [], metaSymbols: ['BTC'], holdInitial: null, ethScale: false }
 
 // ------------------------------------------------------------ real indicators
 const ORACLE_WASM = (process.env.CVD_LOCAL_WASM || '').split(',').filter(Boolean)
@@ -113,7 +115,7 @@ async function historyPage(params) {
     }
     // ethScale: a distinct synthetic ETH source (public fixture data only).
     if (control.ethScale && params.get('symbol') === 'ETH') rows = rows.map(b => Object.fromEntries(Object.entries(b).map(([k, v]) => [k, k === 'time' || k === 'trades' || typeof v !== 'number' ? v : v * 0.05])))
-    return { series: 'spot-v1', bars: rows, has_more_before: moreBefore, has_more_after: moreAfter,
+    return { series: 'spot-v1', epoch: 1, bars: rows, has_more_before: moreBefore, has_more_after: moreAfter,
         oldest_time: rows[0]?.time ?? null, newest_time: rows.at(-1)?.time ?? null, realtime_enabled: true
     }
 }
@@ -222,16 +224,17 @@ function pushLive(bar) {
     if (index >= 0) dataset[index] = bar
     else dataset.push(bar)
     const rev = ++baseRev
-    for (const socket of sockets) wsSend(socket, JSON.stringify({ series: 'spot-v1', action: 'append', rev, bar }))
+    for (const socket of sockets) wsSend(socket, JSON.stringify({ series: 'spot-v1', epoch: 1, action: 'append', rev, bar }))
 }
 
-const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8').replace(/<link[^>]*fonts\.(googleapis|gstatic)[^>]*>/g, '')
+const html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
 const appSource = loadApp()
+const INSTRUMENTS = JSON.parse(fs.readFileSync(new URL('./fixtures/usdc-producer-instruments.json', import.meta.url), 'utf8'))
 const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     if (url.pathname === '/meta') {
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ contract_series: 'contracts-drb-v1', exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: control.metaSymbols }] }))
+        res.end(JSON.stringify({ spot_series: 'spot-v1', contract_series: 'contracts-drb-v1', instruments: INSTRUMENTS, exchanges: [{ exchange: 'binance', markets: ['spot'], symbols: control.metaSymbols }] }))
         return
     }
     if (url.pathname === '/health') {
@@ -263,7 +266,9 @@ const server = http.createServer(async (req, res) => {
         return
     }
     const fault = control.assetFault
-    if (fault && url.pathname === fault.path) {
+    if (url.pathname !== '/' && url.pathname !== '/favicon.ico') control.assets.push(req.url)
+    if (fault && [].concat(fault.path).includes(url.pathname)) {
+        if (fault.hold) await fault.hold
         if (fault.status) { res.writeHead(fault.status); res.end(); return }
         if (fault.delayMs) await new Promise(r => setTimeout(r, fault.delayMs))
     }
@@ -359,7 +364,7 @@ async function wheel(deltaY, count, stepMs = 16) {
 const LOCAL_WASM = (process.env.CVD_LOCAL_WASM || '').split(',').filter(Boolean)
 if (!LOCAL_WASM.length) throw new Error('CVD_LOCAL_WASM is required (comma-separated public cvd/flow .wasm paths)')
 async function ensureLocalPlugins() {
-    await waitFor(`!!__cvd.localHost && !!__cvd.localHost()`)
+    await waitFor(`!!__cvd.localCompute()`) // set together with the restored records and the menu
     const ids = runners.map(r => r.descriptor.id)
     if (!(await evaluate(`${JSON.stringify(ids)}.every(id => __cvd.localRecords().has(id))`))) {
         const { root } = await call('DOM.getDocument', { depth: -1 })
@@ -453,11 +458,13 @@ async function openFresh() {
     paneBox = await evaluate(`(() => { const r = __cvd.elements.chartEl.getBoundingClientRect(); const h = __cvd.chart.panes()[0].getHeight(); return { x: r.left, y: r.top, width: r.width - 70, height: h } })()`)
 }
 // Bounded semantic settlement: no history in flight, compute idle, cache stable.
+// After a navigation live/bars can precede localCompute: absent counts as BUSY,
+// so settlement still requires a published, idle compute (or fails at 30 s).
 async function quiet(ms = 1500) {
     let last = -1, stableSince = Date.now()
     const deadline = Date.now() + 30000
     while (Date.now() < deadline) {
-        const s = await evaluate(`({ n: __cvd.page.bars.length, busy: __cvd.page.loadingOlder || __cvd.page.loadingNewer || !__cvd.localCompute().idle() })`)
+        const s = await evaluate(`({ n: __cvd.page.bars.length, busy: __cvd.page.loadingOlder || __cvd.page.loadingNewer || !__cvd.localCompute()?.idle() })`)
         if (s.busy || s.n !== last) { last = s.n; stableSince = Date.now() }
         else if (Date.now() - stableSince > ms) { await evaluate('__cvd.settle()'); return }
         await sleep(50)
@@ -645,8 +652,8 @@ const scenarios = {
         } }
     },
     async pane_contract() {
-        // Legacy stored prefs carried showRd/showKd/showFd/showHd; they must
-        // neither resurrect a Strength pane nor survive the next save.
+        // Stored plugin prefs are retained and saved in the current shape only;
+        // no Strength pane exists.
         const m = await measure(async () => {
             const layout = await evaluate(`(() => ({
                 panes: __cvd.chart.panes().length,
@@ -689,8 +696,7 @@ const scenarios = {
         return { m, checks: {
             panes_from_descriptors: x.layout.panes === EXPECTED_PANES && x.layout.labels === EXPECTED_PANES,
             no_strength_dom: x.layout.strengthDom === 0,
-            // One-time legacy migration: old LEVELS/Flow choices carried into plugin prefs.
-            prefs_migrated: ['showRd', 'showKd', 'showFd', 'showHd', 'showLevels', 'flowMode'].every(k => !(k in x.layout.prefs)) && x.layout.prefs.plugins?.enabled?.levels === true && x.layout.prefs.plugins?.modes?.['flow:flow'] === 'flow/delta' && x.layout.prefs.tf === '1m',
+            prefs_retained: Object.keys(x.layout.prefs).sort().join() === 'exchange,market,plugins,showAgg,symbol,tf' && x.layout.prefs.plugins?.enabled?.levels === true && x.layout.prefs.plugins?.modes?.['flow:flow'] === 'flow/delta' && x.layout.prefs.tf === '1m',
             total_readout_both_modes: /· Total \d/.test(x.buySell.summary) && /· Total \d/.test(x.delta.summary),
             quality_badge: typeof x.layout.quality === 'string' && x.layout.quality.length > 0,
             buy_sell_visible: x.buySell.custom === true && x.buySell.hist === false && JSON.stringify(x.buySell.last) === JSON.stringify([last.buy_volume_usdt, 0, -last.sell_volume_usdt, 0]),
@@ -699,7 +705,7 @@ const scenarios = {
             agg_flow_and_cvd: JSON.stringify(x.agg.last) === JSON.stringify([last.agb, 0, -last.ags, 0]) && x.agg.cvd === last.ac,
             delta_restored: x.delta.hist === true && x.delta.custom === false && Math.abs(x.delta.delta - last.delta_usdt) < 1e-9,
             flow_label_on_third_pane: Math.abs(x.labelGeometry.top - x.labelGeometry.expected) < 16,
-            prefs_saved_without_strength: ['showRd', 'showKd', 'showFd', 'showHd'].every(k => !(k in x.savedPrefs)) && x.savedPrefs.plugins.modes['flow:flow'] === 'flow/delta',
+            prefs_saved_current_shape: Object.keys(x.savedPrefs).sort().join() === 'exchange,market,plugins,showAgg,symbol,tf' && x.savedPrefs.plugins.modes['flow:flow'] === 'flow/delta',
         } }
     },
     async cached_drag() {
@@ -892,6 +898,103 @@ const scenarios = {
             coverage: m.coverageMisses === 0,
             tail_rendered: tail.at(-1).time === expect.time && tail.at(-1).close === expect.price_close + 1,
         } }
+    },
+    // Startup: market data must not wait for the trusted WASM or the restore.
+    // Both runtime modules are HELD (as good as hung) while candles, a live
+    // append, the Agg toggle and a screenshot are exercised, then released:
+    // the persisted plugins must fill from the bars already on the page.
+    async startup_wasm_delayed() {
+        const ids = runners.map(r => r.descriptor.id)
+        await evaluate(`sessionStorage.setItem('cvd_keep_prefs', '1')`)
+        const mode = await evaluate(`(() => { const s = document.querySelector('#pane-labels select'); if (!s) return null; s.value = s.options[s.options.length - 1].value; s.dispatchEvent(new Event('change')); return s.value })()`)
+        const other = await evaluate(`(() => { const s = document.querySelector('#pane-labels select'); return s.options[0].value })()`)
+        // Trusted runtime ops per Worker post, and intercepted screenshot downloads.
+        const probe = await call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+            const ops = globalThis.__ops = []; const real = Worker.prototype.postMessage
+            Worker.prototype.postMessage = function (m, ...a) { if (m?.op) ops.push(m.op); return real.call(this, m, ...a) }
+            globalThis.__downloads = []; HTMLAnchorElement.prototype.click = function () { __downloads.push([this.download, this.href.slice(0, 22), this.href.length]) } })()` })
+        let release; const hold = new Promise(r => { release = r })
+        control.assetFault = { path: ['/wasm-host/cvd_browser_coordinator.wasm', '/wasm-host/cvd_browser_host.wasm'], hold }
+        control.assets.length = 0; control.requests.length = 0
+        const ws0 = control.wsUpgrades, live = { ...makeBar(TOTAL + 1), time: dataset.at(-1).time + STEP }
+        const candleTail = `__cvd.seriesData()[0].data.at(-1)?.time`
+        const requests = () => ({ initial: control.requests.filter(r => !r.before && !r.after).length, older: control.requests.filter(r => r.before).length, all: control.requests.length, ws: control.wsUpgrades - ws0 })
+        let x
+        try {
+            await call('Page.reload', {})
+            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+            pushLive(live)
+            await waitFor(`${candleTail} === ${live.time}`)
+            await evaluate(`(() => { const a = __cvd.elements.aggToggle; a.click(); document.getElementById('screenshot-btn').click() })()`)
+            await frames(4)
+            const before = await evaluate(`({ compute: __cvd.localCompute(), records: __cvd.localRecords().size, bars: __cvd.page.bars.length, candles: __cvd.seriesData()[0].data.length,
+                badge: document.getElementById('plugin-state').textContent, trigger: !!document.querySelector('.plugin-menu-trigger'), range: __cvd.range(), downloads: __downloads, agg: __cvd.elements.aggToggle.checked, ops: __ops.length, title: document.title })`)
+            const reqBefore = requests()
+            const wasmHeld = control.assets.filter(u => u.includes('.wasm'))
+            release()
+            let filled = true
+            try { await waitFor(`!!__cvd.localCompute() && __cvd.localCompute().idle() && ${JSON.stringify(ids)}.every(id => __cvd.pluginSeries(id).some(s => s.visible && s.points > 0))`, 20000) } catch { filled = false }
+            await evaluate('__cvd.settle()'); await frames(4)
+            const reqAfter = requests()
+            const after = await evaluate(`({ range: __cvd.range(), panes: __cvd.chart.panes().length, select: document.querySelector('#pane-labels select')?.value,
+                active: __cvd.seriesHandle(${JSON.stringify(mode)}).options().visible, inactive: __cvd.seriesHandle(${JSON.stringify(other)}).options().visible,
+                badge: document.getElementById('plugin-state').textContent, trigger: document.querySelector('.plugin-menu-trigger')?.textContent, ops: __ops.slice(), faults: __cvd.faults(),
+                cvd: __cvd.seriesHandle('cvd/cvd').data().filter(p => p.value !== undefined).map(p => [p.time, p.value]), bars: __cvd.page.bars.map(b => [b.time, b.ac]) })`)
+            // The restored session is live: the next tick reaches the plugin series.
+            const next = { ...makeBar(TOTAL + 2), time: live.time + STEP }
+            pushLive(next)
+            let ticks = true
+            try { await waitFor(`__cvd.seriesHandle('cvd/cvd').data().at(-1)?.time === ${next.time}`) } catch { ticks = false }
+            x = { mode, other, before, after, filled, ticks, reqBefore, reqAfter, wasmHeld, assets: control.assets.slice() }
+        } finally {
+            release(); control.assetFault = null
+            await evaluate(`sessionStorage.removeItem('cvd_keep_prefs')`).catch(() => {})
+            await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: probe.identifier })
+        }
+        const byTime = new Map(x.after.bars)
+        const checks = {
+            live_before_runtime: x.before.compute === null && x.before.records === 0 && x.before.ops === 0 && x.before.bars > 1000 && x.before.candles === x.before.bars && /· live$/.test(x.before.title),
+            loading_is_reported: x.before.badge === 'Indicators loading…' && x.before.trigger === false,
+            screenshot_before_runtime: x.before.downloads.length === 1 && x.before.downloads[0][1] === 'data:image/png;base64,' && x.before.downloads[0][2] > 10000,
+            restored_filled: x.filled && Object.keys(x.after.faults).length === 0 && x.after.badge === '' && x.after.trigger?.includes(`· ${ids.length}`),
+            // Aggregate was switched on before the runtime existed.
+            restored_values_cover_all_bars: x.before.agg === true && x.after.cvd.length === x.after.bars.length && x.after.cvd.every(([t, v]) => near(v, byTime.get(t))) && x.after.cvd.at(-1)[0] === live.time,
+            one_history_per_plugin: x.after.ops.filter(op => op === 1).length === ids.length,
+            panes_and_saved_mode: x.after.panes === EXPECTED_PANES && x.after.select === x.mode && x.mode !== x.other && x.after.active === true && x.after.inactive === false,
+            viewport_kept: Math.abs(x.before.range.from - x.after.range.from) < 1 && Math.abs(x.before.range.to - x.after.range.to) < 1,
+            no_refetch: x.reqBefore.initial === 1 && x.reqBefore.ws === 1 && x.reqBefore.older === 0 && x.reqAfter.all === x.reqBefore.all && x.reqAfter.ws === 1,
+            live_after_restore: x.ticks,
+            both_runtime_modules_requested_together: x.wasmHeld.length === 2,
+            // Each static URL is fetched once (the preloads are used) and versioned.
+            static_urls_versioned_once: x.assets.length >= 11 && new Set(x.assets).size === x.assets.length - (x.assets.filter(u => u.includes('plugin-worker.js')).length - 1) && x.assets.every(u => /\?v=local-wasm-\d+$/.test(u)) && new Set(x.assets.map(u => u.split('?')[1])).size === 1,
+        }
+        delete x.after.cvd; delete x.after.bars
+        return { m: { calls: {}, requests: [], setBarsMs: [], longTasks: [], frames: [], coverageMisses: null, wallMs: null, input: {}, extra: x }, checks }
+    },
+    async startup_wasm_failed() {
+        // Each runtime module missing in turn: price stays live, the failure is
+        // named, the saved packages survive and the next healthy load restores them.
+        const ids = runners.map(r => r.descriptor.id)
+        const x = {}, checks = {}
+        for (const name of ['coordinator', 'host']) {
+            control.assetFault = { path: `/wasm-host/cvd_browser_${name}.wasm`, status: 503 }
+            control.requests.length = 0
+            await call('Page.reload', {})
+            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live' && /issue/.test(document.getElementById('plugin-state').textContent)`)
+            const live = { ...makeBar(dataset.length), time: dataset.at(-1).time + STEP }
+            pushLive(live)
+            let ticked = true
+            try { await waitFor(`__cvd.seriesData()[0].data.at(-1)?.time === ${live.time}`) } catch { ticked = false }
+            x[name] = { ticked, title: await evaluate(`document.getElementById('plugin-state').title`), trigger: await evaluate(`!!document.querySelector('.plugin-menu-trigger')`), initial: control.requests.filter(r => !r.before && !r.after).length }
+            checks[`${name}_failure_keeps_price_live`] = ticked && x[name].initial === 1
+            checks[`${name}_failure_reported`] = /Indicators unavailable: local plugin host unavailable/.test(x[name].title) && x[name].trigger
+        }
+        control.assetFault = null
+        await call('Page.reload', {})
+        let restored = true
+        try { await waitFor(`!!globalThis.__cvd && !!__cvd.localCompute() && __cvd.localCompute().idle() && ${JSON.stringify(ids)}.every(id => __cvd.localRecords().get(id)?.enabled && __cvd.pluginSeries(id).some(s => s.visible && s.points > 0))`, 20000) } catch { restored = false }
+        checks.packages_survive_and_restore = restored
+        return { m: { calls: {}, requests: [], setBarsMs: [], longTasks: [], frames: [], coverageMisses: null, wallMs: null, input: {}, extra: x }, checks }
     },
     // Page-lifecycle regressions (audit P). SYNTHETIC visibility injection
     // (__cvd.setHidden / overridden document.hidden) in headless Chromium: this
@@ -1379,20 +1482,22 @@ const scenarios = {
             for (const id of realIds) await click(row(id))
             const mid = await state()
             const visOff = Object.fromEntries(await Promise.all(realIds.map(async id => [id, await evaluate(`__cvd.pluginSeries(${JSON.stringify(id)})`)])))
+            const panesOff = await evaluate('__cvd.chart.panes().length')
             await click(row(realIds[0]))
             const after = await state()
             await evaluate('__cvd.settle()') // re-enable recomputes in the plugin Worker (async)
             const visOn = await evaluate(`__cvd.pluginSeries(${JSON.stringify(realIds[0])})`)
             await sleep(400); await frames(4)
             const end = { time: await evaluate('__cvd.timeRange()'), logical: await evaluate('__cvd.range()'), requests: control.requests.length, ws: control.wsUpgrades, sockets: sockets.size }
-            return { before, end, mid, after, visBefore, visOff, visOn }
+            return { before, end, mid, after, visBefore, visOff, panesOff, visOn }
         })
         const t = m.extra
         check('stays_open_multi_select', t.mid.open && t.after.open, { mid: t.mid.open, after: t.after.open })
         check('all_unchecked_count_zero', t.mid.rows.every(r => !r.checked) && t.mid.label.includes('Indicators · 0'), t.mid)
         check('recheck_count_one', t.after.label.includes('Indicators · 1') && t.after.rows.find(r => r.id === realIds[0]).checked, t.after.label)
         check('real_series_visible_before', realIds.every(id => t.visBefore[id].some(s => s.visible && s.points > 0)), t.visBefore)
-        check('real_series_hidden_after_uncheck', realIds.every(id => t.visOff[id].length && t.visOff[id].every(s => !s.visible)), t.visOff)
+        // Unchecked indicators release their series AND panes (only price is left), not merely hide them.
+        check('real_series_hidden_after_uncheck', realIds.every(id => t.visOff[id].length === 0) && t.panesOff === 1, { series: t.visOff, panes: t.panesOff })
         check('real_series_visible_after_recheck', t.visOn.some(s => s.visible && s.points > 0), t.visOn)
         check('time_range_unchanged', JSON.stringify(t.before.time) === JSON.stringify(t.end.time) && JSON.stringify(t.before.logical) === JSON.stringify(t.end.logical) && !(m.calls.setVisibleLogicalRange > 0), { before: t.before, end: t.end, calls: m.calls })
         check('no_history_or_ws_activity', t.end.requests === t.before.requests && t.end.ws === t.before.ws && t.end.sockets === t.before.sockets && m.requests.length === 0, { before: t.before, end: t.end })
@@ -1469,7 +1574,7 @@ const scenarios = {
         const reloadKeepingPrefs = async assetFault => {
             control.assetFault = assetFault
             await call('Page.reload', {})
-            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live'`)
+            await waitFor(`!!globalThis.__cvd && __cvd.page.bars.length > 0 && document.getElementById('status').textContent === 'live' && !!__cvd.localCompute()`)
             await frames(4)
             const early = await seriesNow()
             const pushes0 = control.livePushes, reqs0 = control.requests.length
@@ -1547,6 +1652,22 @@ const scenarios = {
                 check(`${name}_escape_closed`, !closed.open && closed.active === 'trigger', closed.active)
             }
         }
+        // Disabled indicators own no pane: the layout guards below need every real
+        // indicator on. Select through the menu at an ordinary size,
+        // and wait for each one's real output and pane before shrinking the viewport.
+        const selectRows = async ids => {
+            await call('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 1, mobile: false })
+            await frames(4)
+            await click(S)
+            for (const r of (await state()).rows) if (r.checked !== ids.includes(r.id)) await click(row(r.id))
+            await key('Escape', 'Escape', 27)
+            await waitFor(`__cvd.localCompute().idle() && ${JSON.stringify(realIds)}.every(id => { const s = __cvd.pluginSeries(id); return ${JSON.stringify(ids)}.includes(id) ? s.some(q => q.visible && q.points > 0) : s.length === 0 })`)
+            await frames(4)
+            return (await state()).rows.filter(r => r.checked).map(r => r.id)
+        }
+        const layoutIds = await selectRows(realIds)
+        const layoutPanes = await evaluate('__cvd.chart.panes().length')
+        check('layout_all_indicators_enabled', JSON.stringify(layoutIds) === JSON.stringify(realIds) && layoutPanes === EXPECTED_PANES, { layoutIds, layoutPanes })
         // short viewport: toolbar scroll repositions the open popup
         await call('Emulation.setDeviceMetricsOverride', { width: 520, height: 360, deviceScaleFactor: 1, mobile: false })
         await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
@@ -1620,14 +1741,45 @@ const scenarios = {
         await frames(4)
         const tg = await evaluate(geom)
         const paneTiny = await evaluate(paneReach)
+        // Trusted vertical swipe over the price plot centre must scroll #wrap, while a
+        // price-axis touch keeps LWC vertical drags (axis scaling).
+        const touch = (type, points) => call('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y]) => ({ x, y, id: 0 })) })
+        let touchDrag
+        await call('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
+        try {
+            await frames(4)
+            touchDrag = await evaluate(`(() => { document.getElementById('wrap').scrollTop = 0; scrollTo(0, 0)
+                addEventListener('touchstart', e => { window.__touchTrusted = e.isTrusted }, { capture: true, passive: true, once: true })
+                const c = document.getElementById('chart').getBoundingClientRect(), w = __cvd.chart.timeScale().width()
+                const x = c.left + w / 2, y = c.top + __cvd.chart.panes()[0].getHeight() / 2
+                return { x, y, axisX: c.left + w + 20, hit: document.elementFromPoint(x, y)?.tagName } })()`)
+            const { x: px, y: py, axisX } = touchDrag
+            await touch('touchStart', [[px, py]])
+            for (let i = 1; i <= 10; i++) { await touch('touchMove', [[px, py - i * 10]]); await frames(2) }
+            await touch('touchEnd', [])
+            await frames(4)
+            Object.assign(touchDrag, await evaluate(`({ trusted: window.__touchTrusted, wrapTop: document.getElementById('wrap').scrollTop, docX: scrollX, docY: scrollY })`))
+            await evaluate(`document.getElementById('wrap').scrollTop = 0`)
+            await frames(2)
+            await touch('touchStart', [[axisX, py]])
+            touchDrag.axisDrag = await evaluate('__cvd.chart.options().handleScroll.vertTouchDrag')
+            await touch('touchEnd', [])
+        } finally {
+            await evaluate('delete window.__touchTrusted').catch(() => {})
+            await call('Emulation.setTouchEmulationEnabled', { enabled: false })
+            await frames(4)
+        }
         await evaluate(`(() => { document.querySelector('.bar').scrollTop = 0; document.getElementById('wrap').scrollTop = 0; scrollTo(0, 0) })()`)
-        x.details.tiny_layout = { geometry: tg, paneReach: paneTiny }
+        x.details.tiny_layout = { geometry: tg, paneReach: paneTiny, touchDrag }
         check('tiny_document_never_scrolls', docStill(tg.doc) && tg.bar.top >= -1, tg.doc)
         check('tiny_chart_min_height', tg.chart.height >= tg.chartMin - 1, { min: tg.chartMin, h: tg.chart.height })
         check('tiny_wrap_scrolls_internally', tg.wrap.sh > tg.wrap.ch + 1 && paneTiny.wrapTop > 0, { wrap: tg.wrap, wrapTop: paneTiny.wrapTop })
+        check('tiny_touch_drag_scrolls_wrap', touchDrag.hit === 'CANVAS' && touchDrag.trusted === true && touchDrag.wrapTop > 0
+            && Math.abs(touchDrag.docX) <= 1 && Math.abs(touchDrag.docY) <= 1 && touchDrag.axisDrag === true, touchDrag)
         check('tiny_pane_controls_reachable', paneTiny.bad.length === 0 && !paneTiny.rootMoved, paneTiny)
         await call('Emulation.setDeviceMetricsOverride', { width: 520, height: 360, deviceScaleFactor: 1, mobile: false })
         await frames(4)
+        await selectRows(onIds) // back to the persisted selection from step 5
         // Visual viewport (Chromium pinch-zoom via trusted CDP gesture): the
         // open popup must lie inside the VISIBLE region incl. its offset.
         // Real browser coverage in headless Chromium only (not Safari/iOS).
@@ -1699,7 +1851,7 @@ try {
     })
     await call('Page.enable'); await call('Runtime.enable')
     await call('Emulation.setDeviceMetricsOverride', { width: VIEW.width, height: VIEW.height, deviceScaleFactor: VIEW.deviceScaleFactor, mobile: false })
-    await call('Page.addScriptToEvaluateOnNewDocument', { source: `if (!sessionStorage.getItem('cvd_keep_prefs')) localStorage.setItem('cvd_prefs_v1', JSON.stringify({ exchange: 'binance', symbol: 'BTC', market: 'spot', tf: '1m', showRd: true, showKd: true, showFd: true, showHd: true, showLevels: true, showAgg: false, flowMode: 'delta' }))` })
+    await call('Page.addScriptToEvaluateOnNewDocument', { source: `if (!sessionStorage.getItem('cvd_keep_prefs')) localStorage.setItem('cvd_prefs_v1', JSON.stringify({ exchange: 'binance', symbol: 'BTC', market: 'spot', tf: '1m', showAgg: false, plugins: { enabled: { levels: true }, modes: { 'flow:flow': 'flow/delta' } } }))` })
     const unknown = [...(ONLY ?? [])].filter(name => !(name in scenarios))
     if (unknown.length) throw new Error(`unknown CVD_SCENARIOS: ${unknown.join(',')}`)
     // The former server-transport scenarios (lifecycle_fences, history_coherence,
