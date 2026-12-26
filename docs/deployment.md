@@ -113,7 +113,7 @@ Three more fields in `/health` are about bars that could not be stored:
 | Field | Meaning | What to do |
 | --- | --- | --- |
 | `outbox_delivery_blocked` | Not `null`: a row at the head of the outbox cannot be read, so nothing is being written to the database. Rows are never skipped. Ingestion and the chart continue and bars keep being queued (`pending_bars` grows). `healthy` is `false`. | Restart. Start-up sets that row aside with everything queued behind it; see the next row for what each source does then. |
-| `set_aside_pending_bars` | Rows a start-up took out of the queue: a row left by the previous run that cannot be read, and every row queued at or behind it, for all sources. Nothing queued behind an unreadable row is written, so the database never holds bars past a gap. A total that survives restarts; it does not change `healthy`. | Watch each source under `sources`. A source with a stored bar resumes after it and fetches the rest from the exchange. A source with no stored bar resumes where its set-aside bars begin, if every set-aside row can be attributed to a source. If one cannot, such a source is put in `needs_backfill` and says so in its `detail`: look at the row, delete it once it is dealt with, and restart. The rows are kept byte for byte, with the reason, in table `set_aside_pending_bars` of the outbox file (`id`, `payload`, `reason`, `set_aside_at_ms`); read them with any SQLite client. |
+| `set_aside_pending_bars` | Rows a start-up took out of the queue: a row left by the previous run that cannot be read, and every row queued at or behind it, for all sources. Nothing queued behind an unreadable row is written, so the database never holds bars past a gap. A total that survives restarts; it does not change `healthy`. | Watch each source under `sources`. A source with a stored bar resumes after it and fetches the rest from the exchange. A source with no stored bar resumes where its set-aside bars begin, if every set-aside row can be attributed to a source. If one cannot, such a source is put in `needs_backfill` and says so in its `detail`. Do not delete that row to clear the state: it may be the only record of a source's first bars. See [backfill](backfill.md#when-a-source-shows-needs_backfill) for what to establish first; until then, leave it where it is. The rows are kept byte for byte, with the reason, in table `set_aside_pending_bars` of the outbox file (`id`, `payload`, `reason`, `set_aside_at_ms`); read them with any SQLite client. |
 | `refused_bars` | Closed bars with a value that is not a finite number, since start. They are not stored and their buckets are published as invalid. The source is put in `needs_backfill` with the reason, so `healthy` is `false`. | Restart: the source is seeded again from its last stored bar. A re-arm without a restart stops again at the same point. |
 
 A database that refuses a write (down, slow, a missing table, a constraint) never
@@ -252,19 +252,50 @@ the server itself does not care which role it connects as.
 3. Replace `compose.yaml` with the current one. If you changed service names,
    volumes, ports or the database name in yours, carry those changes over: the
    volumes must be the ones you already have.
-4. Run `docker compose up -d`.
+4. Run the role step by itself, while the server keeps running as before:
 
-The one-off `postgres-roles` service then creates the role `cvd`, without
-administrator rights, and makes it the owner of the existing tables; the server
-reconnects as `cvd`. It runs at every `up` and changes nothing that is already in
-place. Check the result:
+   ```bash
+   docker compose run --rm postgres-roles
+   ```
+
+5. If it succeeded, run `docker compose up -d`. The server reconnects as `cvd`.
+
+**What the role step changes, and what it never does.** In one transaction it
+creates the role `cvd` (login, no administrator rights), marks it as this
+application's with a comment, lets it use the database and the `public` schema,
+and makes it the owner of the table `bars` if `bars` belongs to the administrator.
+It runs at every `up` and then only sets the role's password again.
+
+- It touches no table other than `bars`, whoever owns it.
+- If a role named `cvd` already exists and does not carry its mark, it stops and
+  changes nothing: that role may be someone else's. If the role is in fact meant
+  for this server, say so yourself and run the step again:
+
+  ```bash
+  docker compose exec postgres psql -U cvdadmin -d cvd \
+    -c "COMMENT ON ROLE cvd IS 'cvd-core application role (compose postgres-roles)'"
+  ```
+
+- If `bars` is owned by a role that is neither the administrator nor `cvd`, it
+  stops and changes nothing.
+
+Check the result:
 
 ```bash
 docker compose exec postgres psql -U cvdadmin -d cvd -c '\du cvd' -c '\dt'
 ```
 
-To go back, restore the previous `compose.yaml` and start again: the
-administrator role can still read and write the tables.
+**Going back.** Restoring the previous `compose.yaml` restores the administrator
+connection, and that is all it restores: the role `cvd` still exists and still
+owns `bars`. The server works either way. To undo the rest as well, with the
+server on the previous file, run the three statements below exactly as written, as
+one transaction that stops at the first error. `DROP OWNED BY cvd` removes whatever
+`cvd` still owns, so `bars` must have been handed back first:
+
+```bash
+docker compose exec postgres psql -U cvdadmin -d cvd -v ON_ERROR_STOP=1 --single-transaction \
+  -c 'ALTER TABLE public.bars OWNER TO cvdadmin' -c 'DROP OWNED BY cvd' -c 'DROP ROLE cvd'
+```
 
 ## Back up and restore
 

@@ -1830,8 +1830,8 @@ async fn anchor_unseeded_sources(state: &AppState) -> Result<()> {
             drop(engine);
             let detail = format!(
                 "outbox row {row} was set aside at start-up and cannot be attributed to a source; this source has \
-                 no stored bar, so bars it closed may be missing; inspect set_aside_pending_bars, remove the row \
-                 once it is dealt with, and restart"
+                 no stored bar, so bars it closed may be missing; keep the row in set_aside_pending_bars until \
+                 this source's history is known to be complete (docs/backfill.md)"
             );
             eprintln!("{name} not started: {detail}");
             recovery::reject_source(state, *exchange, *market, *symbol, detail).await;
@@ -3307,8 +3307,12 @@ mod build_info_tests {
         assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
         // A build that was not told its commit says so instead of guessing; the
         // image build is told, and its smoke test checks the value.
+        // Whatever this test build was given: a commit id is reported, anything
+        // else (nothing, or a value of another shape) is not.
+        let lower_hex =
+            |commit: &str| commit.len() == 40 && commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         match option_env!("CVD_GIT_COMMIT") {
-            Some(commit) if commit.len() == 40 => assert_eq!(meta["commit"], commit),
+            Some(commit) if lower_hex(commit) => assert_eq!(meta["commit"], commit),
             _ => assert!(meta["commit"].is_null(), "{}", meta["commit"]),
         }
         // What the page reads is unchanged.

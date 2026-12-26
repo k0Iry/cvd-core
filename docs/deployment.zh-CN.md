@@ -102,7 +102,7 @@ ssh -N -L 8080:127.0.0.1:8080 user@server
 | 字段 | 含义 | 处理 |
 | --- | --- | --- |
 | `outbox_delivery_blocked` | 不为 `null`：outbox 队首附近有一条记录无法解析，因此当前没有任何数据写入数据库。记录绝不会被跳过。采集和图表照常，K 线继续排队（`pending_bars` 增长）。此时 `healthy` 为 `false`。 | 重启。启动时会把这条记录连同排在它后面的全部记录移开；之后各数据源如何恢复见下一行。 |
-| `set_aside_pending_bars` | 启动时从队列中移开的记录：上次运行留下的一条无法解析的记录，以及排在它之后（含同一批）的所有数据源的记录。无法解析的记录之后的内容一律不写入，所以数据库里不会出现“缺口之后”的 K 线。这是一个跨重启保留的累计数，不影响 `healthy`。 | 关注 `sources` 下的各数据源。已有存储 K 线的数据源从最后一根之后恢复，其余部分从交易所获取。没有任何存储 K 线的数据源：如果每条被移开的记录都能确定属于哪个数据源，它从自己被移开的 K 线起点恢复；只要有一条无法确定归属，这类数据源就进入 `needs_backfill`，并在 `detail` 中说明——请查看该记录，处理后删除并重启。这些记录连同原因按原始字节保存在 outbox 文件的 `set_aside_pending_bars` 表中（`id`、`payload`、`reason`、`set_aside_at_ms`），可用任意 SQLite 客户端查看。 |
+| `set_aside_pending_bars` | 启动时从队列中移开的记录：上次运行留下的一条无法解析的记录，以及排在它之后（含同一批）的所有数据源的记录。无法解析的记录之后的内容一律不写入，所以数据库里不会出现“缺口之后”的 K 线。这是一个跨重启保留的累计数，不影响 `healthy`。 | 关注 `sources` 下的各数据源。已有存储 K 线的数据源从最后一根之后恢复，其余部分从交易所获取。没有任何存储 K 线的数据源：如果每条被移开的记录都能确定属于哪个数据源，它从自己被移开的 K 线起点恢复；只要有一条无法确定归属，这类数据源就进入 `needs_backfill`，并在 `detail` 中说明。不要为了消除这个状态而删除该记录：它可能是某个数据源最初几根 K 线的唯一记录。删除前需要先确认什么，见 [backfill](backfill.md#when-a-source-shows-needs_backfill)；在此之前请让它留在原处。这些记录连同原因按原始字节保存在 outbox 文件的 `set_aside_pending_bars` 表中（`id`、`payload`、`reason`、`set_aside_at_ms`），可用任意 SQLite 客户端查看。 |
 | `refused_bars` | 自启动起，数值不是有限数的已收盘 K 线数量。它们不会被存储，对应时间段按无效发布；该数据源进入 `needs_backfill` 并注明原因，因此 `healthy` 为 `false`。 | 重启：该数据源会从最后一根已存储的 K 线重新播种。不重启而只做 re-arm，会在同一位置再次停下。 |
 
 数据库拒绝写入（宕机、变慢、缺表、违反约束）时，记录绝不会被移出队列：它们留在
@@ -223,17 +223,44 @@ docker stats --no-stream
    `POSTGRES_PASSWORD` 保持不变。
 3. 用当前的 `compose.yaml` 替换原文件。如果你改过服务名、数据卷、端口或数据库名，请把这些
    改动带过来：数据卷必须是你已有的那些。
-4. 执行 `docker compose up -d`。
+4. 先单独执行角色步骤，此时服务器仍按原样运行：
 
-一次性的 `postgres-roles` 服务会创建不带管理员权限的角色 `cvd`，并把现有数据表的所有者改为
-它；服务器随后以 `cvd` 重新连接。它在每次 `up` 时都会运行，对已经就位的内容不做任何改动。
+   ```bash
+   docker compose run --rm postgres-roles
+   ```
+
+5. 成功后再执行 `docker compose up -d`，服务器会以 `cvd` 重新连接。
+
+**角色步骤会改什么、绝不会做什么。** 它在一个事务里创建角色 `cvd`（可登录，无管理员权限），
+用一条注释把它标记为本应用的角色，允许它使用该数据库和 `public` 模式，并在 `bars` 表属于
+管理员时把所有者改为 `cvd`。它在每次 `up` 时都会运行，之后只是重新设置该角色的密码。
+
+- 除 `bars` 之外的任何表它都不碰，无论属于谁。
+- 如果已存在名为 `cvd` 的角色且没有它的标记，它会停止并且不做任何改动：那个角色可能是别人
+  的。如果这个角色确实就是给本服务器用的，请自己声明后再执行一次该步骤：
+
+  ```bash
+  docker compose exec postgres psql -U cvdadmin -d cvd \
+    -c "COMMENT ON ROLE cvd IS 'cvd-core application role (compose postgres-roles)'"
+  ```
+
+- 如果 `bars` 的所有者既不是管理员也不是 `cvd`，它会停止并且不做任何改动。
+
 检查结果：
 
 ```bash
 docker compose exec postgres psql -U cvdadmin -d cvd -c '\du cvd' -c '\dt'
 ```
 
-如需回退，恢复原来的 `compose.yaml` 并重新启动即可：管理员角色仍然可以读写这些表。
+**回退。** 恢复原来的 `compose.yaml` 只会恢复“以管理员连接”这一点：角色 `cvd` 仍然存在，
+`bars` 仍然归它所有。两种状态下服务器都能正常工作。如果还要撤销其余改动，请在服务器已回到
+旧文件的情况下，原样执行下面三条语句：它们作为一个事务运行，遇到第一个错误即停止。
+`DROP OWNED BY cvd` 会删除 `cvd` 仍然拥有的一切，所以必须先把 `bars` 交还给管理员：
+
+```bash
+docker compose exec postgres psql -U cvdadmin -d cvd -v ON_ERROR_STOP=1 --single-transaction \
+  -c 'ALTER TABLE public.bars OWNER TO cvdadmin' -c 'DROP OWNED BY cvd' -c 'DROP ROLE cvd'
+```
 
 ## 备份与恢复
 
