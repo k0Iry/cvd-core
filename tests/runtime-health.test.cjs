@@ -78,12 +78,22 @@ test('an indicator paused by the value budget says why, on its row and in the ba
             : { state: "paused", code: "value_budget", budget: { own: 717568, need: 2791788, limit: 2500000, resume: 2187500, scope: "page", bars: 11212 } } }`)
     const notes = h.run('pluginStateSummary()')
     // Its own cost against its own limit, with the threshold at which it comes back.
-    assert.ok(notes.includes(`${label} not running: needs 2.4M values for 1201 cached bars (limit 1.5M per indicator, resumes at 1.3M or fewer). It resumes by itself when fewer bars are cached or other indicators are disabled`), JSON.stringify(notes))
+    // The notes are read as a tooltip: exact numbers ("2.2M" does not say
+    // whether 2,187,500 has been reached).
+    assert.ok(notes.includes(`${label} not running: needs 2,402,000 values for 1,201 cached bars (limit 1,500,000 per indicator, resumes at 1,312,500 or fewer). It resumes by itself when fewer bars are cached or other indicators are disabled`), JSON.stringify(notes))
     // Page limit: the indicator's own cost is told apart from the page total it would make.
-    assert.ok(notes.some(n => n.includes('not running: its 0.7M values would bring the page to 2.8M for 11212 cached bars (limit 2.5M per page, resumes at 2.2M or fewer)')), JSON.stringify(notes))
+    assert.ok(notes.some(n => n.includes('not running: its 717,568 values would bring the page to 2,791,788 for 11,212 cached bars (limit 2,500,000 per page, resumes at 2,187,500 or fewer)')), JSON.stringify(notes))
     h.run('onLocalStatus("x", { state: "paused", code: "value_budget" })')
     assert.match(h.run('pluginStateEl.textContent'), /indicator issue/)
-    assert.match(h.run('pluginStateEl.title'), /not running: needs 2\.4M values/)
+    assert.match(h.run('pluginStateEl.title'), /not running: needs 2,402,000 values/)
+    // The row of the menu stays short, and carries the exact numbers in its tooltip.
+    h.run('indicatorMenu = { render: items => { globalThis.__rows = items } }; renderIndicatorMenu()')
+    const row = JSON.parse(h.run(`JSON.stringify(globalThis.__rows.find(r => r.id === ${JSON.stringify(id)}))`))
+    assert.match(row.meta, / · not running: needs 2\.4M values for 1201 cached bars \(limit 1\.5M per indicator, resumes at 1\.3M or fewer\)$/)
+    assert.match(row.title, / · not running: needs 2,402,000 values for 1,201 cached bars \(limit 1,500,000 per indicator, resumes at 1,312,500 or fewer\)$/)
+    const paged = JSON.parse(h.run(`JSON.stringify(globalThis.__rows.find(r => r.id !== ${JSON.stringify(id)} && / not running/.test(r.meta)))`))
+    assert.match(paged.meta, /resumes at 2\.2M or fewer\)$/)
+    assert.match(paged.title, /limit 2,500,000 per page, resumes at 2,187,500 or fewer\)$/)
 })
 
 test('recovery hands the order-book panel the records as they are now, with requirements resolved again', () => {

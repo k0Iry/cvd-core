@@ -1617,9 +1617,15 @@ async function setLocalParamsNow(id, values) {
 // times the bars cached now): `{ need, limit, scope, bars }`, else null.
 const pluginBudget = id => localCompute?.runtime(id)?.budget ?? null
 const millions = n => `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`
-const budgetText = b => b.scope === "page"
-    ? `its ${millions(b.own)} values would bring the page to ${millions(b.need)} for ${b.bars} cached bars (limit ${millions(b.limit)} per page, resumes at ${millions(b.resume)} or fewer)`
-    : `needs ${millions(b.need)} values for ${b.bars} cached bars (limit ${millions(b.limit)} per indicator, resumes at ${millions(b.resume)} or fewer)`
+const exactCount = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+// Rounded where it is read at a glance (a row of the menu). Exact in a tooltip:
+// "resumes at 2.2M" does not say whether 2,187,500 has been reached.
+const budgetText = (b, exact = false) => {
+    const n = exact ? exactCount : millions, bars = exact ? exactCount(b.bars) : b.bars
+    return b.scope === "page"
+        ? `its ${n(b.own)} values would bring the page to ${n(b.need)} for ${bars} cached bars (limit ${n(b.limit)} per page, resumes at ${n(b.resume)} or fewer)`
+        : `needs ${n(b.need)} values for ${bars} cached bars (limit ${n(b.limit)} per indicator, resumes at ${n(b.resume)} or fewer)`
+}
 const RUNTIME_NOTES = {
     recovering: "Indicator runtime restarting after a failure; price data is not affected",
     stopped: "Indicator runtime stopped after repeated failures; price data is not affected. Disable indicators you do not need, then click here to retry",
@@ -1634,7 +1640,8 @@ function pluginStateSummary() {
         const fault = pluginFault(plugin)
         if (fault && pluginEnabled(plugin)) { const dt = pluginDiagText(plugin); notes.push(`${plugin.label} ${faultText(fault)}${dt ? ` · diagnostic: ${dt}` : ""}`) }
         const budget = pluginEnabled(plugin) ? pluginBudget(plugin.id) : null
-        if (budget) notes.push(`${plugin.label} not running: ${budgetText(budget)}. It resumes by itself when fewer bars are cached or other indicators are disabled`)
+        // Read as a tooltip (the badge's title): exact numbers.
+        if (budget) notes.push(`${plugin.label} not running: ${budgetText(budget, true)}. It resumes by itself when fewer bars are cached or other indicators are disabled`)
     }
     return notes
 }
@@ -1687,13 +1694,14 @@ function renderIndicatorMenu() {
             const fault = pluginFault(plugin)
             const held = record.enabled ? heldBars.get(record.id) : undefined
             const state = localCompute?.runtime(plugin.id)?.state
-            const budget = record.enabled && !held ? pluginBudget(plugin.id) : null
+            // Shown on the row only when nothing above it explains the row already.
+            const budget = record.enabled && !held && localRuntime.state === "ok" ? pluginBudget(plugin.id) : null
             const live = held ? ` · not running: ${held}` : record.enabled && localRuntime.state !== "ok" ? ` · runtime ${localRuntime.state}`
                 : budget ? ` · not running: ${budgetText(budget)}`
                 : record.enabled && !fault && state === "starting" ? " · starting" : ""
             const dt = fault ? pluginDiagText(plugin) : ""
             return { id: plugin.id, name: plugin.label, meta: fault ? `${plugin.version} · ${faultText(fault)}` : `${plugin.version}${live}`,
-                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}${held ? `${live}. File and settings are kept.` : ""}`,
+                title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}${held ? `${live}. File and settings are kept.` : ""}${budget ? ` · not running: ${budgetText(budget, true)}` : ""}`,
                 checked: record.enabled === true, disabled: false, fault: !!fault, diag: dt,
                 params: (record.descriptor.params ?? []).map(spec => ({ ...spec, value: record.params?.[spec.key] })) }
         }),
