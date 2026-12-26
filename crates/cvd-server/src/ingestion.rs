@@ -272,14 +272,7 @@ pub(crate) async fn sweep_cold_source(
     // 1. Event-time final: close buckets that precede the open second.
     let closed = engine.take_crossed_buckets();
     if !closed.is_empty() {
-        let pending: Vec<_> = closed
-            .iter()
-            .map(|(tf, bar)| crate::persistence::PendingBar::new(exchange, market, symbol, *tf, bar))
-            .collect();
-        while let Err(error) = state.outbox.enqueue_batch(&pending).await {
-            eprintln!("outbox enqueue failed; cold flush paused without discarding bars: {error}");
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
+        crate::enqueue_closed(state, exchange, market, symbol, &closed).await;
         for (tf, bar) in closed {
             crate::push_publish(state, exchange, market, symbol, tf, bar).await;
         }

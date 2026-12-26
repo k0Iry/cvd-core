@@ -90,6 +90,17 @@ For indicators, follow [Import and enable](../README.md#use-indicators).
 not on the status code. It is normally `false` during startup, source recovery or
 while bars wait to be written; do not restart the container for that.
 
+Two counters in `/health` mean closed bars are missing from the database. Neither
+changes `"healthy"` (the pipeline keeps running), so alert on them as well:
+
+| Field | Meaning | What to do |
+| --- | --- | --- |
+| `rejected_pending_bars` | Outbox rows that can never be written: the row cannot be read, or the database refuses that one row. Each was set aside so the rows behind it and start-up are not held up. Survives restarts. | The rows are kept with their reason in table `rejected_pending_bars` of the outbox file (`id`, `payload`, `reason`, `rejected_at_ms`); read them with any SQLite client. The log has one line per row. Delete a row there once it is dealt with. |
+| `refused_bars` | Closed bars that could not enter the outbox because a value is not a finite number. Counted since start. Their buckets are published as invalid. | Check the log line for the source and time. A restart re-seeds that source from the database. |
+
+A database that is down, slow or missing its table is not such a case: those bars
+stay in `pending_bars` and are retried until they are written.
+
 The image's built-in health check uses `/livez`.
 
 ## Reverse proxy and caching

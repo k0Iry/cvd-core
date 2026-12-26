@@ -104,7 +104,7 @@ fn m1_time(start: i64) -> i64 {
     start + 59
 }
 
-async fn with_private_db<F, Fut>(f: F)
+pub(crate) async fn with_private_db<F, Fut>(f: F)
 where
     F: FnOnce(PgPool) -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -127,7 +127,7 @@ where
     }
 }
 
-async fn app(db: PgPool) -> Arc<AppState> {
+pub(crate) async fn app(db: PgPool) -> Arc<AppState> {
     let mut state = tests::state().await;
     state.db = db;
     Arc::new(state)

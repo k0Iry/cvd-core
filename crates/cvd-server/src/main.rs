@@ -21,6 +21,8 @@ mod orderbook;
 #[cfg(test)]
 mod orderbook_served_tests;
 #[cfg(test)]
+mod outbox_isolation_tests;
+#[cfg(test)]
 mod overlay_validity_tests;
 mod persistence;
 mod quality;
@@ -1956,6 +1958,10 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
     let pending = state.outbox.pending_count().await;
     let retired = state.outbox.retired_count().await;
+    // Bars the database will not have: rows set aside at delivery (they survive
+    // restarts) and closed bars that never entered the outbox (since start).
+    let rejected = state.outbox.rejected_count().await;
+    let refused = state.outbox.refused_count();
     // A stop makes the server unready at once, even while startup is still storing the flag.
     let ready = state.ready.load(Ordering::Acquire) && !state.stop.is_stopping();
     let healthy = ready
@@ -1966,7 +1972,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 && source["last_trade_ms"].as_i64().is_some_and(|time| Utc::now().timestamp_millis() - time < 90_000)
         });
     Json(
-        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "sources": sources}),
+        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "rejected_pending_bars": rejected.ok(), "refused_bars": refused, "sources": sources}),
     )
 }
 
@@ -2489,14 +2495,9 @@ pub async fn flush_second(
         }
         live.push((tf, make_live_bar(bucket, tf, ts_ms_flush, current_cvd)));
     }
-    let pending: Vec<_> =
-        closed.iter().map(|(tf, bar)| persistence::PendingBar::new(exchange, market, symbol, *tf, bar)).collect();
-    while let Err(error) = state.outbox.enqueue_batch(&pending).await {
-        eprintln!("outbox enqueue failed; ingestion paused without discarding bars: {error}");
-        sleep(Duration::from_secs(1)).await;
-    }
+    let _enqueued = enqueue_closed(state, exchange, market, symbol, &closed).await;
     #[cfg(test)]
-    if !pending.is_empty() {
+    if _enqueued > 0 {
         persistence::failpoint::hit(persistence::failpoint::Stage::AfterOutboxCommitBeforePublish).await;
     }
     for (tf, bar) in closed {
@@ -2504,6 +2505,66 @@ pub async fn flush_second(
     }
     for (tf, bar) in live {
         broadcast_live_payload(state, exchange, market, symbol, tf, bar).await;
+    }
+}
+
+/// Makes closed bars durable before they are published; returns how many
+/// entered the outbox.
+///
+/// The caller holds its source's engine lock, so this decides how long that
+/// source stops ingesting. Two failures, two reactions:
+///
+/// * The outbox cannot take the batch now (full, or its file failed): wait and
+///   offer the same bars again. Nothing is discarded; ingestion of this source
+///   pauses until persistence catches up.
+/// * A bar can never enter it (a non-finite number): offering it again would
+///   pause the source forever. It is left out, counted and logged, and
+///   publication then marks its bucket invalid, as for any non-renderable bar.
+///   The others of the batch are stored.
+pub(crate) async fn enqueue_closed(
+    state: &AppState,
+    exchange: Exchange,
+    market: Market,
+    symbol: Symbol,
+    closed: &[(Tf, Bar)],
+) -> usize {
+    let mut pending = Vec::with_capacity(closed.len());
+    let mut refused = 0;
+    for (tf, bar) in closed {
+        let candidate = persistence::PendingBar::new(exchange, market, symbol, *tf, bar);
+        match candidate.refusal() {
+            None => pending.push(candidate),
+            Some(reason) => {
+                refused += 1;
+                eprintln!(
+                    "closed bar left out of the outbox ({} {} {} {} time={}): {reason}; its bucket is published as invalid",
+                    exchange.as_str(),
+                    market.as_str(),
+                    symbol.as_str(),
+                    tf.as_str(),
+                    bar.time
+                );
+            }
+        }
+    }
+    if refused > 0 {
+        state.outbox.note_refused(refused);
+    }
+    loop {
+        match state.outbox.enqueue_batch(&pending).await {
+            Ok(()) => return pending.len(),
+            Err(persistence::EnqueueError::Unavailable(error)) => {
+                eprintln!("outbox enqueue failed; ingestion paused without discarding bars: {error:#}");
+                sleep(Duration::from_secs(1)).await;
+            }
+            // Not reachable while both sides ask `PendingBar::refusal`. Should
+            // they ever disagree, this must still not become the endless retry.
+            Err(persistence::EnqueueError::Refused(reason)) => {
+                eprintln!("outbox refused a batch its caller admitted ({reason}); {} bars not stored", pending.len());
+                state.outbox.note_refused(pending.len());
+                return 0;
+            }
+        }
     }
 }
 

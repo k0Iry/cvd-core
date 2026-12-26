@@ -1,4 +1,12 @@
-use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::Path,
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -35,11 +43,50 @@ impl PendingBar {
             bar: BarRow::from(bar),
         }
     }
+
+    /// Why this bar can never enter the outbox, if so. The answer depends on
+    /// the bar alone, so it is the same on every retry.
+    pub fn refusal(&self) -> Option<&'static str> {
+        if self.exchange == "coinbase" && self.market == "usdm" {
+            return Some("retired Coinbase INTX bars cannot enter the active outbox");
+        }
+        if self.bar.trades < 0 || !crate::Bar::from(self.bar.clone()).is_renderable() {
+            return Some("invalid bar cannot enter durable outbox");
+        }
+        None
+    }
 }
+
+/// Why an enqueue did not happen. The two cases need opposite reactions, so
+/// they are told apart by type and not by message.
+#[derive(Debug)]
+pub enum EnqueueError {
+    /// A bar of the batch can never be stored ([`PendingBar::refusal`]).
+    /// Retrying is useless; nothing of the batch was written.
+    Refused(&'static str),
+    /// The outbox cannot take the batch now (full, or its file failed).
+    /// Nothing was written; the same batch can be offered again.
+    Unavailable(anyhow::Error),
+}
+
+impl std::fmt::Display for EnqueueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(reason) => f.write_str(reason),
+            Self::Unavailable(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for EnqueueError {}
 
 pub struct Outbox {
     pub(crate) pool: SqlitePool,
     notify: Notify,
+    /// Closed bars left out of the outbox since start ([`Outbox::note_refused`]).
+    refused: AtomicU64,
+    /// Rows the queue may hold (`MAX_PENDING_BARS`; tests lower it).
+    limit: AtomicI64,
 }
 
 impl Outbox {
@@ -63,13 +110,21 @@ impl Outbox {
         sqlx::query("CREATE TABLE IF NOT EXISTS retired_pending_bars (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
             .execute(&pool)
             .await?;
+        // Rows that can never be delivered (see `deliver_one`): kept verbatim,
+        // with the reason, out of the way of every row behind them.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rejected_pending_bars (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, \
+             reason TEXT NOT NULL, rejected_at_ms INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await?;
         let mut transaction = pool.begin().await?;
         sqlx::query("INSERT INTO retired_pending_bars (id, payload) SELECT id, payload FROM pending_bars WHERE CASE WHEN json_valid(payload) THEN json_extract(payload, '$.exchange') END = 'bybit' OR (CASE WHEN json_valid(payload) THEN json_extract(payload, '$.exchange') END = 'coinbase' AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.market') END = 'usdm')")
             .execute(&mut *transaction).await?;
         sqlx::query("DELETE FROM pending_bars WHERE CASE WHEN json_valid(payload) THEN json_extract(payload, '$.exchange') END = 'bybit' OR (CASE WHEN json_valid(payload) THEN json_extract(payload, '$.exchange') END = 'coinbase' AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.market') END = 'usdm')")
             .execute(&mut *transaction).await?;
         transaction.commit().await?;
-        Ok(Self { pool, notify: Notify::new() })
+        Ok(Self { pool, notify: Notify::new(), refused: AtomicU64::new(0), limit: AtomicI64::new(MAX_PENDING_BARS) })
     }
 
     #[cfg(test)]
@@ -78,33 +133,43 @@ impl Outbox {
     }
 
     #[cfg(test)]
-    async fn enqueue(&self, bar: &PendingBar) -> Result<()> {
+    async fn enqueue(&self, bar: &PendingBar) -> std::result::Result<(), EnqueueError> {
         self.enqueue_batch(std::slice::from_ref(bar)).await
     }
 
-    pub async fn enqueue_batch(&self, bars: &[PendingBar]) -> Result<()> {
-        self.enqueue_with_limit(bars, MAX_PENDING_BARS).await
+    /// All of `bars` in one transaction, or none.
+    pub async fn enqueue_batch(&self, bars: &[PendingBar]) -> std::result::Result<(), EnqueueError> {
+        self.enqueue_with_limit(bars, self.limit.load(Ordering::Relaxed)).await
     }
 
-    async fn enqueue_with_limit(&self, bars: &[PendingBar], limit: i64) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn set_limit(&self, rows: i64) {
+        self.limit.store(rows, Ordering::Relaxed);
+    }
+
+    async fn enqueue_with_limit(&self, bars: &[PendingBar], limit: i64) -> std::result::Result<(), EnqueueError> {
+        if let Some(reason) = bars.iter().find_map(PendingBar::refusal) {
+            return Err(EnqueueError::Refused(reason));
+        }
+        self.insert(bars, limit).await.map_err(EnqueueError::Unavailable)
+    }
+
+    /// Closed bars the caller left out of the outbox because they can never
+    /// enter it. Counted for `/health`: each one is a bar the database will
+    /// not have.
+    pub fn note_refused(&self, bars: usize) {
+        self.refused.fetch_add(bars as u64, Ordering::Relaxed);
+    }
+
+    pub fn refused_count(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    async fn insert(&self, bars: &[PendingBar], limit: i64) -> Result<()> {
         if bars.is_empty() {
             return Ok(());
         }
-        anyhow::ensure!(
-            bars.iter().all(|bar| !(bar.exchange == "coinbase" && bar.market == "usdm")),
-            "retired Coinbase INTX bars cannot enter the active outbox"
-        );
-        let payloads: Vec<_> = bars
-            .iter()
-            .map(|pending| {
-                let bar = &pending.bar;
-                anyhow::ensure!(
-                    bar.trades >= 0 && crate::Bar::from(bar.clone()).is_renderable(),
-                    "invalid bar cannot enter durable outbox"
-                );
-                Ok(serde_json::to_string(pending)?)
-            })
-            .collect::<Result<_>>()?;
+        let payloads: Vec<_> = bars.iter().map(serde_json::to_string).collect::<std::result::Result<_, _>>()?;
         let mut transaction = self.pool.begin().await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_bars").fetch_one(&mut *transaction).await?;
         anyhow::ensure!(count + payloads.len() as i64 <= limit, "outbox full; ingestion is waiting for persistence");
@@ -129,6 +194,29 @@ impl Outbox {
         Ok(sqlx::query_scalar("SELECT COUNT(*) FROM retired_pending_bars").fetch_one(&self.pool).await?)
     }
 
+    pub async fn rejected_count(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM rejected_pending_bars").fetch_one(&self.pool).await?)
+    }
+
+    /// Takes a row that can never be delivered out of the queue, in one
+    /// transaction: nothing is discarded, and the rows behind it are free.
+    async fn reject(&self, id: i64, reason: &str) -> Result<()> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO rejected_pending_bars (id, payload, reason, rejected_at_ms) \
+             SELECT id, payload, ?, ? FROM pending_bars WHERE id = ?",
+        )
+        .bind(reason)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("DELETE FROM pending_bars WHERE id = ?").bind(id).execute(&mut *transaction).await?;
+        transaction.commit().await?;
+        eprintln!("outbox row {id} can never be delivered and was set aside in rejected_pending_bars: {reason}");
+        Ok(())
+    }
+
     async fn deliver_one<Writer, WriteFuture>(&self, writer: Writer) -> Result<bool>
     where
         Writer: FnOnce(PendingBar) -> WriteFuture,
@@ -140,7 +228,24 @@ impl Outbox {
         let Some((id, payload)) = row else {
             return Ok(false);
         };
-        writer(serde_json::from_str(&payload)?).await?;
+        // A failure that belongs to this row and would repeat on every retry
+        // must not hold the queue: the head row would block every bar behind it,
+        // and start-up, forever. Such a row is set aside with its reason.
+        // Every other failure is returned and the row stays where it is.
+        let pending = match serde_json::from_str(&payload) {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.reject(id, &format!("unreadable payload: {error}")).await?;
+                return Ok(true);
+            }
+        };
+        if let Err(error) = writer(pending).await {
+            let Some(reason) = row_refused(&error) else {
+                return Err(error);
+            };
+            self.reject(id, &reason).await?;
+            return Ok(true);
+        }
         #[cfg(test)]
         failpoint::hit(failpoint::Stage::AfterPgUpsert).await;
         sqlx::query("DELETE FROM pending_bars WHERE id = ?").bind(id).execute(&self.pool).await?;
@@ -199,6 +304,19 @@ async fn wait_sealed(seal: &mut watch::Receiver<bool>) {
     if abandoned {
         std::future::pending::<()>().await;
     }
+}
+
+/// The database's answer when it is about this row and will be the same on
+/// every retry: a data exception (SQLSTATE class 22) or an integrity constraint
+/// violation (class 23). Everything else is retried: a lost connection, a
+/// timeout, a shutdown, exhausted resources, and also a schema that is wrong
+/// for every row alike (setting the whole queue aside would help nobody).
+fn row_refused(error: &anyhow::Error) -> Option<String> {
+    let database = error.downcast_ref::<sqlx::Error>()?.as_database_error()?;
+    // PostgreSQL's SQLSTATE only: other drivers number their errors differently.
+    let code = database.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()?.code();
+    (code.starts_with("22") || code.starts_with("23"))
+        .then(|| format!("the database refuses this row ({code}): {}", database.message()))
 }
 
 async fn persist_bar(db: &PgPool, pending: PendingBar) -> Result<()> {
@@ -375,6 +493,100 @@ mod tests {
             .await
             .unwrap());
         assert!(!reopened.deliver_one(|_| async { panic!("already acknowledged") }).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unreadable_rows_are_set_aside_verbatim_and_free_the_queue_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("outbox.sqlite");
+        let outbox = Outbox::open(&path).await.unwrap();
+        let good = PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &crate::tests::bar(59, 42.0));
+        // Not JSON at all, and JSON of another shape (a payload this version
+        // cannot read: a field it needs is missing).
+        let mut older = serde_json::to_value(&good).unwrap();
+        older["bar"].as_object_mut().unwrap().remove("buy_volume_base");
+        let unreadable = ["not json".to_string(), serde_json::to_string(&older).unwrap()];
+        for payload in &unreadable {
+            sqlx::query("INSERT INTO pending_bars(payload) VALUES (?)")
+                .bind(payload)
+                .execute(&outbox.pool)
+                .await
+                .unwrap();
+        }
+        outbox.enqueue(&good).await.unwrap();
+        // Each unreadable row is progress (it left the queue) without a write.
+        for _ in &unreadable {
+            assert!(outbox.deliver_one(|_| async { panic!("an unreadable row reaches no writer") }).await.unwrap());
+        }
+        assert_eq!((outbox.pending_count().await.unwrap(), outbox.rejected_count().await.unwrap()), (1, 2));
+        outbox.pool.close().await;
+        // Nothing comes back into the queue on reopen, and nothing is lost.
+        let reopened = Outbox::open(&path).await.unwrap();
+        let kept: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT payload, reason, rejected_at_ms FROM rejected_pending_bars ORDER BY id")
+                .fetch_all(&reopened.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), unreadable, "payloads kept verbatim");
+        assert!(kept.iter().all(|row| row.1.starts_with("unreadable payload: ") && row.2 > 0), "{kept:?}");
+        assert!(kept[1].1.contains("buy_volume_base"), "the reason names what could not be read: {}", kept[1].1);
+        assert!(reopened
+            .deliver_one(|pending| async move {
+                assert_eq!(pending.bar.cvd_usdt, 42.0);
+                Ok(())
+            })
+            .await
+            .unwrap());
+        assert_eq!((reopened.pending_count().await.unwrap(), reopened.rejected_count().await.unwrap()), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_is_not_about_the_row_sets_nothing_aside() {
+        let outbox = Outbox::memory().await;
+        let bar = PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &crate::tests::bar(59, 42.0));
+        outbox.enqueue(&bar).await.unwrap();
+        // Database unreachable, a timeout, an error of another driver that
+        // happens to carry a code: none of them says anything about this row.
+        let other_driver = sqlx::query("INSERT INTO pending_bars (id, payload) VALUES (1, NULL)")
+            .execute(&outbox.pool)
+            .await
+            .expect_err("a constraint of the outbox's own SQLite file");
+        assert!(other_driver.as_database_error().is_some());
+        let mut failures = vec![anyhow::anyhow!("database unavailable"), anyhow::Error::from(other_driver)];
+        failures.push(anyhow::Error::from(sqlx::Error::PoolTimedOut));
+        for failure in failures {
+            let shown = format!("{failure:#}");
+            let error = outbox.deliver_one(|_| async move { Err(failure) }).await.expect_err("returned to the caller");
+            assert_eq!(format!("{error:#}"), shown);
+            assert_eq!((outbox.pending_count().await.unwrap(), outbox.rejected_count().await.unwrap()), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_tells_a_bar_that_can_never_enter_from_an_outbox_that_cannot_take_it_now() {
+        let outbox = Outbox::memory().await;
+        let good = PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &crate::tests::bar(59, 1.0));
+        let mut invalid = crate::tests::bar(119, 2.0);
+        invalid.price_close = f64::NAN;
+        let invalid = PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &invalid);
+        let mut retired = serde_json::to_value(&good).unwrap();
+        (retired["exchange"], retired["market"]) = ("coinbase".into(), "usdm".into());
+        let retired: PendingBar = serde_json::from_value(retired).unwrap();
+        assert_eq!(good.refusal(), None);
+        for (bar, reason) in [
+            (&invalid, "invalid bar cannot enter durable outbox"),
+            (&retired, "retired Coinbase INTX bars cannot enter the active outbox"),
+        ] {
+            assert_eq!(bar.refusal(), Some(reason));
+            assert!(matches!(outbox.enqueue(bar).await, Err(EnqueueError::Refused(r)) if r == reason));
+        }
+        // Full is about the outbox, not about the bar: the same bar fits later.
+        outbox.enqueue_with_limit(std::slice::from_ref(&good), 1).await.unwrap();
+        let full = outbox.enqueue_with_limit(std::slice::from_ref(&good), 1).await.expect_err("no room");
+        assert!(matches!(&full, EnqueueError::Unavailable(_)), "{full}");
+        assert_eq!(full.to_string(), "outbox full; ingestion is waiting for persistence");
+        assert_eq!(outbox.pending_count().await.unwrap(), 1);
+        outbox.enqueue_with_limit(std::slice::from_ref(&good), 2).await.unwrap();
     }
 
     #[tokio::test]
