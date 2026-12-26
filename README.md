@@ -87,6 +87,9 @@ and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
   if they are not found) and an ordinary user: PostgreSQL does not run as root.
   After changing a dependency, run `python3 scripts/third-party-licenses.py` and
   commit `THIRD_PARTY_LICENSES.txt`; the lint gate checks that it matches.
+  `crates/browser-coordinator` is its own workspace with its own `Cargo.lock`;
+  the lint gate also checks that it locks the same versions as the main one
+  (`scripts/check-lock-versions.py` says how to fix a difference).
   The browser checks are in [frontend-plugins.md](docs/frontend-plugins.md) and
   [plugin-wasm-v1.md](docs/plugin-wasm-v1.md#7-host-foundation-gate).
 - License: Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

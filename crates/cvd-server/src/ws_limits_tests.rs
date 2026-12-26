@@ -161,9 +161,22 @@ async fn connections_beyond_the_limit_are_refused_until_one_closes() {
     .expect("the slot is released");
     let mut third = connect(addr, CHART).await.unwrap();
     assert!(still_open(&mut third).await);
-    // A request that is not a valid selection takes no slot.
-    assert!(connect(addr, "/ws?exchange=nowhere").await.is_err());
+    // A request that is not a valid selection is refused as that, and takes no
+    // slot. The slots are full here, so the status tells the two refusals
+    // apart: the selection is checked before a slot is asked for.
+    assert_eq!(refused(connect(addr, "/ws?exchange=nowhere").await), (400, None));
     assert_eq!(state.sockets.chart.open(), 2);
+    // With a slot free it is the same answer, and the slot stays free.
+    third.close(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.sockets.chart.open() == 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the slot is released");
+    assert_eq!(refused(connect(addr, "/ws?exchange=nowhere").await), (400, None));
+    assert_eq!(state.sockets.chart.open(), 1);
     server.abort();
 }
 

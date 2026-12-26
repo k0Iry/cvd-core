@@ -192,15 +192,18 @@ trusted coordinator on the main thread). If it fails with a WebAssembly trap or 
 unreadable reply:
 
 * Every indicator value is withdrawn at once; nothing computed before the failure
-  stays on screen as current. The order-book panel withdraws its levels and says
-  the runtime is not running.
+  stays on screen as current. The order-book panel withdraws its levels at the
+  same moment and says, where they were, **Runtime restarting…** or **Runtime
+  stopped** with the reason.
 * The status badge shows **Indicators restarting…**. The connection status is
   unchanged: this is not a reconnect, and no history is requested again.
 * The runtime is restarted once and the enabled indicators recompute from the bars
   already cached.
 * A second failure within two minutes is not retried. The badge becomes
   **Indicators stopped · Retry**; clicking it (or Enter/Space) starts the runtime
-  again. Until then the page is price-only.
+  again. Until then the page is price-only. If an order-book indicator is
+  enabled, its panel shows the same **Retry** under **Runtime stopped**; the
+  panel is shown for as long as one is enabled, also when none could be started.
 * Installed indicators, their parameters and which ones are enabled are never
   changed by a runtime failure, and no indicator is marked faulty for it: the
   indicator that happened to be running is not necessarily the cause.

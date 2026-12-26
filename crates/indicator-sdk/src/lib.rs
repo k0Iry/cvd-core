@@ -14,6 +14,7 @@ pub mod abi;
 pub mod author;
 /// Live order-book plugin contract (`OP_BOOK`, opt-in `OP_BOOK_UPDATE`).
 pub mod book;
+pub mod live_window;
 pub mod model;
 pub mod plugin;
 /// Standalone browser WASM ABI (`cvd-wasm` v1) glue.

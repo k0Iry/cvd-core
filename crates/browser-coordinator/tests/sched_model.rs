@@ -137,7 +137,7 @@ const RELOADS: [&str; 5] = ["superseded", "stale", "replaced", "disabled", "term
 const FATAL: [&str; 3] = ["trap", "timeout", "invalid_output"];
 const NONFATAL: [&str; 3] = ["sequence_gap", "stale_revision", "invalid_input"];
 /// app.js LIVE_REPLACE_DEPTH: deeper same-time corrections move the history basis.
-const REPLACE_DEPTH: usize = 65;
+const REPLACE_DEPTH: usize = cvd_indicator_sdk::live_window::LIVE_REPLACE_DEPTH;
 
 fn events<'a>(r: &'a Value, kind: &str) -> Vec<&'a Value> { r["events"].as_array().map(|a| a.iter().filter(|e| e["ev"] == kind).collect()).unwrap_or_default() }
 

@@ -168,7 +168,7 @@ function priceDigits(rows) {
 // `bookSupported(source)` is the page catalog's explicit Book capability
 // (app.js owns the source list); the default fails closed. The server's
 // /book admission remains final.
-export function createBookPanel({ host, coord, container, wsUrl, bookSupported = () => false, WebSocketImpl = globalThis.WebSocket, now = () => Date.now(), timers = globalThis, onChange = null }) {
+export function createBookPanel({ host, coord, container, wsUrl, bookSupported = () => false, WebSocketImpl = globalThis.WebSocket, now = () => Date.now(), timers = globalThis, onChange = null, onRetry = null }) {
     const plugins = new Map() // id -> { id, name, loadKey, spec, instance, inflight: Map(token -> frame), shown: { token, frame, out } | null,
     //   delta: loaded descriptor declares context.book_delta, held: token of the book its Worker holds | null }
     let source = null
@@ -225,6 +225,16 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     const book = (cmd, args) => { try { return coord.book(cmd, args) } catch (error) { if (error?.code === "coordinator_down") return DOWN; throw error } }
 
     const active = () => plugins.size > 0
+    // Health of the indicator runtime as the page reports it (host-bridge.js
+    // `health`): ok | recovering | stopped, with the reason of the failure.
+    let runtime = { state: "ok", reason: null }
+    // What the page last asked for (see setPlugins).
+    let wanted = []
+    // The runtime is not running and the page wants order-book indicators:
+    // nothing can be computed, and the panel says so where the levels were,
+    // even when no indicator could be started at all.
+    const runtimeDown = () => (runtime.state !== "ok" || status.state === "runtime") && (wanted.length > 0 || active())
+    let runtimeNote = null
     const srcKey = s => s ? `${s.exchange}/${s.market}/${s.symbol}` : ""
 
     function withdraw() {
@@ -476,7 +486,6 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     // What the page last asked for. Kept apart from `plugins` (the instances
     // actually started): while the runtime is down nothing starts, and a
     // restart must bring back the latest choice, not the last one that ran.
-    let wanted = []
     function setPlugins(specs) {
         wanted = specs
         const r = book("plugins", { list: specs.map(s => ({ id: s.id, load_key: s.loadKey, requires: s.requires ?? [] })) })
@@ -607,8 +616,9 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         const sig = JSON.stringify([...views.values()].map(v => [v.plugin, v.fault, v.hint]))
         if (sig !== faultSig) { faultSig = sig; if (onChange) onChange() }
         if (!container || typeof container.replaceChildren !== "function") return
-        container.hidden = !active()
-        if (!active()) { if (container.firstChild) container.replaceChildren(); head = null; return }
+        const down = runtimeDown()
+        container.hidden = !active() && !down
+        if (container.hidden) { if (container.firstChild) container.replaceChildren(); head = null; return }
         const doc = container.ownerDocument
         const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e }
         const setText = (e, t) => { if (e.textContent !== t) e.textContent = t }
@@ -618,6 +628,27 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         setText(head.lastChild, statusText())
         head.dataset.state = status.state
         const blocks = [head]
+        if (down) {
+            // Where the levels were: what happened, why, and how to try again.
+            // (Not `book-runtime`: that is the head's status class in this state.)
+            const stopped = runtime.state === "stopped"
+            if (!runtimeNote) {
+                const retry = el("button", "book-retry", "Retry")
+                retry.type = "button"
+                retry.addEventListener("click", () => { if (runtime.state === "stopped") onRetry?.() })
+                runtimeNote = el("div", "book-outage")
+                runtimeNote.setAttribute("role", "status")
+                runtimeNote.append(el("div", "book-outage-title"), el("div", "book-outage-reason"), retry)
+            }
+            const [title, reason, retry] = runtimeNote.children
+            setText(title, stopped ? "Runtime stopped" : "Runtime restarting…")
+            setText(reason, stopped
+                ? `The indicator runtime stopped after repeated failures${runtime.reason ? ` (${runtime.reason})` : ""}. Order-book levels are withdrawn; price data is not affected.`
+                : "The indicator runtime failed and is restarting. Order-book levels are withdrawn until it is back.")
+            retry.hidden = !stopped || !onRetry
+            runtimeNote.dataset.state = stopped ? "stopped" : "recovering"
+            blocks.push(runtimeNote)
+        }
         for (const p of plugins.values()) {
             if (!p.dom) { const b = el("div", "book-plugin"); b.dataset.plugin = p.id; b.append(el("div", "book-title")); p.dom = { box: b, shown: null } }
             const box = p.dom.box
@@ -720,6 +751,16 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     return {
         setPlugins,
         setSource,
+        // The page's report of the indicator runtime's health. The panel also
+        // notices a lost runtime by itself, at its next call; this tells it at
+        // once, with the reason, and tells it when the runtime gave up.
+        setRuntime(health) {
+            runtime = { state: String(health?.state ?? "ok"), reason: health?.reason ?? null }
+            // Withdraw the levels now, not at the next frame: nothing shown may
+            // pass for current once the runtime that admitted it is gone.
+            if (runtime.state !== "ok" && status.state !== "runtime" && (wanted.length > 0 || active())) setStatus("runtime")
+            else render()
+        },
         suspend,
         resume,
         metaAvailability,
@@ -737,7 +778,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             setPlugins(specs)
         },
         destroy() { clearPark(); disconnect(); if (viewTimer) { timers.clearTimeout(viewTimer); viewTimer = null } for (const p of plugins.values()) host.disable(p.instance); plugins.clear(); book("plugins", { list: [] }); render() },
-        state: () => ({ status: { ...status }, source: source && { ...source }, epoch, connected: !!ws, generation: lastFrame?.generation ?? null, seq: lastFrame?.seq ?? null,
+        state: () => ({ status: { ...status }, runtime: { ...runtime }, source: source && { ...source }, epoch, connected: !!ws, generation: lastFrame?.generation ?? null, seq: lastFrame?.seq ?? null,
             tickSize: lastFrame && frameMeta(lastFrame).length ? lastFrame.tick_size : null, meta: metaAvailability(),
             plugins: [...plugins.values()].map(p => {
                 const v = views.get(p.id), s = current(p)

@@ -8,7 +8,7 @@ import { createCoordinator } from '../static/wasm-host/host-bridge.js'
 // Real Rust coordinator (book admission authority) built by the gate.
 const COORD = fs.readFileSync(process.env.CVD_COORDINATOR_WASM || new URL('../static/wasm-host/cvd_browser_coordinator.wasm', import.meta.url))
 
-async function harness({ computeImpl, onChange, container = null, catalog = true, bookSupported = s => s.exchange === 'binance' && ['BTC', 'ETH'].includes(s.symbol) } = {}) {
+async function harness({ computeImpl, onChange, onRetry, container = null, catalog = true, bookSupported = s => s.exchange === 'binance' && ['BTC', 'ETH'].includes(s.symbol) } = {}) {
   const coord = await createCoordinator(COORD)
   const sockets = []
   class FakeWS { constructor(url) { this.url = String(url); this.closed = false; sockets.push(this) } close() { this.closed = true } }
@@ -22,7 +22,7 @@ async function harness({ computeImpl, onChange, container = null, catalog = true
     disable(inst) { calls.disable.push(inst) },
     supersede(inst, k, r) { calls.supersede.push([inst, k, r]); return 0 },
   }
-  const panel = createBookPanel({ host, coord, container, ...(catalog ? { bookSupported } : {}), wsUrl: s => `ws://x/book?symbol=${s.symbol}&market=${s.market}`, WebSocketImpl: FakeWS, timers, now: () => t, onChange })
+  const panel = createBookPanel({ host, coord, container, ...(catalog ? { bookSupported } : {}), wsUrl: s => `ws://x/book?symbol=${s.symbol}&market=${s.market}`, WebSocketImpl: FakeWS, timers, now: () => t, onChange, onRetry })
   return { panel, sockets, host, calls, advance, coord }
 }
 function rowsFor(b) { return { unit: b.base, best_bid: b.bids[0][0], best_ask: b.asks[0][0], rows: [{ price: b.asks[0][0], bid: 0, ask: b.asks[0][1] }, { price: b.bids[0][0], bid: b.bids[0][1], ask: 0 }] } }
@@ -683,4 +683,116 @@ test('recovery: the list the page gives at restart replaces what it resolved whi
   h.fail()
   await h.coord.restart(); h.panel.restart(); await flush()
   assert.deepEqual(h.panel.state().plugins.map(p => p.id), ['depth'])
+})
+
+// ---------------------------------------------------------- runtime notice
+// What the panel shows where its levels were while the indicator runtime is
+// not running: what happened, why, and a way to try again.
+const noteOf = root => root.kids.find(k => k.className === 'book-outage') ?? null
+const noteText = root => { const n = noteOf(root); return n && { state: n.dataset.state, title: n.kids[0].textContent, reason: n.kids[1].textContent, retry: n.kids[2].textContent, retryHidden: n.kids[2].hidden === true } }
+
+test('runtime stopped: the panel says so in place, with the reason and a Retry that asks once', async t => {
+  const { root } = fakeDom()
+  let retries = 0
+  const h = await downable(t, { container: root, onRetry: () => { retries++ } })
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  h.sockets[0].onmessage(frame('BTC', 1, 1)); await flush(); await flush()
+  assert.equal(root.hidden, false)
+  assert.equal(noteOf(root), null, 'no notice while the runtime is running')
+  assert.match(root.textContent, /bid 100/)
+
+  // The runtime fails and is restarting: levels go at once, not at the next frame.
+  h.fail()
+  h.panel.setRuntime({ state: 'recovering', failures: 1, reason: 'RuntimeError' })
+  assert.equal(h.panel.state().status.state, 'runtime')
+  assert.doesNotMatch(root.textContent, /bid 100/, 'levels withdrawn')
+  assert.deepEqual(noteText(root), { state: 'recovering', title: 'Runtime restarting…',
+    reason: 'The indicator runtime failed and is restarting. Order-book levels are withdrawn until it is back.', retry: 'Retry', retryHidden: true })
+  noteOf(root).kids[2].on.click()
+  assert.equal(retries, 0, 'nothing to retry while it is restarting by itself')
+
+  // It gave up.
+  h.panel.setRuntime({ state: 'stopped', failures: 4, reason: 'RuntimeError' })
+  assert.equal(root.hidden, false)
+  assert.equal(root.kids[0].className, 'book-head')
+  assert.equal(root.kids[1], noteOf(root), 'directly under the head, where the levels were')
+  // The head's status keeps its own class for this state; the notice must not share it.
+  assert.equal(root.kids[0].kids[1].className, 'book-status book-runtime')
+  assert.notEqual(noteOf(root).className, 'book-runtime')
+  assert.deepEqual(noteText(root), { state: 'stopped', title: 'Runtime stopped',
+    reason: 'The indicator runtime stopped after repeated failures (RuntimeError). Order-book levels are withdrawn; price data is not affected.', retry: 'Retry', retryHidden: false })
+  assert.deepEqual(h.panel.state().runtime, { state: 'stopped', reason: 'RuntimeError' })
+  noteOf(root).kids[2].on.click()
+  assert.equal(retries, 1)
+
+  // Retry worked: the notice goes and the indicator runs again.
+  h.panel.setRuntime({ state: 'recovering', failures: 0, reason: 'RuntimeError' })
+  assert.equal(noteText(root).title, 'Runtime restarting…')
+  await h.coord.restart()
+  h.panel.setRuntime({ state: 'ok', failures: 0, reason: null }); h.panel.restart(); await flush()
+  assert.equal(noteOf(root), null)
+  assert.equal(root.hidden, false)
+  h.sockets.at(-1).onmessage(frame('BTC', 1, 2)); await flush(); await flush()
+  assert.match(root.textContent, /bid 100/)
+})
+
+test('runtime stopped with nothing started: the panel is not left empty or hidden', async t => {
+  const { root } = fakeDom()
+  const h = await downable(t, { container: root, onRetry() {} })
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  // A restart that found the runtime down again: no indicator is running.
+  h.fail()
+  h.panel.restart(); await flush()
+  assert.deepEqual(h.panel.state().plugins, [])
+  h.panel.setRuntime({ state: 'stopped', failures: 4, reason: null })
+  assert.equal(root.hidden, false, 'wanted but not running is not "nothing to show"')
+  assert.equal(noteText(root).title, 'Runtime stopped')
+  assert.equal(noteText(root).reason, 'The indicator runtime stopped after repeated failures. Order-book levels are withdrawn; price data is not affected.')
+  // Even before the page reports the health, a panel that found the runtime
+  // down by itself says so.
+  const other = fakeDom()
+  const g = await downable(t, { container: other.root })
+  g.panel.setSource(BTC); g.panel.setPlugins([plugin]); await flush()
+  g.fail(); g.panel.restart(); await flush()
+  assert.equal(other.root.hidden, false)
+  assert.equal(noteText(other.root).title, 'Runtime restarting…')
+  assert.equal(noteText(other.root).retryHidden, true, 'no Retry without a way to retry')
+})
+
+test('runtime stopped with no order-book indicator enabled: the panel stays hidden', async t => {
+  const { root } = fakeDom()
+  const h = await downable(t, { container: root, onRetry() {} })
+  h.panel.setSource(BTC); h.panel.setPlugins([]); await flush()
+  h.fail()
+  h.panel.setRuntime({ state: 'stopped', failures: 4, reason: 'RuntimeError' })
+  assert.equal(root.hidden, true)
+  assert.equal(root.kids.length, 0)
+  assert.equal(h.panel.state().status.state, 'off')
+  // Enabled while it is stopped: now there is something to explain.
+  h.panel.setPlugins([plugin]); await flush()
+  assert.equal(root.hidden, false)
+  assert.equal(noteText(root).title, 'Runtime stopped')
+  // And disabled again.
+  h.panel.setPlugins([]); await flush()
+  assert.equal(root.hidden, true)
+})
+
+test('collapsed on a phone: every block under the head is hidden, the runtime notice included', async t => {
+  // The collapse is CSS only (mobile.js sets data-collapsed). A block the rule
+  // forgets stays visible in the collapsed bar, and in landscape is squeezed
+  // into the 44px rail with its Retry still focusable off screen.
+  const css = fs.readFileSync(new URL('../static/css/app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const hidden = new Set([...css.matchAll(/([^{}]+)\{\s*display:\s*none;\s*\}/g)].flatMap(m => m[1].split(',').map(s => s.trim())))
+  const { root } = fakeDom()
+  const h = await downable(t, { container: root, onRetry() {} })
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  const check = when => {
+    const classes = root.kids.map(k => k.className)
+    assert.equal(classes[0], 'book-head', when)
+    for (const c of classes.slice(1)) assert.ok(hidden.has(`.book-panel[data-collapsed] > .${c}`), `${when}: .${c} is not hidden when the panel is collapsed`)
+    return classes
+  }
+  assert.deepEqual(check('running'), ['book-head', 'book-plugin'])
+  h.fail(); h.panel.setRuntime({ state: 'stopped', failures: 4, reason: 'RuntimeError' })
+  assert.deepEqual(check('stopped'), ['book-head', 'book-outage', 'book-plugin'])
 })
