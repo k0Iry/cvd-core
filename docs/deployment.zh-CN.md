@@ -20,7 +20,20 @@ docker compose logs --tail=50 cvd
 
 重启后，Coinbase USDC 合约会从该来源自身已存的历史自动恢复，可能需要一段时间；
 工具栏显示 `Source recovering`，完成后显示 `Source live`。请保留数据库和 outbox，不要重置。
-服务器还需能访问公共 HTTPS `history.deribit.com`。
+服务器需要能访问[网络](#网络)一节列出的交易所。
+
+查看当前运行的版本（升级前后各看一次）：
+
+```bash
+curl -fsS http://127.0.0.1:8080/meta | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("version"), m.get("commit"))'
+```
+
+`commit` 是构建该镜像的提交（即镜像标签 `sha-<commit>`）；没有这个字段的旧版本会输出
+`None None`。服务器日志的第一行也会打印同样的信息。
+
+已有部署继续使用自己的 `compose.yaml`。当前版本的 compose 增加了日志轮转、更长的停止
+等待时间、只读容器，以及不带管理员权限的应用数据库角色；如需采用，见
+[采用当前的 compose 文件](#采用当前的-compose-文件)。
 
 服务器只支持当前的 `bars` 表结构，不会迁移或回填旧结构；确认新版本运行正常前，请保留备份。
 
@@ -39,8 +52,9 @@ curl -fsSLo .env "$base/.env.example" &&
 chmod 600 .env
 ```
 
-编辑 `.env`，将 `POSTGRES_PASSWORD` 设为足够长、适合放入 URL 的随机密码
-（例如用 `openssl rand -hex 24` 生成），然后启动：
+编辑 `.env`，将 `POSTGRES_PASSWORD` 和 `CVD_DB_PASSWORD` 设为两个不同的、足够长且适合放入 URL 的
+随机密码（例如各用 `openssl rand -hex 24` 生成一个）。前者属于数据库管理员；服务器使用后者，
+以一个只拥有自身数据表的角色连接。然后启动：
 
 ```bash
 docker compose config --quiet &&
@@ -96,7 +110,44 @@ ssh -N -L 8080:127.0.0.1:8080 user@server
 
 镜像内置的健康检查使用 `/livez`。
 
+## 网络
+
+入站：容器监听 8080 端口，compose 文件只把它发布在 `127.0.0.1` 上。其他访问请通过反向代理。
+
+出站：服务器需要以公共 HTTPS 和 WebSocket 访问下列主机。无法访问时，对应数据源会在
+`/health` 中表现为不断重连或一直处于恢复中。
+
+| 主机 | 端口 | 用途 |
+| --- | --- | --- |
+| `api.binance.com`、`fapi.binance.com`、`dapi.binance.com` | 443 | Binance 现货、U 本位、币本位：历史回放、品种信息与盘口快照 |
+| `stream.binance.com` | 9443 | Binance 现货实时成交与盘口 |
+| `fstream.binance.com`、`dstream.binance.com` | 443 | Binance U 本位、币本位实时成交与盘口 |
+| `api.exchange.coinbase.com`、`ws-feed.exchange.coinbase.com` | 443 | Coinbase 现货历史与实时成交 |
+| `drb.coinbase.com`、`streams.drb.coinbase.com` | 443 | Coinbase USDC 永续 |
+| `history.deribit.com` | 443 | Coinbase USDC 永续：长时间中断后的恢复 |
+
+页面本身不会请求任何其他主机：指标在浏览器中运行，来自你导入的文件。
+
 ## 反向代理与缓存
+
+有两个路径是 WebSocket，必须按 WebSocket 代理：`/ws`（图表）和 `/book`（订单簿）。其余都是
+普通 HTTP。nginx 示例：
+
+```nginx
+location ~ ^/(ws|book)$ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 75s;
+}
+location / {
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+`/ws` 每 15 秒发送一次心跳帧，读取超时只要大于这个间隔，空闲的图表连接就不会断开。缺少
+升级头时两个 WebSocket 都连不上，图表和订单簿面板都不会更新。
 
 服务器已对 HTML、CSS 和 JavaScript 进行 gzip 压缩，并设置 `Cache-Control`。反向代理
 应原样传递，不要用 `expires` 或自定义缓存规则覆盖。
@@ -119,8 +170,6 @@ JSON 压缩。校验清单时使用解压后的模块字节。
 质量证据时，不返回该字段。不提供 `quality` 查询参数。结构定义见
 [`history_quality.rs`](../crates/cvd-server/src/history_quality.rs)。
 
-图表 WebSocket `/ws` 始终每 15 秒发送一次心跳帧，反向代理的 WebSocket 读取超时应大于该间隔。
-
 **静态文件版本自动生成。**源码中所有资源 URL 都使用固定占位标记 `?v=local-wasm-27`，
 无需手动递增。构建时会将暂存副本中的标记改写为 `?v=local-wasm-<64 位十进制数字>`，
 由全部暂存资源（含两个真实 `.wasm` 文件）的哈希得出。内容相同则标记不变，
@@ -135,14 +184,56 @@ JSON 压缩。校验清单时使用解压后的模块字节。
 
 ## 停止与重启
 
-收到 `SIGTERM` 或 `SIGINT` 后，服务器会在限定时间内尝试优雅停止。容器的停止宽限期
-应至少为 10 秒。
+收到 `SIGTERM` 或 `SIGINT` 后，服务器会在 8 秒内尝试优雅停止。compose 文件给它 30 秒
+（`stop_grace_period`），给 PostgreSQL 一分钟完成检查点。Docker 默认的 10 秒在慢磁盘上
+余量很小；如果用其他方式运行，请至少给 15 秒。
 
 - 退出码 `0` 表示正常停止；非零表示 outbox 中仍有保留的 K 线、停止超时或发生错误，
   请查看日志。
 - 不会把未收盘的当前分钟强制写成不完整 K 线，也不保证保存该分钟的数据。
 - 保留 PostgreSQL 和 SQLite outbox 数据卷，包括可能存在的 `-wal` 文件。重启时会先
   写入 outbox 中的数据，再恢复种子状态。不要重置游标，并观察 `/health`。
+
+## 日志与资源限制
+
+**日志。** 不加设置时，Docker 会无限保留容器日志。compose 文件为每个服务保留 5 个 10 MB 的
+文件。该设置在创建容器时生效，对已在运行的容器无效。
+
+**内存。** 默认不设上限：上限过低会导致容器被杀，而合适的数值取决于有多少人使用页面、加载
+多少历史。要设置上限，请在正常使用一天之后（期间打开过订单簿）查看容器的实际占用：
+
+```bash
+docker stats --no-stream
+```
+
+然后在 `.env` 中把 `CVD_MEM_LIMIT` 和 `POSTGRES_MEM_LIMIT` 设为所见数值的至少两倍（例如
+`CVD_MEM_LIMIT=1g`），再执行 `docker compose up -d`。服务器因触及上限被杀不会丢失任何已存储
+或已排队的数据：它会重启并像平常停止后一样恢复。PostgreSQL 另有 1 GB 共享内存（`shm_size`）。
+
+**容器的权限。** 服务器以非特权用户运行，放弃全部 capability，不能提升权限；除 `/app/data`
+（outbox）和 `/tmp` 外，文件系统为只读。
+
+## 采用当前的 compose 文件
+
+适用于用较早的 `compose.yaml` 建立的部署。这里的步骤都不是必须的；服务器本身不关心以哪个
+角色连接。
+
+1. 先[备份](#备份与恢复)。
+2. 在 `.env` 中新增 `CVD_DB_PASSWORD=`，填入一个新的、适合放入 URL 的随机密码。
+   `POSTGRES_PASSWORD` 保持不变。
+3. 用当前的 `compose.yaml` 替换原文件。如果你改过服务名、数据卷、端口或数据库名，请把这些
+   改动带过来：数据卷必须是你已有的那些。
+4. 执行 `docker compose up -d`。
+
+一次性的 `postgres-roles` 服务会创建不带管理员权限的角色 `cvd`，并把现有数据表的所有者改为
+它；服务器随后以 `cvd` 重新连接。它在每次 `up` 时都会运行，对已经就位的内容不做任何改动。
+检查结果：
+
+```bash
+docker compose exec postgres psql -U cvdadmin -d cvd -c '\du cvd' -c '\dt'
+```
+
+如需回退，恢复原来的 `compose.yaml` 并重新启动即可：管理员角色仍然可以读写这些表。
 
 ## 备份与恢复
 

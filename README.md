@@ -3,8 +3,9 @@
 A self-hosted web app for live BTC/ETH market data (Binance and Coinbase) with
 indicators that run in your browser.
 
-- The **server** collects exchange trades, stores them in PostgreSQL and serves
-  the web page.
+- The **server** collects exchange trades, builds bars from them (1m to 1h),
+  stores the bars in PostgreSQL and serves the web page. Trades themselves are
+  not stored.
 - **Indicators** (CVD, Flow, or your own) are `.wasm` files you import in the
   browser. No server-side indicator plugin setup is needed.
 

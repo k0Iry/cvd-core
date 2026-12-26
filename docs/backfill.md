@@ -95,6 +95,15 @@ that source until an operator acts.
      these tools do not provide.
    - Queue overflow (`recovery input queue exhausted`), a stopped worker, or an
      outage that ended an episode: re-arming can fix it.
+   - `closed bar(s) ... had a non-finite value`: the source's running totals
+     can no longer be vouched for. Re-arming stops again at once; restart, which
+     seeds the source from its last stored bar.
+   - `outbox row N was set aside at start-up and cannot be attributed to a
+     source`: this source has no stored bar and a row of unknown origin may hold
+     its first ones. Re-arming is refused (there is no boundary to resume from)
+     and a restart reaches the same state. Look at the row, remove it, then
+     restart: see `set_aside_pending_bars` under
+     [Health checks](deployment.md#health-checks).
 2. Check `pending_bars` in `/health`. Only closed minutes that have left the
    outbox are durable. If `outbox_delivery_blocked` is set, nothing is leaving
    it (see [Health checks](deployment.md#health-checks)).
