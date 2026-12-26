@@ -220,7 +220,8 @@ fn history_values_partial_range_and_null_vs_absent() {
     let r = done_out(&mut c, &h["token"], line(&[60, 120, 180], vec![json!(0), Value::Null, json!(2.5)]));
     let v = view(&r);
     assert_eq!(v["shape"], true);
-    assert_eq!(v["cols"]["a/x|source"]["set"], json!([[60, 0], [120, null], [180, 2.5]]), "zero and null are values");
+    // Values are stored as numbers: the integer literal 0 comes back as 0.0.
+    assert_eq!(v["cols"]["a/x|source"]["set"], json!([[60, 0.0], [120, null], [180, 2.5]]), "zero and null are values");
     // unchanged recompute = empty diff
     demand(&mut c, 2, 2, &bars(300));
     let h = next(&mut c);
@@ -241,12 +242,12 @@ fn live_overlay_has_precedence_over_stateless_history() {
     done_out(&mut c, &h["token"], line(&[17940, 18000], vec![json!(1), json!(1)]));
     let i = next(&mut c);
     let r = done_out(&mut c, &i["token"], line(&[18000], vec![json!(9)]));
-    assert_eq!(view(&r)["cols"]["a/x|source"]["set"], json!([[18000, 9]]));
+    assert_eq!(view(&r)["cols"]["a/x|source"]["set"], json!([[18000, 9.0]]));
     assert_eq!(view(&r)["changed"], json!([18000]));
     // History recompute on the SAME basis keeps the live value.
     c.reset("a");
     let vals = c.sched_values_json("a");
-    assert_eq!(vals["a/x|source"]["18000"], 9);
+    assert_eq!(vals["a/x|source"]["18000"], 9.0);
 }
 
 #[test]
@@ -258,7 +259,7 @@ fn stale_cutoff_and_invalidation_and_fault_drop() {
     let mut b = bars(300); b[299] = bar(300 * 60, 5.0);
     demand(&mut c, 2, 1, &b);
     let r = done_out(&mut c, &i["token"], line(&[17940, 18000], vec![json!(7), json!(8)]));
-    assert_eq!(view(&r)["cols"]["a/x|source"]["set"], json!([[17940, 7]]), "value at the stale bar never accepted");
+    assert_eq!(view(&r)["cols"]["a/x|source"]["set"], json!([[17940, 7.0]]), "value at the stale bar never accepted");
     let inv = call(&mut c, json!({ "cmd": "invalidate", "times": [17940] }));
     assert_eq!(inv["cols"]["a/x|source"]["del"], json!([17940, 18000]), "enabled plugin withholds at/after earliest bucket");
     let f = call(&mut c, json!({ "cmd": "presentation_fault", "plugin": "a" }));
