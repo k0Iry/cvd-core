@@ -28,7 +28,7 @@ jobs:
       - name: Rust toolchain
         run: rustup show && rustup target add wasm32-unknown-unknown
       # Push/PR launch no browser; manual workflow_dispatch runs the full browser tier.
-      - name: Rust workspace + wasm foundation gate (host-owned public fixtures; real Chromium on manual runs only)
+      - name: Rust workspace + coordinator tests + wasm foundation gate (host-owned public fixtures; real Chromium on manual runs only)
         shell: bash
         env:
           BROWSER_MODE: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'none' }}
