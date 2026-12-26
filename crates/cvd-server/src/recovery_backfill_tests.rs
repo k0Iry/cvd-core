@@ -577,7 +577,9 @@ mod review_regressions {
         // clock; only then is virtual time paused for the slow episodes.
         let state = Arc::new(crate::tests::state().await);
         let shard = crate::pick_shard(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc).clone();
-        ingest_trade(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc, spot_trade(100, one_second(100))).await.unwrap();
+        ingest_trade(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc, spot_trade(100, one_second(100)))
+            .await
+            .unwrap();
         tokio::time::pause();
         let rows: Arc<Vec<(u64, i64)>> = Arc::new((1..=TOP).map(|id| (id, one_second(id))).collect());
         let scans = Arc::new(StdMutex::new(Vec::new()));
@@ -624,7 +626,9 @@ mod review_regressions {
         // clock; only then is virtual time paused for the slow episodes.
         let state = Arc::new(crate::tests::state().await);
         let shard = crate::pick_shard(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc).clone();
-        ingest_trade(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc, spot_trade(100, one_second(100))).await.unwrap();
+        ingest_trade(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc, spot_trade(100, one_second(100)))
+            .await
+            .unwrap();
         tokio::time::pause();
         let rows: Vec<(u64, i64)> = (1..=TOP).map(|id| (id, one_second(id))).collect();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -715,7 +719,11 @@ mod review_regressions {
         let starts: Vec<i64> = log.iter().filter_map(|q| q.get("startTime")).map(|s| s.parse().unwrap()).collect();
         assert_eq!(starts.len() as i64, QUIET_HOURS + 1, "each window requested once");
         assert_eq!(starts[0], FROM, "scan starts at the durable boundary");
-        assert_eq!(*starts.last().unwrap(), FROM + QUIET_HOURS * BINANCE_WINDOW, "scan ends at the first trade's window");
+        assert_eq!(
+            *starts.last().unwrap(),
+            FROM + QUIET_HOURS * BINANCE_WINDOW,
+            "scan ends at the first trade's window"
+        );
         assert!(starts.windows(2).all(|w| w[1] == w[0] + BINANCE_WINDOW), "chronological, no repeats");
         let from_ids: Vec<u64> = log.iter().filter_map(|q| q.get("fromId")).map(|s| s.parse().unwrap()).collect();
         assert_eq!(from_ids, [5, 6], "predecessor proof, then replay");

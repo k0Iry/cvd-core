@@ -139,7 +139,7 @@ async fn tombstone_survives_eviction() {
     for i in 2..1700 {
         push_publish(&state, EX, MK, SY, Tf::M1, bar(t(i), i as f64)).await;
     }
-    assert_eq!(mark_rev(sh, t(1)).1, false);
+    assert!(!mark_rev(sh, t(1)).1);
     assert!(!sh.evicted_basis.lock().unwrap()[&Tf::M1].contains_key(&t(1)));
     // DB still holds the older valid row for the tombstoned bucket
     let mut page = db_page((0..100).map(|i| db_row(t(i), i as f64, 0.0)).collect(), None, Some(t(99)));
@@ -169,7 +169,11 @@ async fn closed_bar_uses_db_aggregates_only_when_basis_matches() {
     assert_eq!(page.bars.len(), 4);
     assert_eq!(page.bars[0].aggregate_cvd_usdt, 9999.0);
     assert_eq!(page.bars[0].aggregate_delta_usdt, 999.9);
-    assert_eq!(serde_json::to_value(&page.bars[0].quality).unwrap(), serde_json::to_value(&mem[0].quality).unwrap(), "canonical non-aggregate fields kept");
+    assert_eq!(
+        serde_json::to_value(&page.bars[0].quality).unwrap(),
+        serde_json::to_value(&mem[0].quality).unwrap(),
+        "canonical non-aggregate fields kept"
+    );
     assert_eq!(j(&page.bars[1..2]), j(&mem[1..2]), "revised basis: canonical bar, no mixing");
     assert_eq!(page.bars[2].aggregate_cvd_usdt, 8888.0);
     assert_eq!(j(&page.bars[3..4]), j(std::slice::from_ref(&live)), "open bar keeps live aggregates");

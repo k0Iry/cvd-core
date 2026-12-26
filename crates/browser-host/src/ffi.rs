@@ -162,7 +162,9 @@ pub unsafe extern "C" fn host_fence(ptr: usize, len: usize) -> i32 {
                 Ok(serde_json::json!({ "dropped": f.supersede(instance, &scope_key, revision) }))
             }
             FenceCmd::Accept { response } => Ok(serde_json::to_value(f.accept(&response)).unwrap_or_default()),
-            FenceCmd::Stats => Ok(serde_json::json!({ "pending": f.pending_len(), "live": f.live_len(), "rejected": f.rejected })),
+            FenceCmd::Stats => {
+                Ok(serde_json::json!({ "pending": f.pending_len(), "live": f.live_len(), "rejected": f.rejected }))
+            }
         }
     };
     finish(r)

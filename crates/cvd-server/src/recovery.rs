@@ -851,9 +851,12 @@ mod tests {
         let btc_worker = tokio::spawn(run_spot_worker_with_fetch(state.clone(), Symbol::Btc, btc_rx, |_| async {
             Ok(vec![trade("150", 1_050)])
         }));
-        let eth_worker = tokio::spawn(run_spot_worker_with_fetch(state.clone(), Symbol::Eth, eth_rx, |_| -> std::future::Ready<Result<Vec<Trade>>> {
-            panic!("fresh bootstrap must not fetch history")
-        }));
+        let eth_worker = tokio::spawn(run_spot_worker_with_fetch(
+            state.clone(),
+            Symbol::Eth,
+            eth_rx,
+            |_| -> std::future::Ready<Result<Vec<Trade>>> { panic!("fresh bootstrap must not fetch history") },
+        ));
         btc_tx.send(SpotInput::Trade(trade("200", 1_100))).await.unwrap();
         eth_tx.send(SpotInput::Trade(trade("201", 1_100))).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {

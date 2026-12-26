@@ -14,6 +14,7 @@
 //   CVD_BOOK_WASM     path to cvd_indicator_orderbook.wasm (candidate); replay
 //                     requires it to declare context.book_delta (op 5 chain)
 //   CVD_BAR_WASM_DIR  dir with caller-supplied bar plugins cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm
+//                     (required for replay, which asserts their values; scripts/book-gate.sh refuses without)
 //   CVD_BOOK_SHOTS    dir for screenshots
 import fs from 'node:fs'
 import path from 'node:path'

@@ -188,8 +188,9 @@ async fn public_drb_adapter_smoke() {
 async fn sequence_pages_retain_same_millisecond_and_fail_on_missing_numbers() {
     let name = drb::product(Symbol::Btc);
     let (base, calls) = fixture((101..=1102).map(|s| row(s, 1000, name)).collect(), 0).await;
-    let rows =
-        drb::history(&reqwest::Client::new(), &base, Symbol::Btc, 0.0001, Some(100), None, 1102, 1000, (0, 0)).await.unwrap();
+    let rows = drb::history(&reqwest::Client::new(), &base, Symbol::Btc, 0.0001, Some(100), None, 1102, 1000, (0, 0))
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1002);
     assert_eq!(rows[0].id, "101");
     assert_eq!(rows.last().unwrap().id, "1102");
@@ -296,9 +297,10 @@ async fn closed_minute_restart_proves_predecessor_and_replays_only_new_minute() 
     let host = base.strip_prefix("http://").unwrap();
     // A time endpoint on the same listener is required for closed-minute recovery;
     // an absent predecessor must fail closed instead of treating latest as coverage.
-    let err = drb::history(&reqwest::Client::new(), &base, Symbol::Btc, 0.0001, None, Some(60_000), 103, 60_001, (0, 0))
-        .await
-        .unwrap_err();
+    let err =
+        drb::history(&reqwest::Client::new(), &base, Symbol::Btc, 0.0001, None, Some(60_000), 103, 60_001, (0, 0))
+            .await
+            .unwrap_err();
     assert!(err.to_string().contains("404"), "{host}: {err}");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -380,7 +382,10 @@ async fn recovery_episode_keeps_fixed_target_and_20_attempt_limit_despite_new_tr
     assert_eq!(diag.attempts, 20);
     assert_eq!(calls.load(Ordering::SeqCst), 40); // two fixed-range pages per attempt
     assert_eq!(shard.engine.lock().await.last_trade_id.as_deref(), Some("100"));
-    assert!(diag.detail.unwrap().contains("after 20 attempts without committed progress; processed cursor 100; target 105"));
+    assert!(diag
+        .detail
+        .unwrap()
+        .contains("after 20 attempts without committed progress; processed cursor 100; target 105"));
     drop(tx);
     task.await.unwrap();
 }
@@ -835,8 +840,18 @@ async fn malformed_rpc_and_sequence_overflow_fail_closed() {
     let name = drb::product(Symbol::Btc);
     let (base, _) = fixture(vec![row(u64::MAX, 1000, name)], 0).await;
     assert!(matches!(
-        drb::history(&reqwest::Client::new(), &base, Symbol::Btc, 0.0001, Some(u64::MAX - 1), None, u64::MAX, 1000, (0, 0))
-            .await,
+        drb::history(
+            &reqwest::Client::new(),
+            &base,
+            Symbol::Btc,
+            0.0001,
+            Some(u64::MAX - 1),
+            None,
+            u64::MAX,
+            1000,
+            (0, 0)
+        )
+        .await,
         Err(drb::HistoryError::Fatal(_))
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -931,14 +946,14 @@ async fn lg_fixture_at(
     let primary = move |axum::extract::Query(q): Q| {
         let target_ms = now.load(Ordering::SeqCst);
         async move {
-        let (s, e) = (q["start_seq"].parse::<u64>().unwrap(), q["end_seq"].parse::<u64>().unwrap());
-        let rows: Vec<Value> = (s..=e.min(LG_TOP))
-            .filter(|n| target_ms - lg_ms(*n) <= 86_400_000)
-            .take(q["count"].parse().unwrap())
-            .map(lg_row)
-            .collect();
-        let more = rows.last().and_then(|v| v["trade_seq"].as_u64()).is_some_and(|n| n < e);
-        axum::Json(json!({"jsonrpc":"2.0","result":{"trades":rows,"has_more":more}}))
+            let (s, e) = (q["start_seq"].parse::<u64>().unwrap(), q["end_seq"].parse::<u64>().unwrap());
+            let rows: Vec<Value> = (s..=e.min(LG_TOP))
+                .filter(|n| target_ms - lg_ms(*n) <= 86_400_000)
+                .take(q["count"].parse().unwrap())
+                .map(lg_row)
+                .collect();
+            let more = rows.last().and_then(|v| v["trade_seq"].as_u64()).is_some_and(|n| n < e);
+            axum::Json(json!({"jsonrpc":"2.0","result":{"trades":rows,"has_more":more}}))
         }
     };
     let (c2, h2) = (calls.clone(), holes.clone());
@@ -951,12 +966,17 @@ async fn lg_fixture_at(
                 .filter(|x| !(holes.contains(x) || n % 3 == 1 && *x == e)) // truncated edge row
                 .map(|x| {
                     let mut r = lg_row(x);
-                    if Some(x) == diverge { r["price"] = json!(1.0); }
+                    if Some(x) == diverge {
+                        r["price"] = json!(1.0);
+                    }
                     r
                 })
                 .collect();
             rows.reverse(); // ordered by timestamp desc, not sequence
-            if n % 4 == 2 { let d = rows[rows.len() / 2].clone(); rows.push(d); } // exact duplicate
+            if n % 4 == 2 {
+                let d = rows[rows.len() / 2].clone();
+                rows.push(d);
+            } // exact duplicate
             rows.truncate(1000);
             axum::Json(json!({"jsonrpc":"2.0","result":{"trades":rows,"has_more":false}}))
         }
@@ -969,16 +989,22 @@ async fn lg_fixture_at(
     let app = axum::Router::new()
         .route("/get_last_trades_by_instrument", axum::routing::get(primary))
         // Primary by-time predecessor: only rows inside the rolling 24h retention.
-        .route("/get_last_trades_by_instrument_and_time", axum::routing::get(move |axum::extract::Query(q): Q| {
-            let now_ms = now_pred.load(Ordering::SeqCst);
-            async move {
-                let end = q["end_timestamp"].parse::<i64>().unwrap();
-                let rows: Vec<Value> = (1..=LG_TOP).rev()
-                    .filter(|n| lg_ms(*n) <= end && now_ms - lg_ms(*n) <= 86_400_000)
-                    .take(q["count"].parse().unwrap()).map(lg_row).collect();
-                axum::Json(json!({"jsonrpc":"2.0","result":{"trades":rows,"has_more":false}}))
-            }
-        }))
+        .route(
+            "/get_last_trades_by_instrument_and_time",
+            axum::routing::get(move |axum::extract::Query(q): Q| {
+                let now_ms = now_pred.load(Ordering::SeqCst);
+                async move {
+                    let end = q["end_timestamp"].parse::<i64>().unwrap();
+                    let rows: Vec<Value> = (1..=LG_TOP)
+                        .rev()
+                        .filter(|n| lg_ms(*n) <= end && now_ms - lg_ms(*n) <= 86_400_000)
+                        .take(q["count"].parse().unwrap())
+                        .map(lg_row)
+                        .collect();
+                    axum::Json(json!({"jsonrpc":"2.0","result":{"trades":rows,"has_more":false}}))
+                }
+            }),
+        )
         .route("/archive/get_instrument", axum::routing::get(move || async move { axum::Json(instrument()) }))
         .route("/archive/get_last_trades_by_instrument", axum::routing::get(archive))
         .route("/archive/get_last_trades_by_instrument_and_time", axum::routing::get(pred));
@@ -990,7 +1016,9 @@ async fn lg_fixture_at(
 async fn wait_state(shard: &crate::Shard, want: &str, secs: u64) {
     tokio::time::timeout(Duration::from_secs(secs), async {
         loop {
-            if shard.recovery.read().await.state == want { break; }
+            if shard.recovery.read().await.state == want {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -999,8 +1027,21 @@ async fn wait_state(shard: &crate::Shard, want: &str, secs: u64) {
 }
 type Row = (i64, u64, i64, i64, i64);
 async fn m1(shard: &crate::Shard) -> Vec<Row> {
-    shard.for_tf(crate::types::Tf::M1).0.read().await.iter()
-        .map(|b| (b.time, b.trades, (b.delta_usdt * 1e6).round() as i64, (b.buy_volume_base * 1e9).round() as i64, (b.cvd_usdt * 1e6).round() as i64))
+    shard
+        .for_tf(crate::types::Tf::M1)
+        .0
+        .read()
+        .await
+        .iter()
+        .map(|b| {
+            (
+                b.time,
+                b.trades,
+                (b.delta_usdt * 1e6).round() as i64,
+                (b.buy_volume_base * 1e9).round() as i64,
+                (b.cvd_usdt * 1e6).round() as i64,
+            )
+        })
         .collect()
 }
 
@@ -1008,7 +1049,11 @@ async fn m1(shard: &crate::Shard) -> Vec<Row> {
 async fn long_gap_bridges_archive_to_primary_to_ws_and_survives_restart() {
     // Reference: every trade after the closed-minute boundary ingested exactly once.
     let reference = Arc::new(crate::tests::state().await);
-    for n in 11..=LG_N { crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, lg_trade(n)).await.unwrap(); }
+    for n in 11..=LG_N {
+        crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, lg_trade(n))
+            .await
+            .unwrap();
+    }
     let rshard = crate::pick_shard(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc);
     let want = m1(rshard).await;
     let want_cvd = *rshard.cvd_closed_usdt.read().await;
@@ -1025,10 +1070,14 @@ async fn long_gap_bridges_archive_to_primary_to_ws_and_survives_restart() {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let c = sh1.engine.lock().await.last_trade_id.as_deref().and_then(|s| s.parse::<u64>().ok());
-            if c.is_some_and(|c| c > 5_000) { break; }
+            if c.is_some_and(|c| c > 5_000) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let diag = sh1.recovery.read().await.clone();
     assert_eq!(diag.state, "recovering");
     assert!(diag.detail.as_deref().unwrap_or("").contains("archive bridge"), "{diag:?}");
@@ -1095,7 +1144,11 @@ async fn long_gap_archive_hole_stays_blocked_with_exact_interval_and_identity_mi
 
 async fn lg_reference(top: u64) -> (Vec<Row>, f64, u64) {
     let reference = Arc::new(crate::tests::state().await);
-    for n in 11..=top { crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, lg_trade(n)).await.unwrap(); }
+    for n in 11..=top {
+        crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, lg_trade(n))
+            .await
+            .unwrap();
+    }
     let rshard = crate::pick_shard(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc);
     let cvd = *rshard.cvd_closed_usdt.read().await;
     let trades = rshard.engine.lock().await.sec.trades as u64;
@@ -1113,20 +1166,26 @@ async fn long_gap_overflow_keeps_known_discarded_tail_required_before_live() {
     sh.engine.lock().await.recovery_from_ms = Some(60_000);
     let (tx, rx) = mpsc::channel(8);
     let w = tokio::spawn(drb::worker(s.clone(), Symbol::Btc, rx, base, 0.0001));
-    for n in LG_N..=LG_TOP { tx.send(lg_trade(n)).await.unwrap(); }
+    for n in LG_N..=LG_TOP {
+        tx.send(lg_trade(n)).await.unwrap();
+    }
     let mut lied = None;
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let st = sh.recovery.read().await.state.clone();
             let c = sh.engine.lock().await.last_trade_id.as_deref().and_then(|s| s.parse::<u64>().ok());
             if st == "live" {
-                if c != Some(LG_TOP) { lied = Some(c); }
+                if c != Some(LG_TOP) {
+                    lied = Some(c);
+                }
                 break;
             }
             assert_ne!(st, "needs_backfill", "{:?}", sh.recovery.read().await.detail);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.expect("live not reached");
+    })
+    .await
+    .expect("live not reached");
     assert_eq!(lied, None, "reported live while known tail through {LG_TOP} was outstanding");
     drop(tx);
     w.await.unwrap();
@@ -1155,10 +1214,14 @@ async fn long_gap_identity_and_primary_handoff_follow_fresh_window_as_target_age
         loop {
             let st = sh.recovery.read().await.state.clone();
             assert_ne!(st, "needs_backfill", "{:?}", sh.recovery.read().await.detail);
-            if st == "live" { break; }
+            if st == "live" {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.expect("live not reached");
+    })
+    .await
+    .expect("live not reached");
     assert_eq!(sh.engine.lock().await.last_trade_id.as_deref(), Some(LG_TOP.to_string().as_str()));
     drop(tx);
     w.await.unwrap();
@@ -1166,7 +1229,9 @@ async fn long_gap_identity_and_primary_handoff_follow_fresh_window_as_target_age
     assert_eq!(m1(sh).await, want, "no skip across the evicted primary range");
     assert_eq!(*sh.cvd_closed_usdt.read().await, want_cvd);
 }
-fn drb_gate_back() -> u64 { 2_000 }
+fn drb_gate_back() -> u64 {
+    2_000
+}
 
 /// Opt-in bounded REAL code-path probe (public primary + archive, no writes):
 /// `CVD_DRB_REAL_PROBE=1 cargo test -p cvd-server real_archive_chunk_probe -- --ignored --nocapture`.
@@ -1174,7 +1239,9 @@ fn drb_gate_back() -> u64 { 2_000 }
 #[tokio::test]
 #[ignore]
 async fn real_archive_chunk_probe() {
-    if std::env::var("CVD_DRB_REAL_PROBE").as_deref() != Ok("1") { return; }
+    if std::env::var("CVD_DRB_REAL_PROBE").as_deref() != Ok("1") {
+        return;
+    }
     const SPAN: u64 = 2_000;
     let client = reqwest::Client::new();
     let archive = drb::archive_base(drb::BASE);
@@ -1187,14 +1254,31 @@ async fn real_archive_chunk_probe() {
         let cursor = top - 3_000;
         let target = cursor + SPAN + 1;
         // fresh_ms far ahead keeps the chunk on the archive through target-1 (no handoff).
-        let chunk = drb::archive_chunk(&client, &archive, symbol, size, Some(cursor), Some(0), target, latest.timestamp_ms + 30 * 3_600_000).await.unwrap();
+        let chunk = drb::archive_chunk(
+            &client,
+            &archive,
+            symbol,
+            size,
+            Some(cursor),
+            Some(0),
+            target,
+            latest.timestamp_ms + 30 * 3_600_000,
+        )
+        .await
+        .unwrap();
         let archive_secs = t0.elapsed().as_secs_f64();
-        let primary = drb::history(&client, drb::BASE, symbol, size, Some(cursor), None, target, latest.timestamp_ms, (0, 0)).await.unwrap();
+        let primary =
+            drb::history(&client, drb::BASE, symbol, size, Some(cursor), None, target, latest.timestamp_ms, (0, 0))
+                .await
+                .unwrap();
         assert_eq!(chunk.len() as u64, SPAN, "archive chunk exact length");
         let primary: Vec<_> = primary.into_iter().filter(|t| t.id.parse::<u64>().unwrap() < target).collect();
         assert_eq!(primary.len(), chunk.len());
         for (a, b) in chunk.iter().zip(&primary) {
-            assert_eq!((&a.id, a.timestamp_ms, a.price, a.base, a.quote, a.is_buy), (&b.id, b.timestamp_ms, b.price, b.base, b.quote, b.is_buy));
+            assert_eq!(
+                (&a.id, a.timestamp_ms, a.price, a.base, a.quote, a.is_buy),
+                (&b.id, b.timestamp_ms, b.price, b.base, b.quote, b.is_buy)
+            );
         }
         println!("REAL {} latest_seq={top} chunk={}..={} trades={} archive_identity+chunk_secs={archive_secs:.2} first_ms={} last_ms={}",
             drb::product(symbol), cursor + 1, target - 1, chunk.len(), chunk[0].timestamp_ms, chunk.last().unwrap().timestamp_ms);
@@ -1209,15 +1293,21 @@ mod durability;
 // MAX_TRADES=100_000, DEADLINE=30s, ATTEMPTS=20. Only page latency is controlled.
 const MC_A: u64 = 3_000; // archive-only prefix (25h before the target)
 fn mc_ms(seq: u64) -> i64 {
-    if seq <= 10 { 59_000 + seq as i64 }
-    else if seq <= MC_A { 60_000 + (seq - 11) as i64 * 10 }
-    else { 60_000 + 25 * 3_600_000 + (seq - MC_A) as i64 }
+    if seq <= 10 {
+        59_000 + seq as i64
+    } else if seq <= MC_A {
+        60_000 + (seq - 11) as i64 * 10
+    } else {
+        60_000 + 25 * 3_600_000 + (seq - MC_A) as i64
+    }
 }
 fn mc_row(seq: u64) -> Value {
     json!({"instrument_name":drb::product(Symbol::Btc),"trade_seq":seq,"timestamp":mc_ms(seq),"price":100.0 + (seq % 7) as f64,
         "amount":0.001,"contracts":10.0,"direction":if seq.is_multiple_of(3) {"sell"} else {"buy"},"trade_id":format!("USDC-{seq}")})
 }
-fn mc_trade(seq: u64) -> Trade { drb::parse_trade(&mc_row(seq), drb::product(Symbol::Btc), 0.0001).unwrap() }
+fn mc_trade(seq: u64) -> Trade {
+    drb::parse_trade(&mc_row(seq), drb::product(Symbol::Btc), 0.0001).unwrap()
+}
 /// Primary retains only `top`-relative 24h (i.e. seq > MC_A) and sleeps `lag` per page;
 /// `/archive` serves the whole tape. `hole` is missing from the primary forever.
 #[allow(dead_code)]
@@ -1242,8 +1332,12 @@ async fn mc_fixture_with(top: u64, lag: McLag, hole: Option<u64>) -> (String, Ar
             tokio::time::sleep(lag(start)).await;
             eprintln!("mc_page start_seq={start} end_seq={} count={} lag={:?}", q["end_seq"], q["count"], t0.elapsed());
             let (s, e) = (q["start_seq"].parse::<u64>().unwrap(), q["end_seq"].parse::<u64>().unwrap());
-            let rows: Vec<Value> = (s..=e.min(top)).filter(keep).filter(|n| Some(*n) != hole)
-                .take(q["count"].parse().unwrap()).map(mc_row).collect();
+            let rows: Vec<Value> = (s..=e.min(top))
+                .filter(keep)
+                .filter(|n| Some(*n) != hole)
+                .take(q["count"].parse().unwrap())
+                .map(mc_row)
+                .collect();
             let more = rows.last().and_then(|v| v["trade_seq"].as_u64()).is_some_and(|n| n < e);
             axum::Json(json!({"jsonrpc":"2.0","result":{"trades":rows,"has_more":more}}))
         }
@@ -1269,10 +1363,20 @@ async fn mc_fixture_with(top: u64, lag: McLag, hole: Option<u64>) -> (String, Ar
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (format!("http://{addr}"), pages)
 }
-async fn mc_run(top: u64, lag: Duration, hole: Option<u64>, secs: u64) -> (Arc<AppState>, String, Option<u64>, usize, Duration) {
+async fn mc_run(
+    top: u64,
+    lag: Duration,
+    hole: Option<u64>,
+    secs: u64,
+) -> (Arc<AppState>, String, Option<u64>, usize, Duration) {
     mc_run_with(top, Arc::new(move |_| lag), hole, secs).await
 }
-async fn mc_run_with(top: u64, lag: McLag, hole: Option<u64>, secs: u64) -> (Arc<AppState>, String, Option<u64>, usize, Duration) {
+async fn mc_run_with(
+    top: u64,
+    lag: McLag,
+    hole: Option<u64>,
+    secs: u64,
+) -> (Arc<AppState>, String, Option<u64>, usize, Duration) {
     let (base, pages) = mc_fixture_with(top, lag, hole).await;
     let s = Arc::new(crate::tests::state().await);
     let sh = crate::pick_shard(&s, Exchange::Coinbase, Market::Usdc, Symbol::Btc);
@@ -1286,16 +1390,25 @@ async fn mc_run_with(top: u64, lag: McLag, hole: Option<u64>, secs: u64) -> (Arc
         loop {
             let st = sh.recovery.read().await.state.clone();
             let c = sh.engine.lock().await.last_trade_id.as_deref().and_then(|s| s.parse::<u64>().ok());
-            if st == "live" && c != Some(top) { lied = Some(c); }
-            if st == "live" || st == "needs_backfill" { break st; }
+            if st == "live" && c != Some(top) {
+                lied = Some(c);
+            }
+            if st == "live" || st == "needs_backfill" {
+                break st;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.expect("terminal state not reached");
+    })
+    .await
+    .expect("terminal state not reached");
     assert_eq!(lied, None, "reported live before fixed target {top}");
     let elapsed = start.elapsed();
     let detail = sh.recovery.read().await.detail.clone().unwrap_or_default();
     let cursor = sh.engine.lock().await.last_trade_id.as_deref().and_then(|s| s.parse::<u64>().ok());
-    eprintln!("mc_run top={top} -> {state} cursor={cursor:?} pages={} elapsed={elapsed:?} detail={detail}", pages.load(Ordering::SeqCst));
+    eprintln!(
+        "mc_run top={top} -> {state} cursor={cursor:?} pages={} elapsed={elapsed:?} detail={detail}",
+        pages.load(Ordering::SeqCst)
+    );
     drop(tx);
     let _ = w.await;
     (s, if state == "live" { "live".into() } else { detail }, cursor, pages.load(Ordering::SeqCst), elapsed)
@@ -1312,7 +1425,11 @@ async fn archive_to_multi_chunk_primary_catch_up_renews_only_on_committed_progre
     assert!(pages >= 320, "production page limits: >=320 primary pages of 1000");
     assert!(elapsed > Duration::from_secs(30), "crossed the old single-budget boundary: {elapsed:?}");
     let reference = Arc::new(crate::tests::state().await);
-    for n in 11..=top { crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, mc_trade(n)).await.unwrap(); }
+    for n in 11..=top {
+        crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, mc_trade(n))
+            .await
+            .unwrap();
+    }
     let r = crate::pick_shard(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc);
     let sh = crate::pick_shard(&s, Exchange::Coinbase, Market::Usdc, Symbol::Btc);
     assert_eq!(m1(sh).await, m1(r).await, "exact bars/volumes/CVD");
@@ -1338,13 +1455,26 @@ async fn in_flight_slow_page_crossing_soft_stop_returns_validated_prefix() {
     // deadline. The validated prefix through MC_A+3610 must be handed back,
     // not dropped with the in-flight future.
     let top = MC_A + 5_000;
-    let slow: McLag = Arc::new(|s| if [MC_A + 1_611, MC_A + 2_611, MC_A + 3_611].contains(&s) { Duration::from_secs(12) } else { Duration::from_millis(1) });
+    let slow: McLag = Arc::new(|s| {
+        if [MC_A + 1_611, MC_A + 2_611, MC_A + 3_611].contains(&s) {
+            Duration::from_secs(12)
+        } else {
+            Duration::from_millis(1)
+        }
+    });
     let (s, outcome, cursor, _, _) = mc_run_with(top, slow, None, 240).await;
     assert_eq!(outcome, "live", "in-flight slow page must not discard the validated prefix");
     assert_eq!(cursor, Some(top));
     let reference = Arc::new(crate::tests::state().await);
-    for n in 11..=top { crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, mc_trade(n)).await.unwrap(); }
-    let (a, b) = (crate::pick_shard(&s, Exchange::Coinbase, Market::Usdc, Symbol::Btc), crate::pick_shard(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc));
+    for n in 11..=top {
+        crate::ingestion::ingest_trade(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc, mc_trade(n))
+            .await
+            .unwrap();
+    }
+    let (a, b) = (
+        crate::pick_shard(&s, Exchange::Coinbase, Market::Usdc, Symbol::Btc),
+        crate::pick_shard(&reference, Exchange::Coinbase, Market::Usdc, Symbol::Btc),
+    );
     assert_eq!(m1(a).await, m1(b).await, "exact bars/volumes/CVD");
     assert_eq!(*a.cvd_closed_usdt.read().await, *b.cvd_closed_usdt.read().await);
 }
@@ -1355,7 +1485,10 @@ async fn primary_hole_after_progress_still_ends_bounded_without_skipping() {
     let top = MC_A + 20_000;
     let hole = MC_A + 12_345;
     let (_, outcome, cursor, _, elapsed) = mc_run(top, Duration::from_millis(1), Some(hole), 240).await;
-    assert!(outcome.contains("budget exhausted") && outcome.contains(&format!("unproven sequence {hole}")), "{outcome}");
+    assert!(
+        outcome.contains("budget exhausted") && outcome.contains(&format!("unproven sequence {hole}")),
+        "{outcome}"
+    );
     assert!(cursor.is_some_and(|c| c < hole), "never past the hole");
     // Wall time is load-dependent (each committed prefix legitimately renews); the
     // structural bound is the unchanged 20-attempt cap once progress stops.
@@ -1372,13 +1505,22 @@ struct Outage {
     inflight: AtomicUsize,
     peak: AtomicUsize,
 }
-fn ot_ms(seq: u64) -> i64 { 60_000 + seq as i64 * 7 }
+fn ot_ms(seq: u64) -> i64 {
+    60_000 + seq as i64 * 7
+}
 fn ot_row(seq: u64) -> Value {
     json!({"instrument_name":drb::product(Symbol::Btc),"trade_seq":seq,"timestamp":ot_ms(seq),"price":100.0 + (seq % 5) as f64,"amount":0.001,"contracts":10.0,"direction":if seq.is_multiple_of(3) {"sell"} else {"buy"},"trade_id":format!("USDC-{seq}")})
 }
-fn ot_trade(seq: u64) -> Trade { drb::parse_trade(&ot_row(seq), drb::product(Symbol::Btc), 0.0001).unwrap() }
+fn ot_trade(seq: u64) -> Trade {
+    drb::parse_trade(&ot_row(seq), drb::product(Symbol::Btc), 0.0001).unwrap()
+}
 async fn ot_fixture(top: u64) -> (String, Arc<Outage>) {
-    let o = Arc::new(Outage { down: true.into(), calls: AtomicUsize::new(0), inflight: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+    let o = Arc::new(Outage {
+        down: true.into(),
+        calls: AtomicUsize::new(0),
+        inflight: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
     let o2 = o.clone();
     let o3 = o.clone();
     let app = axum::Router::new().route(
@@ -1430,12 +1572,17 @@ async fn ot_seeded() -> Arc<AppState> {
 }
 async fn ot_oracle(top: u64) -> Arc<AppState> {
     let s = Arc::new(crate::tests::state().await);
-    for n in 100..=top { crate::ingestion::ingest_trade(&s, Exchange::Coinbase, Market::Usdc, Symbol::Btc, ot_trade(n)).await.unwrap(); }
+    for n in 100..=top {
+        crate::ingestion::ingest_trade(&s, Exchange::Coinbase, Market::Usdc, Symbol::Btc, ot_trade(n)).await.unwrap();
+    }
     s
 }
 async fn ot_assert_parity(s: &AppState, top: u64) {
     let o = ot_oracle(top).await;
-    let (a, b) = (crate::pick_shard(s, Exchange::Coinbase, Market::Usdc, Symbol::Btc), crate::pick_shard(&o, Exchange::Coinbase, Market::Usdc, Symbol::Btc));
+    let (a, b) = (
+        crate::pick_shard(s, Exchange::Coinbase, Market::Usdc, Symbol::Btc),
+        crate::pick_shard(&o, Exchange::Coinbase, Market::Usdc, Symbol::Btc),
+    );
     assert_eq!(a.engine.lock().await.last_trade_id.as_deref(), Some(top.to_string().as_str()));
     assert_eq!(m1(a).await, m1(b).await, "exact bars/volume/CVD");
     assert_eq!(*a.cvd_closed_usdt.read().await, *b.cvd_closed_usdt.read().await);
@@ -1444,7 +1591,13 @@ async fn ot_assert_parity(s: &AppState, top: u64) {
 /// Poll until live; the source must never become terminal and must never be
 /// reported live before `want` is ingested. Returns whether an in-flight request
 /// was positively observed while polling.
-async fn ot_until_live(sh: &crate::Shard, o: &Outage, want: u64, restore_at: Option<std::time::Instant>, secs: u64) -> bool {
+async fn ot_until_live(
+    sh: &crate::Shard,
+    o: &Outage,
+    want: u64,
+    restore_at: Option<std::time::Instant>,
+    secs: u64,
+) -> bool {
     let mut witnessed = false;
     tokio::time::timeout(Duration::from_secs(secs), async {
         loop {
@@ -1456,7 +1609,9 @@ async fn ot_until_live(sh: &crate::Shard, o: &Outage, want: u64, restore_at: Opt
                 assert_eq!(c.as_deref(), Some(want.to_string().as_str()), "early live");
                 break;
             }
-            if restore_at.is_some_and(|t| std::time::Instant::now() >= t) { o.down.store(false, Ordering::SeqCst); }
+            if restore_at.is_some_and(|t| std::time::Instant::now() >= t) {
+                o.down.store(false, Ordering::SeqCst);
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1546,7 +1701,11 @@ async fn drb_socket_handoff_keeps_known_frontier_on_lower_prefix() {
     drop(tx);
     tokio::time::timeout(Duration::from_secs(10), w).await.expect("worker leaked on close").unwrap();
     assert_eq!(sh.engine.lock().await.last_trade_id.as_deref(), Some("100"));
-    assert_eq!(sh.engine.lock().await.drb_known_frontier.as_ref().map(|t| t.id.clone()), Some(FRONTIER.to_string()), "obligation handed to the runtime owner");
+    assert_eq!(
+        sh.engine.lock().await.drb_known_frontier.as_ref().map(|t| t.id.clone()),
+        Some(FRONTIER.to_string()),
+        "obligation handed to the runtime owner"
+    );
     let (tx, rx) = mpsc::channel(crate::recovery::RECOVERY_CHANNEL_CAPACITY);
     let w = tokio::spawn(drb::worker(s.clone(), Symbol::Btc, rx, base, 0.0001));
     o.down.store(false, Ordering::SeqCst);
@@ -1578,7 +1737,11 @@ async fn drb_startup_handoff_keeps_known_frontier_without_cursor() {
     drop(tx);
     tokio::time::timeout(Duration::from_secs(10), w).await.expect("worker leaked on close").unwrap();
     assert_eq!(sh.engine.lock().await.last_trade_id, None, "no replay commit while history was down");
-    assert_eq!(sh.engine.lock().await.drb_known_frontier.as_ref().map(|t| t.id.clone()), Some(FRONTIER.to_string()), "startup obligation handed to the runtime owner");
+    assert_eq!(
+        sh.engine.lock().await.drb_known_frontier.as_ref().map(|t| t.id.clone()),
+        Some(FRONTIER.to_string()),
+        "startup obligation handed to the runtime owner"
+    );
     let (tx, rx) = mpsc::channel(crate::recovery::RECOVERY_CHANNEL_CAPACITY);
     let w = tokio::spawn(drb::worker(s.clone(), Symbol::Btc, rx, base, 0.0001));
     o.down.store(false, Ordering::SeqCst);

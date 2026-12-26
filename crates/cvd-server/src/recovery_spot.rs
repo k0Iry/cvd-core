@@ -46,9 +46,13 @@ pub(super) fn classify_fetch_error(error: &anyhow::Error) -> AttemptEnd {
     match error.downcast_ref::<reqwest::Error>() {
         Some(e) if e.is_decode() => AttemptEnd::Invalid,
         Some(e) => match e.status() {
-            Some(s) if s == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || s == reqwest::StatusCode::REQUEST_TIMEOUT
-                || s.is_server_error() => AttemptEnd::Transient,
+            Some(s)
+                if s == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || s == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || s.is_server_error() =>
+            {
+                AttemptEnd::Transient
+            }
             Some(_) => AttemptEnd::Invalid,
             None if e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() => AttemptEnd::Transient,
             None => AttemptEnd::Invalid,
@@ -394,10 +398,11 @@ where
             state: "recovering".into(),
             durable_cursor: committed_cursor.map(|id| id.to_string()),
             durable_from_ms: from_ms,
-            detail: Some(if committed_cursor.is_none() && origin.is_some() {
-                format!("spot gap after witnessed heartbeat origin {}; origin was not ingested", origin.unwrap())
-            } else {
-                "spot ID gap; waiting for authoritative history".into()
+            detail: Some(match origin {
+                Some(origin) if committed_cursor.is_none() => {
+                    format!("spot gap after witnessed heartbeat origin {origin}; origin was not ingested")
+                }
+                _ => "spot ID gap; waiting for authoritative history".into(),
             }),
             ..RecoveryDiagnostics::default()
         };

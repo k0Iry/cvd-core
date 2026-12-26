@@ -381,8 +381,12 @@ mod idle_tests {
                 // Transport frames only, continuously, for longer than the window.
                 for _ in 0..200 {
                     tokio::time::sleep(Duration::from_millis(40)).await;
-                    if ws.send(Message::Pong(vec![].into())).await.is_err() { return; }
-                    if ws.send(Message::Ping(vec![].into())).await.is_err() { return; }
+                    if ws.send(Message::Pong(vec![].into())).await.is_err() {
+                        return;
+                    }
+                    if ws.send(Message::Ping(vec![].into())).await.is_err() {
+                        return;
+                    }
                 }
             })
         })

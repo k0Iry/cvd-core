@@ -31,13 +31,7 @@ struct Producer {
 
 impl Producer {
     fn new(exchange: Exchange, market: Market, symbol: Symbol) -> Self {
-        Self {
-            exchange,
-            market,
-            symbol,
-            aggs: std::array::from_fn(|_| aggregator::BucketAgg::new()),
-            cvd_closed: 0.0,
-        }
+        Self { exchange, market, symbol, aggs: std::array::from_fn(|_| aggregator::BucketAgg::new()), cvd_closed: 0.0 }
     }
 
     /// One completed second carrying `buy_usdt` of buys at PRICE.
@@ -56,7 +50,20 @@ impl Producer {
             trades: 1,
         };
         let [a1, a5, a15, a30, a1h] = &mut self.aggs;
-        flush_second(state, self.exchange, self.market, self.symbol, a1, a5, a15, a30, a1h, &mut self.cvd_closed, &snap).await;
+        flush_second(
+            state,
+            self.exchange,
+            self.market,
+            self.symbol,
+            a1,
+            a5,
+            a15,
+            a30,
+            a1h,
+            &mut self.cvd_closed,
+            &snap,
+        )
+        .await;
     }
 
     /// One completed second carrying `sell_usdt` of sells at PRICE (negative delta).
@@ -75,7 +82,20 @@ impl Producer {
             trades: 1,
         };
         let [a1, a5, a15, a30, a1h] = &mut self.aggs;
-        flush_second(state, self.exchange, self.market, self.symbol, a1, a5, a15, a30, a1h, &mut self.cvd_closed, &snap).await;
+        flush_second(
+            state,
+            self.exchange,
+            self.market,
+            self.symbol,
+            a1,
+            a5,
+            a15,
+            a30,
+            a1h,
+            &mut self.cvd_closed,
+            &snap,
+        )
+        .await;
     }
 }
 
@@ -126,7 +146,12 @@ async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
 }
 
 fn times(v: &serde_json::Value, key: &str) -> Vec<i64> {
-    v[key].as_array().unwrap().iter().map(|x| if key == "bars" { x["time"].as_i64().unwrap() } else { x.as_i64().unwrap() }).collect()
+    v[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| if key == "bars" { x["time"].as_i64().unwrap() } else { x.as_i64().unwrap() })
+        .collect()
 }
 
 const N: i64 = 1700;
@@ -148,10 +173,12 @@ async fn validity_overlay_evicted_oldest_page_is_returned_valid() {
     with_private_db(|db| async move {
         let state = app(db).await;
         let all = publish_1700(&state).await;
-        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM bars WHERE exchange='binance' AND market='spot' AND symbol='BTC' AND tf='1m'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM bars WHERE exchange='binance' AND market='spot' AND symbol='BTC' AND tf='1m'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         assert_eq!(rows, N, "all closed bars persisted");
         let page = get_history(&state, &format!("{Q}&limit=100&before={}", all[100])).await;
         assert_eq!(times(&page, "bars"), all[..100].to_vec(), "oldest 100 published bars served");
@@ -251,7 +278,9 @@ async fn validity_overlay_late_cross_source_finalization_keeps_select_aggregate(
             assert_eq!(bar["agb"].as_f64(), Some(bvu), "{label}: aggregate buy usdt = recompute");
             assert_eq!(bar["ags"].as_f64(), Some(svu), "{label}: aggregate sell usdt = recompute");
         };
-        let bar_at = |page: &serde_json::Value| page["bars"].as_array().unwrap().iter().find(|b| b["time"] == t).expect("bar M served").clone();
+        let bar_at = |page: &serde_json::Value| {
+            page["bars"].as_array().unwrap().iter().find(|b| b["time"] == t).expect("bar M served").clone()
+        };
         let page = get_history(&state, &format!("{Q}&limit=10")).await;
         assert!(times(&page, "invalid_times").is_empty());
         let live = bar_at(&page);
@@ -321,13 +350,21 @@ async fn history_page_reads_one_snapshot_despite_late_other_source_commit() {
             let cvd = ((k + 1) * (k + 2) / 2) as f64;
             assert_eq!(b["ac"].as_f64(), Some(cvd), "bar {k}: aggregate CVD from the page snapshot only");
             assert_eq!(b["ad"].as_f64(), Some((k + 1) as f64), "bar {k}: aggregate delta from the page snapshot only");
-            assert_eq!(b["agb"].as_f64(), Some((k + 1) as f64), "bar {k}: aggregate buy usdt from the page snapshot only");
+            assert_eq!(
+                b["agb"].as_f64(),
+                Some((k + 1) as f64),
+                "bar {k}: aggregate buy usdt from the page snapshot only"
+            );
             assert_eq!(b["apo"].as_f64(), Some(PRICE), "bar {k}: aggregate price from the page snapshot only");
         }
         // The commit was real: the next page (new snapshot) includes it.
         let next = get_history(&state, &format!("{Q}&limit=10")).await;
         let b0 = &next["bars"][0];
-        assert_eq!((b0["ac"].as_f64(), b0["ad"].as_f64()), (Some(101.0), Some(101.0)), "next snapshot sees the late source");
+        assert_eq!(
+            (b0["ac"].as_f64(), b0["ad"].as_f64()),
+            (Some(101.0), Some(101.0)),
+            "next snapshot sees the late source"
+        );
         other.close().await;
     })
     .await;
@@ -389,8 +426,12 @@ async fn history_keeps_more_complete_snapshot_until_late_source_commits() {
             row
         };
         assert_eq!(db_sum(state.clone()).await, (2, 60.0, 60.0), "DB holds A and C only (larger than snapshot)");
-        let bar_at = |page: &serde_json::Value| page["bars"].as_array().unwrap().iter().find(|b| b["time"] == t).expect("bar M served").clone();
-        let agg = |bar: &serde_json::Value| (bar["ac"].as_f64(), bar["ad"].as_f64(), bar["agb"].as_f64(), bar["ags"].as_f64());
+        let bar_at = |page: &serde_json::Value| {
+            page["bars"].as_array().unwrap().iter().find(|b| b["time"] == t).expect("bar M served").clone()
+        };
+        let agg = |bar: &serde_json::Value| {
+            (bar["ac"].as_f64(), bar["ad"].as_f64(), bar["agb"].as_f64(), bar["ags"].as_f64())
+        };
         let snap_agg = (Some(30.0), Some(30.0), Some(60.0), Some(30.0));
         let before = bar_at(&get_history(&state, &format!("{Q}&limit=10")).await);
         assert_eq!(agg(&before), snap_agg, "B uncommitted: keep the more complete snapshot, not A+C");
@@ -408,7 +449,11 @@ async fn history_keeps_more_complete_snapshot_until_late_source_commits() {
         assert_eq!(after["cvd_usdt"].as_f64(), Some(50.0));
         // Restart over the same DB.
         let fresh = app(state.db.clone()).await;
-        for (e, mk) in [(Exchange::Binance, Market::Spot), (Exchange::Coinbase, Market::Spot), (Exchange::Binance, Market::SpotUsdc)] {
+        for (e, mk) in [
+            (Exchange::Binance, Market::Spot),
+            (Exchange::Coinbase, Market::Spot),
+            (Exchange::Binance, Market::SpotUsdc),
+        ] {
             hydrate_shard(&fresh, e, mk, Symbol::Btc).await.unwrap();
         }
         let restarted = get_history(&fresh, &format!("{Q}&limit=10")).await;

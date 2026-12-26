@@ -23,15 +23,28 @@ async fn wait_receivers(state: &Arc<AppState>, n: usize) {
     .unwrap_or_else(|_| panic!("subscriber count never reached {n}"));
 }
 
-async fn fresh_frame(state: &Arc<AppState>, addr: std::net::SocketAddr, legacy: &str, price: f64, at_ms: i64) -> serde_json::Value {
+async fn fresh_frame(
+    state: &Arc<AppState>,
+    addr: std::net::SocketAddr,
+    legacy: &str,
+    price: f64,
+    at_ms: i64,
+) -> serde_json::Value {
     let q = format!("exchange=binance&market=spot&symbol=BTC&tf=1m&series={SPOT_SERIES}{legacy}");
     wait_receivers(state, 0).await;
     let (mut ws, response) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?{q}")).await.unwrap();
     assert_eq!(response.status(), 101, "{q}");
     wait_receivers(state, 1).await; // subscription is live before any trade
-    // The second trade (next second) flushes the first second's snapshot to subscribers.
+                                    // The second trade (next second) flushes the first second's snapshot to subscribers.
     for (n, at) in [at_ms, at_ms + 1000].into_iter().enumerate() {
-        let trade = Trade { id: format!("la-{price}-{n}"), timestamp_ms: at, price, base: 0.01, quote: price * 0.01, is_buy: true };
+        let trade = Trade {
+            id: format!("la-{price}-{n}"),
+            timestamp_ms: at,
+            price,
+            base: 0.01,
+            quote: price * 0.01,
+            is_buy: true,
+        };
         ingest_trade(state, Exchange::Binance, Market::Spot, Symbol::Btc, trade).await.unwrap();
     }
     // Bar time convention: last second of the 1m bucket containing the trade.
@@ -120,7 +133,9 @@ async fn postgres_anonymous_history_is_uncapped_and_key_independent() {
         let client = client.clone();
         async move {
             let r = client
-                .get(format!("http://{addr}/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series={SPOT_SERIES}{extra}"))
+                .get(format!(
+                    "http://{addr}/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series={SPOT_SERIES}{extra}"
+                ))
                 .send()
                 .await
                 .unwrap();
@@ -128,7 +143,9 @@ async fn postgres_anonymous_history_is_uncapped_and_key_independent() {
             r.json::<serde_json::Value>().await.unwrap()
         }
     };
-    let bar_times = |v: &serde_json::Value| v["bars"].as_array().unwrap().iter().map(|b| b["time"].as_i64().unwrap()).collect::<Vec<_>>();
+    let bar_times = |v: &serde_json::Value| {
+        v["bars"].as_array().unwrap().iter().map(|b| b["time"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
     let cases = [
         (String::new(), times.clone(), false, false),
         ("&limit=2".to_string(), times[4..].to_vec(), true, false),

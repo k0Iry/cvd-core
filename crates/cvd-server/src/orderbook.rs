@@ -49,6 +49,8 @@ pub const MAX_LEVELS_PER_SIDE: usize = 20_000;
 /// Maximum buffered diff events while the REST snapshot is in flight.
 pub const MAX_BUFFERED_EVENTS: usize = 2_000;
 /// Futures levels per side published to browsers (full 1000 snapshot depth).
+/// Only the tests name it: publication takes the whole snapshot.
+#[cfg(test)]
 pub const PUBLISH_LEVELS: usize = SNAPSHOT_LIMIT;
 /// REST snapshot depth requested.
 pub const SNAPSHOT_LIMIT: usize = 1000;
@@ -599,7 +601,16 @@ impl BookSync {
                 _ => return Err(SyncError::BadLevel),
             }
         }
-        let ev = DiffEvent { event: String::new(), event_time: t, symbol: String::new(), first: rev, last: rev, prev: None, bids, asks };
+        let ev = DiffEvent {
+            event: String::new(),
+            event_time: t,
+            symbol: String::new(),
+            first: rev,
+            last: rev,
+            prev: None,
+            bids,
+            asks,
+        };
         self.apply(&ev, rx)?;
         Ok(true)
     }
@@ -820,9 +831,9 @@ pub fn is_resync(text: &str) -> bool {
 pub const RESYNC_MIN_GAP: Duration = Duration::from_millis(500);
 
 fn instrument(key: BookKey) -> Option<&'static crate::types::Instrument> {
-    crate::types::INSTRUMENTS.iter().find(|i| {
-        i.exchange == key.exchange && i.market == key.market && i.symbol == key.symbol
-    })
+    crate::types::INSTRUMENTS
+        .iter()
+        .find(|i| i.exchange == key.exchange && i.market == key.market && i.symbol == key.symbol)
 }
 
 /// Supported order-book sources (single exact source, no fallback): every
@@ -1126,7 +1137,8 @@ impl BookHub {
             // written only by this key's refresh task.
             let (mtx, mrx) = watch::channel(TickState::Loading);
             let native = instrument(symbol).expect("supported").native_symbol;
-            let meta_task = tokio::spawn(meta::run_meta(self.feed.clone(), symbol, native, mtx, self.meta_cache.clone()));
+            let meta_task =
+                tokio::spawn(meta::run_meta(self.feed.clone(), symbol, native, mtx, self.meta_cache.clone()));
             let task = tokio::spawn(run_symbol(self.feed.clone(), symbol, tx.clone(), self.budget.clone(), mrx));
             Entry { tx, subs: 0, task, meta_task }
         });

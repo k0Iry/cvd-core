@@ -107,7 +107,7 @@ fn in_place_matches_clone_reference() {
     let mut last = 105u64;
     for k in 0..200u64 {
         let px = |base: f64, i: u64| format!("{:.2}", base + ((k * 7 + i * 13) % 50) as f64 * 0.01);
-        let q = |i: u64| if (k + i) % 4 == 0 { "0".to_string() } else { format!("{}", (k + i) % 9 + 1) };
+        let q = |i: u64| if (k + i).is_multiple_of(4) { "0".to_string() } else { format!("{}", (k + i) % 9 + 1) };
         let bids = (0..5).map(|i| [px(99.30, i), q(i)]).collect::<Vec<_>>();
         let asks = (0..5).map(|i| [px(100.20, i), q(i + 1)]).collect::<Vec<_>>();
         let e = ev(last + 1, last + 3, last, bids.clone(), asks.clone());

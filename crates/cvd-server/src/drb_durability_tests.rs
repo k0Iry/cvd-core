@@ -81,7 +81,11 @@ async fn assert_run_owned(pool: &sqlx::PgPool) -> String {
     assert!(db.starts_with("cvd_drb_durability_"), "refusing non run-owned database {db}");
     let tcp: Option<String> = sqlx::query_scalar("SELECT inet_server_addr()::text").fetch_one(pool).await.unwrap();
     assert!(tcp.is_none(), "must be a Unix-socket connection, got {tcp:?}");
-    assert!(sock.starts_with("/opt/data/cache/scratch/"), "socket {sock} must be run-owned scratch");
+    // The socket must live inside the directory this run was given: a shared or
+    // system cluster (whose socket is elsewhere) is refused on any machine.
+    let owned = std::fs::canonicalize(std::env::var("CVD_DURABILITY_DIR").expect("run-owned scratch dir")).unwrap();
+    let inside = |s: &str| std::fs::canonicalize(s.trim()).is_ok_and(|p| p.starts_with(&owned));
+    assert!(!sock.is_empty() && sock.split(',').all(inside), "socket {sock} must be inside CVD_DURABILITY_DIR");
     db
 }
 
@@ -246,9 +250,25 @@ async fn assert_parity(
         partial = [er.a5.trades, er.a15.trades, er.a30.trades, er.a1h.trades];
     }
     // Served closed-history cache after hydrate+live equals the reference cache.
-    for tf in [crate::types::Tf::M1, crate::types::Tf::M5, crate::types::Tf::M15, crate::types::Tf::M30, crate::types::Tf::H1] {
-        let r: Vec<_> = rshard.for_tf(tf).0.read().await.iter().map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits())).collect();
-        let g: Vec<_> = sh2.for_tf(tf).0.read().await.iter().map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits())).collect();
+    for tf in
+        [crate::types::Tf::M1, crate::types::Tf::M5, crate::types::Tf::M15, crate::types::Tf::M30, crate::types::Tf::H1]
+    {
+        let r: Vec<_> = rshard
+            .for_tf(tf)
+            .0
+            .read()
+            .await
+            .iter()
+            .map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits()))
+            .collect();
+        let g: Vec<_> = sh2
+            .for_tf(tf)
+            .0
+            .read()
+            .await
+            .iter()
+            .map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits()))
+            .collect();
         assert_eq!(g[g.len() - r.len().min(g.len())..], r[r.len() - r.len().min(g.len())..], "{stage:?} {tf:?} cache");
         assert_eq!(g.len(), r.len(), "{stage:?} {tf:?} cache length");
     }

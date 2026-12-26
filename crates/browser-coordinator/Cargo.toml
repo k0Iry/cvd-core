@@ -18,6 +18,11 @@ cvd-indicator-sdk = { path = "../indicator-sdk" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
+# Same allowances as the root workspace (see its Cargo.toml).
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [profile.release]
 opt-level = "s"
 lto = true

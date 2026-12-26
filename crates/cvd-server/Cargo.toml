@@ -34,3 +34,6 @@ cvd-indicator-sdk = { path = "../indicator-sdk" }
 tempfile = "3"
 flate2 = "1"
 tokio = { version = "1", features = ["test-util"] }
+
+[lints]
+workspace = true

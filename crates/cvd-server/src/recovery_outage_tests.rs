@@ -6,8 +6,15 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 fn t(id: u64) -> Trade {
-    Trade { id: id.to_string(), timestamp_ms: 60_000 + id as i64, price: 10.0 + (id % 7) as f64, base: 1.0 + (id % 3) as f64, quote: 0.0, is_buy: id.is_multiple_of(2) }
-        .with_quote()
+    Trade {
+        id: id.to_string(),
+        timestamp_ms: 60_000 + id as i64,
+        price: 10.0 + (id % 7) as f64,
+        base: 1.0 + (id % 3) as f64,
+        quote: 0.0,
+        is_buy: id.is_multiple_of(2),
+    }
+    .with_quote()
 }
 trait Q {
     fn with_quote(self) -> Self;
@@ -27,7 +34,15 @@ async fn m1(shard: &crate::Shard) -> Vec<Row> {
         .read()
         .await
         .iter()
-        .map(|b| (b.time, b.trades, (b.delta_usdt * 1e6).round() as i64, (b.buy_volume_base * 1e9).round() as i64, (b.cvd_usdt * 1e6).round() as i64))
+        .map(|b| {
+            (
+                b.time,
+                b.trades,
+                (b.delta_usdt * 1e6).round() as i64,
+                (b.buy_volume_base * 1e9).round() as i64,
+                (b.cvd_usdt * 1e6).round() as i64,
+            )
+        })
         .collect()
 }
 
@@ -40,11 +55,7 @@ struct Upstream {
     peak: AtomicUsize,
 }
 
-fn spawn_worker(
-    state: Arc<AppState>,
-    up: Arc<Upstream>,
-    rx: mpsc::Receiver<SpotInput>,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_worker(state: Arc<AppState>, up: Arc<Upstream>, rx: mpsc::Receiver<SpotInput>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(run_spot_worker_with_fetch(state, Symbol::Btc, rx, move |anchor| {
         let up = up.clone();
         async move {
@@ -229,7 +240,11 @@ async fn spot_long_outage_under_continuous_input_is_bounded_then_exact() {
     })
     .await
     .expect("did not resume after restoration");
-    assert_eq!(shard.engine.lock().await.last_trade_id.as_deref(), Some(TOP.to_string().as_str()), "known frontier kept");
+    assert_eq!(
+        shard.engine.lock().await.last_trade_id.as_deref(),
+        Some(TOP.to_string().as_str()),
+        "known frontier kept"
+    );
     let o = oracle(TOP).await;
     let os = crate::pick_shard(&o, Exchange::Coinbase, Market::Spot, Symbol::Btc);
     assert_eq!(m1(shard).await, m1(os).await, "exact bars/volume/CVD");
@@ -325,9 +340,14 @@ async fn spot_fetch_errors_classified_through_real_http_parser() {
         .route("/s429/products/BTC-USD/trades", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
         .route("/s404/products/BTC-USD/trades", get(|| async { StatusCode::NOT_FOUND }))
         .route("/bad/products/BTC-USD/trades", get(|| async { "{not json" }))
-        .route("/row/products/BTC-USD/trades", get(|| async {
-            axum::Json(serde_json::json!([{"trade_id":101,"time":"not-a-time","price":"1","size":"1","side":"buy"}]))
-        }));
+        .route(
+            "/row/products/BTC-USD/trades",
+            get(|| async {
+                axum::Json(
+                    serde_json::json!([{"trade_id":101,"time":"not-a-time","price":"1","size":"1","side":"buy"}]),
+                )
+            }),
+        );
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -341,15 +361,29 @@ async fn spot_fetch_errors_classified_through_real_http_parser() {
         ("bad", AttemptEnd::Invalid),
         ("row", AttemptEnd::Invalid),
     ] {
-        let e = fetch_recent_with_spot_base(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc, &anchor, &format!("http://{addr}/{path}"))
-            .await
-            .unwrap_err();
+        let e = fetch_recent_with_spot_base(
+            &state,
+            Exchange::Coinbase,
+            Market::Spot,
+            Symbol::Btc,
+            &anchor,
+            &format!("http://{addr}/{path}"),
+        )
+        .await
+        .unwrap_err();
         out.push((path, classify_fetch_error(&e), want));
     }
     // Connection refused (closed port) is a genuine transport outage.
-    let e = fetch_recent_with_spot_base(&state, Exchange::Coinbase, Market::Spot, Symbol::Btc, &anchor, "http://127.0.0.1:1")
-        .await
-        .unwrap_err();
+    let e = fetch_recent_with_spot_base(
+        &state,
+        Exchange::Coinbase,
+        Market::Spot,
+        Symbol::Btc,
+        &anchor,
+        "http://127.0.0.1:1",
+    )
+    .await
+    .unwrap_err();
     out.push(("refused", classify_fetch_error(&e), AttemptEnd::Transient));
     for (p, got, want) in out {
         assert_eq!(got, want, "{p}");
@@ -597,7 +631,11 @@ async fn spot_startup_handoff_keeps_known_frontier_without_cursor() {
     assert_eq!(inflight.load(SeqCst), 0, "in-flight counter leaked by a fetch canceled on close");
     assert_eq!(shard.engine.lock().await.last_trade_id, None, "no replay commit while history was down");
     assert_eq!(shard.engine.lock().await.spot_bootstrap_id, None);
-    assert_eq!(shard.engine.lock().await.spot_known_frontier, Some(FRONTIER), "startup obligation handed to the runtime owner");
+    assert_eq!(
+        shard.engine.lock().await.spot_known_frontier,
+        Some(FRONTIER),
+        "startup obligation handed to the runtime owner"
+    );
     let (tx, rx) = mpsc::channel(RECOVERY_CHANNEL_CAPACITY);
     let w2 = spawn(rx);
     down.store(false, SeqCst);
@@ -680,7 +718,9 @@ async fn spot_first_episode(first: Answer, rest: Answer) -> std::result::Result<
                 Answer::Hole => Ok([100, 101, 103, 104].into_iter().map(t).collect()),
                 Answer::Empty => Ok(Vec::new()),
                 Answer::Invalid => Err(anyhow::anyhow!("invalid replay trade side")),
-                Answer::Transport => Err(reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err().into()),
+                Answer::Transport => {
+                    Err(reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err().into())
+                }
             }
         }
     }));
@@ -787,7 +827,11 @@ async fn spot_heartbeat_in_each_waiting_phase_extends_required_frontier() {
         })
         .await
         .unwrap_or_else(|_| panic!("{phase}: never live"));
-        assert_eq!(shard.engine.lock().await.last_trade_id.as_deref(), Some("110"), "{phase}: live below heartbeat frontier");
+        assert_eq!(
+            shard.engine.lock().await.last_trade_id.as_deref(),
+            Some("110"),
+            "{phase}: live below heartbeat frontier"
+        );
         assert_eq!(up.peak.load(SeqCst), 1);
         drop(tx);
         tokio::time::timeout(Duration::from_secs(5), w).await.unwrap().unwrap();
@@ -818,6 +862,10 @@ fn spot_coordinator_types_hole_apart_from_transient_retries() {
     }
     let mut c = RecoveryCoordinator::new(anchor(), 8);
     c.push_ws(t(104)).unwrap();
-    assert!(matches!(c.observe_rest(Vec::new()), RecoveryDecision::Retry(d) if d == "public history returned no trades"));
-    assert!(matches!(c.observe_rest(vec![t(99)]), RecoveryDecision::Retry(d) if d == "public history is still behind the recovery cursor"));
+    assert!(
+        matches!(c.observe_rest(Vec::new()), RecoveryDecision::Retry(d) if d == "public history returned no trades")
+    );
+    assert!(
+        matches!(c.observe_rest(vec![t(99)]), RecoveryDecision::Retry(d) if d == "public history is still behind the recovery cursor")
+    );
 }

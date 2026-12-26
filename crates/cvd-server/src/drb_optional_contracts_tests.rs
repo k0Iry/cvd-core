@@ -10,7 +10,11 @@ fn fx() -> Value {
     serde_json::from_str(FIXTURE).unwrap()
 }
 fn sym_key(s: Symbol) -> &'static str {
-    if matches!(s, Symbol::Btc) { "BTC" } else { "ETH" }
+    if matches!(s, Symbol::Btc) {
+        "BTC"
+    } else {
+        "ETH"
+    }
 }
 fn rows(s: Symbol, side: &str) -> Vec<Value> {
     fx()[sym_key(s)][side].as_array().unwrap().clone()
@@ -91,7 +95,10 @@ fn synthetic_fractional_contracts_parse_identically_with_or_without_optional_con
 
 /// Real worker across before / contracts-absent / after; control replays the
 /// explicit archive rows. Both must reach live with identical bars and CVD.
-async fn primary_worker(s: Symbol, tape: Vec<Value>) -> (String, Option<String>, Vec<(i64, u64, i64, i64, i64)>, String, u64) {
+async fn primary_worker(
+    s: Symbol,
+    tape: Vec<Value>,
+) -> (String, Option<String>, Vec<(i64, u64, i64, i64, i64)>, String, u64) {
     let size = size(s);
     let first = drb::parse_trade(&tape[0], drb::product(s), size).unwrap();
     let last = drb::parse_trade(&tape[2], drb::product(s), size).unwrap();
@@ -112,8 +119,12 @@ async fn primary_worker(s: Symbol, tape: Vec<Value>) -> (String, Option<String>,
     // alone is not used to infer progress.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if sh.engine.lock().await.last_trade_id.as_deref() == Some(frontier.as_str()) { break; }
-            if sh.recovery.read().await.state == "needs_backfill" { break; }
+            if sh.engine.lock().await.last_trade_id.as_deref() == Some(frontier.as_str()) {
+                break;
+            }
+            if sh.recovery.read().await.state == "needs_backfill" {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -126,10 +137,29 @@ async fn primary_worker(s: Symbol, tape: Vec<Value>) -> (String, Option<String>,
         .unwrap_or_else(|e| panic!("{s:?}: worker task failed: {e}"));
     let d = sh.recovery.read().await.clone();
     let e = sh.engine.lock().await;
-    let bars = sh.for_tf(crate::types::Tf::M1).0.read().await.iter()
-        .map(|b| (b.time, b.trades, (b.delta_usdt * 1e6).round() as i64, (b.buy_volume_base * 1e9).round() as i64, (b.cvd_usdt * 1e6).round() as i64))
+    let bars = sh
+        .for_tf(crate::types::Tf::M1)
+        .0
+        .read()
+        .await
+        .iter()
+        .map(|b| {
+            (
+                b.time,
+                b.trades,
+                (b.delta_usdt * 1e6).round() as i64,
+                (b.buy_volume_base * 1e9).round() as i64,
+                (b.cvd_usdt * 1e6).round() as i64,
+            )
+        })
         .collect();
-    (format!("{} {:?}", d.state, d.detail), e.last_trade_id.clone(), bars, format!("{:?} {:?} cvd_closed={}", e.a1, e.sec, *sh.cvd_closed_usdt.read().await), e.a1.trades + e.sec.trades)
+    (
+        format!("{} {:?}", d.state, d.detail),
+        e.last_trade_id.clone(),
+        bars,
+        format!("{:?} {:?} cvd_closed={}", e.a1, e.sec, *sh.cvd_closed_usdt.read().await),
+        e.a1.trades + e.sec.trades,
+    )
 }
 
 #[tokio::test]
@@ -165,10 +195,13 @@ async fn tape_server(s: Symbol, primary: Vec<Value>, archive: Vec<Value>) -> Str
     let app = axum::Router::new()
         .route("/get_last_trades_by_instrument", axum::routing::get(serve(primary)))
         .route("/archive/get_last_trades_by_instrument", axum::routing::get(serve(archive)))
-        .route("/archive/get_instrument", axum::routing::get(move || {
-            let i = instrument.clone();
-            async move { axum::Json(json!({"jsonrpc":"2.0","result":i})) }
-        }));
+        .route(
+            "/archive/get_instrument",
+            axum::routing::get(move || {
+                let i = instrument.clone();
+                async move { axum::Json(json!({"jsonrpc":"2.0","result":i})) }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -210,11 +243,18 @@ async fn same_tape_gate_accepts_presence_only_difference_and_rejects_conflicts()
         }
         // Genuine identity conflicts remain fatal regardless of contracts presence.
         let i = p.iter().position(|r| seq(r) == mid).unwrap();
-        for (field, val) in [("price", json!(1.0)), ("direction", json!("buy")), ("trade_id", json!("USDC-0")), ("timestamp", json!(1))] {
+        for (field, val) in
+            [("price", json!(1.0)), ("direction", json!("buy")), ("trade_id", json!("USDC-0")), ("timestamp", json!(1))]
+        {
             let mut aa = a.clone();
-            if field == "direction" && aa[i]["direction"] == "buy" { aa[i]["direction"] = json!("sell"); } else { aa[i][field] = val; }
+            if field == "direction" && aa[i]["direction"] == "buy" {
+                aa[i]["direction"] = json!("sell");
+            } else {
+                aa[i][field] = val;
+            }
             let base = tape_server(s, p.clone(), aa).await;
-            let e = drb::archive_identity(&client, &base, &drb::archive_base(&base), s, size, target).await.unwrap_err();
+            let e =
+                drb::archive_identity(&client, &base, &drb::archive_base(&base), s, size, target).await.unwrap_err();
             assert!(matches!(e, drb::HistoryError::Fatal(_)), "{field}: {e}");
         }
         // Both present and conflicting (self-consistent lots, different quantity).
@@ -248,20 +288,36 @@ async fn archive_duplicates_validate_each_row_and_allow_presence_only_difference
         let (first, last) = (drb::parse_trade(&a[0], drb::product(s), size).unwrap(), seq(&a[2]));
         let chunk = |tape: Vec<Value>| async {
             let base = tape_server(s, vec![], tape).await;
-            drb::archive_chunk(&client, &drb::archive_base(&base), s, size, Some(seq(&a[0]) - 1), Some(first.timestamp_ms),
-                last + 1, first.timestamp_ms + 30 * 3_600_000).await
+            drb::archive_chunk(
+                &client,
+                &drb::archive_base(&base),
+                s,
+                size,
+                Some(seq(&a[0]) - 1),
+                Some(first.timestamp_ms),
+                last + 1,
+                first.timestamp_ms + 30 * 3_600_000,
+            )
+            .await
         };
         let want = chunk(a.clone()).await.unwrap();
         assert_eq!(want.len(), 3);
         for dup in [p[1].clone(), a[1].clone()] {
-            for tape in [vec![a[0].clone(), a[1].clone(), dup.clone(), a[2].clone()], vec![a[0].clone(), p[1].clone(), dup, a[2].clone()]] {
+            for tape in [
+                vec![a[0].clone(), a[1].clone(), dup.clone(), a[2].clone()],
+                vec![a[0].clone(), p[1].clone(), dup, a[2].clone()],
+            ] {
                 let got = chunk(tape).await.unwrap_or_else(|e| panic!("{s:?}: {e}"));
-                assert_eq!(got.iter().map(|t| (&t.id, t.base, t.quote, t.is_buy)).collect::<Vec<_>>(),
-                    want.iter().map(|t| (&t.id, t.base, t.quote, t.is_buy)).collect::<Vec<_>>());
+                assert_eq!(
+                    got.iter().map(|t| (&t.id, t.base, t.quote, t.is_buy)).collect::<Vec<_>>(),
+                    want.iter().map(|t| (&t.id, t.base, t.quote, t.is_buy)).collect::<Vec<_>>()
+                );
             }
         }
         // An invalid duplicate cannot hide behind a good earlier row.
-        for (k, v) in [("contracts", json!(null)), ("contracts", json!("x")), ("contracts", json!(1.0)), ("price", json!(1.0))] {
+        for (k, v) in
+            [("contracts", json!(null)), ("contracts", json!("x")), ("contracts", json!(1.0)), ("price", json!(1.0))]
+        {
             let mut bad = a[1].clone();
             bad[k] = v.clone();
             let e = chunk(vec![a[0].clone(), a[1].clone(), bad, a[2].clone()]).await.unwrap_err();

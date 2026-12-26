@@ -28,7 +28,7 @@ jobs:
       - name: Rust toolchain
         run: rustup show && rustup target add wasm32-unknown-unknown
       # Push/PR launch no browser; manual workflow_dispatch runs the full browser tier.
-      - name: Rust workspace + wasm foundation gate (host-owned public fixtures; real Chromium on manual runs only)
+      - name: Rust workspace + coordinator tests + wasm foundation gate (host-owned public fixtures; real Chromium on manual runs only)
         shell: bash
         env:
           BROWSER_MODE: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'none' }}
@@ -49,6 +49,14 @@ jobs:
             printf '::error title=Rust test diagnostic::%s\n' "$diagnostic"
           fi
           exit "$result"
+      # Schema start-up/migration, source isolation and crash durability against a
+      # disposable Unix-socket cluster the gate creates and removes itself.
+      - name: PostgreSQL gate (database tests on a run-owned cluster; reuses the workspace test build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql; }
+          CVD_TARGET_DIR="$RUNNER_TEMP/wasm-gate/target" bash scripts/pg-gate.sh "$RUNNER_TEMP/pg-gate"
       - name: Frontend unit contracts (browser-free)
         run: bash scripts/node-unit-gate.sh "$RUNNER_TEMP/node-unit"
       - name: Owned process-group + output-path cleanup controls
@@ -59,8 +67,23 @@ jobs:
         run: |
           CVD_CHROMIUM="$(command -v chromium || command -v google-chrome)" TMPDIR="$RUNNER_TEMP" \
             bash scripts/core-app-gate.sh "$RUNNER_TEMP/core-app" 1
+  # Formatting and clippy with warnings denied, beside the tests (no dependency
+  # between the two; an image needs both).
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup show
+      - name: Lint gate (rustfmt check; clippy -D warnings for the workspace and the coordinator)
+        run: bash scripts/lint-gate.sh "$RUNNER_TEMP/lint-gate"
   image:
-    needs: test
+    needs: [test, lint]
     strategy:
       fail-fast: true
       matrix:
@@ -125,6 +148,9 @@ jobs:
           curl -fsS http://127.0.0.1:18080/meta | python3 -c 'import json,sys; m=json.load(sys.stdin); assert "indicators" not in m and m["instruments"]'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/indicators)" = 404
           curl -fsS 'http://127.0.0.1:18080/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1&limit=5' | python3 -c 'import json,sys; h=json.load(sys.stdin); assert "indicators" not in h and isinstance(h["invalid_times"], list)'
+          # The image's own HEALTHCHECK command: a broken probe would report a healthy container as unhealthy.
+          docker exec cvd cvd livez
+          test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' cvd-core:ci)" = '["CMD","cvd","livez"]'
           # Served assets: exact manifest, wasm bytes+sha256, JS module MIME.
           bash scripts/verify-served-assets.sh http://127.0.0.1:18080
           docker exec cvd test -s /app/data/outbox.sqlite

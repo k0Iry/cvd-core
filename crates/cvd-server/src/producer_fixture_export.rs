@@ -45,7 +45,9 @@ fn export_public_producer_fixture() {
     let mut zeros = 0;
     for b in &bars {
         assert_eq!(b.delta_usdt.to_bits(), (b.buy_volume_usdt - b.sell_volume_usdt).to_bits());
-        if b.delta_usdt == 0.0 { zeros += 1; }
+        if b.delta_usdt == 0.0 {
+            zeros += 1;
+        }
     }
     assert_eq!(zeros, 26);
     if let Ok(path) = std::env::var("CVD_PRODUCER_FIXTURE_OUT") {
@@ -78,7 +80,10 @@ async fn export_producer_validity_frames() {
     }
     let actions: Vec<_> = frames.iter().map(|f| f["action"].as_str().unwrap().to_string()).collect();
     assert_eq!(actions, ["append", "append", "invalidate", "append"]);
-    assert_eq!(frames[2], serde_json::json!({"rev": frames[1]["rev"].as_u64().unwrap() + 1, "series": "spot-v1", "action": "invalidate", "invalid_time": b.time, "epoch": crate::producer_epoch()}));
+    assert_eq!(
+        frames[2],
+        serde_json::json!({"rev": frames[1]["rev"].as_u64().unwrap() + 1, "series": "spot-v1", "action": "invalidate", "invalid_time": b.time, "epoch": crate::producer_epoch()})
+    );
     assert!(frames[3]["rev"].as_u64() > frames[2]["rev"].as_u64() && frames[3]["bar"]["time"] == b.time);
     if let Ok(path) = std::env::var("CVD_PRODUCER_VALIDITY_FRAMES") {
         std::fs::write(path, serde_json::to_string_pretty(&frames).unwrap()).unwrap();

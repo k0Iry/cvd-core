@@ -114,10 +114,7 @@ async fn actual_websocket_route_serializes_delivery_quality() {
     })
     .await
     .unwrap();
-    primary
-        .tx_1m
-        .send(models::WsPayload::bar(0, SPOT_SERIES, models::WsAction::Append, current))
-        .unwrap();
+    primary.tx_1m.send(models::WsPayload::bar(0, SPOT_SERIES, models::WsAction::Append, current)).unwrap();
     let message = tokio::time::Duration::from_secs(2);
     let response = tokio::time::timeout(message, socket.next()).await.unwrap().unwrap().unwrap();
     let payload: serde_json::Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
@@ -295,7 +292,9 @@ fn stored_source_ids_round_trip_exactly_or_are_unknown() {
     }
     // `Market::from_str` falls back to spot and `Exchange::from_str` folds case;
     // coverage must not credit a known source with such a row.
-    for (exchange, market) in [("binance", "SPOT"), ("binance", "future"), ("Binance", "spot"), ("bybit", "spot"), ("", "")] {
+    for (exchange, market) in
+        [("binance", "SPOT"), ("binance", "future"), ("Binance", "spot"), ("bybit", "spot"), ("", "")]
+    {
         assert_eq!(storage_source(exchange, market), None, "{exchange}:{market}");
     }
 }

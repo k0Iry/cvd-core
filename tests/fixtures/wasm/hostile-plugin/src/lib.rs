@@ -49,8 +49,10 @@ pub extern "C" fn cvd_describe() -> i32 {
 pub unsafe extern "C" fn cvd_create(ptr: usize, len: usize) -> i32 {
     let p = cvd_indicator_sdk::wasm::raw::input(ptr, len).unwrap_or(&[]);
     let s = std::str::from_utf8(p).unwrap_or("");
-    let m =
-        ["loop", "trap", "badptr", "hugelen", "badout", "clobber", "grow"].iter().position(|k| s.contains(k)).map_or(0, |i| i as u32 + 1);
+    let m = ["loop", "trap", "badptr", "hugelen", "badout", "clobber", "grow"]
+        .iter()
+        .position(|k| s.contains(k))
+        .map_or(0, |i| i as u32 + 1);
     MODE.store(m, Ordering::SeqCst);
     set(Vec::new());
     0

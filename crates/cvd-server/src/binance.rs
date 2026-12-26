@@ -216,11 +216,8 @@ pub async fn run_binance_market_engine(
     let mut keepalive = time::interval(Duration::from_secs(20));
     let mut watchdog = time::interval(Duration::from_secs(10));
     let mut last_message_at = Instant::now();
-    let contract_sizes = if market == Market::Coinm {
-        state.stop.interruptible(load_contract_sizes()).await?
-    } else {
-        HashMap::new()
-    };
+    let contract_sizes =
+        if market == Market::Coinm { state.stop.interruptible(load_contract_sizes()).await? } else { HashMap::new() };
 
     loop {
         tokio::select! {

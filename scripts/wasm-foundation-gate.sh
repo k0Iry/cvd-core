@@ -2,9 +2,10 @@
 # cvd-wasm v1 foundation gate (lane A). One deterministic command:
 #   scripts/wasm-foundation-gate.sh [--browser=full|none] [OUT_DIR]
 # builds bounded wasm32 modules, generates owned fixtures + native oracles,
-# runs the full native workspace tests and (default --browser=full) the
-# real-Chromium launch readiness + Worker smoke. --browser=none (automatic CI)
-# runs every non-browser step and launches no browser.
+# runs the full native workspace tests, the coordinator's own tests and
+# (default --browser=full) the real-Chromium launch readiness + Worker smoke.
+# --browser=none (automatic CI) runs every non-browser step and launches no
+# browser.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE=full
@@ -30,6 +31,8 @@ echo "== owned fixtures + native Rust oracles"
 cargo run --locked -q --target-dir "$T" -p cvd-browser-host --example native_oracle -- --fixtures "$F"
 echo "== native workspace tests"
 CVD_WASM_DIR="$W" cargo test --locked --target-dir "$T" --workspace
+echo "== coordinator tests (its own workspace: not part of the run above)"
+( cd crates/browser-coordinator && cargo test --locked --target-dir "$T/coordinator" )
 if [ "$MODE" = full ]; then
   echo "== real Chromium launch readiness (explicit browser entry)"
   node --test tests/chromium-launch.browser.mjs

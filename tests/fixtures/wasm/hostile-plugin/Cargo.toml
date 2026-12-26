@@ -12,3 +12,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 cvd-indicator-sdk = { path = "../../../../crates/indicator-sdk" }
+
+[lints]
+workspace = true

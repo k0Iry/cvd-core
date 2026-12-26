@@ -479,6 +479,10 @@ async fn exhausted_rest_attempts_stay_recovering_without_silent_resume() {
     let diagnostics = shard.recovery.read().await;
     assert_eq!(diagnostics.state, "recovering");
     assert_eq!(diagnostics.attempts, RECOVERY_ATTEMPTS);
-    assert!(diagnostics.detail.as_deref().unwrap().contains(&format!("after {RECOVERY_ATTEMPTS} attempts without progress")));
+    assert!(diagnostics
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains(&format!("after {RECOVERY_ATTEMPTS} attempts without progress")));
     assert_eq!(shard.engine.lock().await.last_trade_id.as_deref(), Some("100"));
 }

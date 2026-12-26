@@ -207,7 +207,14 @@ mod idle_tests {
         });
         let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
         let (write, read) = socket.split();
-        let engine = run_spot_with_idle(state, write, read, "http://127.0.0.1:9".into(), Duration::from_millis(300), ping_interval);
+        let engine = run_spot_with_idle(
+            state,
+            write,
+            read,
+            "http://127.0.0.1:9".into(),
+            Duration::from_millis(300),
+            ping_interval,
+        );
         let error =
             tokio::time::timeout(Duration::from_secs(5), engine).await.expect("adapter must not hang").unwrap_err();
         server.abort();
@@ -266,9 +273,14 @@ mod idle_tests {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     let ack = serde_json::json!({"type":"subscriptions","channels":[]}).to_string();
                     let other = serde_json::json!({"type":"heartbeat","product_id":"DOGE-USD","sequence":sequence,
-                        "last_trade_id":1,"time":"2026-01-01T00:00:00Z"}).to_string();
-                    if ws.send(Message::Text(ack.into())).await.is_err() { return; }
-                    if ws.send(Message::Text(other.into())).await.is_err() { return; }
+                        "last_trade_id":1,"time":"2026-01-01T00:00:00Z"})
+                    .to_string();
+                    if ws.send(Message::Text(ack.into())).await.is_err() {
+                        return;
+                    }
+                    if ws.send(Message::Text(other.into())).await.is_err() {
+                        return;
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(30)).await;
             })
@@ -285,7 +297,8 @@ mod idle_tests {
                 for sequence in 0..8 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let hb = serde_json::json!({"type":"heartbeat","product_id":"BTC-USD","sequence":sequence,
-                        "last_trade_id":0,"time":"2026-01-01T00:00:00Z"}).to_string();
+                        "last_trade_id":0,"time":"2026-01-01T00:00:00Z"})
+                    .to_string();
                     ws.send(Message::Text(hb.into())).await.unwrap();
                 }
                 ws.close(None).await.unwrap();
