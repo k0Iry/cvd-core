@@ -1785,8 +1785,15 @@ fn market_http_client() -> Result<reqwest::Client> {
 
 /// Startup recovery prefix (outbox drain -> closed-CVD seed), shared verbatim
 /// with the persisted-restart durability test.
+///
+/// The seed takes each source's newest stored minute as complete history up to
+/// there, and recovery asks the exchange only for what follows. That holds
+/// because the drain never skips a row: rows the previous run left that cannot
+/// be read are set aside together with everything queued behind them
+/// (`Outbox::set_aside_unreadable_tail`), so what reaches the database is an
+/// unbroken prefix for every source.
 pub(crate) async fn startup_recover(state: &AppState) -> Result<()> {
-    state.outbox.drain(&state.db).await?;
+    state.outbox.recover_leftover(&state.db).await?;
     seed_cvd_closed_from_db(state).await
 }
 
@@ -1958,13 +1965,17 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
     let pending = state.outbox.pending_count().await;
     let retired = state.outbox.retired_count().await;
-    // Bars the database will not have: rows set aside at delivery (they survive
-    // restarts) and closed bars that never entered the outbox (since start).
-    let rejected = state.outbox.rejected_count().await;
+    // Lifetime totals, not states: rows start-up took out of the queue (they
+    // stay until removed by hand) and closed bars that never entered the outbox
+    // (since start). What is unresolved shows elsewhere: a source taken out of
+    // service under `sources`, a stopped drainer under `outbox_delivery_blocked`.
+    let set_aside = state.outbox.set_aside_count().await;
     let refused = state.outbox.refused_count();
+    let blocked = state.outbox.delivery_blocked();
     // A stop makes the server unready at once, even while startup is still storing the flag.
     let ready = state.ready.load(Ordering::Acquire) && !state.stop.is_stopping();
     let healthy = ready
+        && blocked.is_none()
         && pending.as_ref().is_ok_and(|count| *count == 0)
         && sources.iter().all(|source| {
             source["error"].is_null()
@@ -1972,7 +1983,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 && source["last_trade_ms"].as_i64().is_some_and(|time| Utc::now().timestamp_millis() - time < 90_000)
         });
     Json(
-        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "rejected_pending_bars": rejected.ok(), "refused_bars": refused, "sources": sources}),
+        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "set_aside_pending_bars": set_aside.ok(), "refused_bars": refused, "outbox_delivery_blocked": blocked, "sources": sources}),
     )
 }
 
@@ -2520,7 +2531,12 @@ pub async fn flush_second(
 /// * A bar can never enter it (a non-finite number): offering it again would
 ///   pause the source forever. It is left out, counted and logged, and
 ///   publication then marks its bucket invalid, as for any non-renderable bar.
-///   The others of the batch are stored.
+///   The others of the batch are stored. A source that produced such a bar can
+///   no longer vouch for its running totals (a non-finite cumulative delta
+///   stays non-finite), so it is taken out of service explicitly:
+///   `needs_backfill`, with the reason. Its totals are left as they are, never
+///   reset: a re-arm without a restart meets the same state and stops again,
+///   and a restart seeds from the last stored bar.
 pub(crate) async fn enqueue_closed(
     state: &AppState,
     exchange: Exchange,
@@ -2549,6 +2565,18 @@ pub(crate) async fn enqueue_closed(
     }
     if refused > 0 {
         state.outbox.note_refused(refused);
+        recovery::reject_source(
+            state,
+            exchange,
+            market,
+            symbol,
+            format!(
+                "{refused} closed bar(s) at {} had a non-finite value and were not stored; continuity of this \
+                 source cannot be guaranteed; restart to re-seed it from the last stored bar",
+                closed.iter().map(|(_, bar)| bar.time).max().unwrap_or_default()
+            ),
+        )
+        .await;
     }
     loop {
         match state.outbox.enqueue_batch(&pending).await {

@@ -72,10 +72,10 @@ group() { name=$1 want=$2; shift 2
   [ "$got" = "$want" ] || { grep -E '^test ' "$OUT/$name.log"; fail "$name ran $got tests, expected $want"; }
   echo "   $got passed"; }
 
-# Schema start-up and migration, validity, aggregates, large pages, outbox rows
-# that can never be delivered: private schemas or session-private temporary
+# Schema start-up and migration, validity, aggregates, large pages, restart past
+# outbox rows that cannot be read: private schemas or session-private temporary
 # tables in a database named "...test".
-TEST_DATABASE_URL=$(url cvd_gate_test) group schema-and-history 18 \
+TEST_DATABASE_URL=$(url cvd_gate_test) group schema-and-history 19 \
   init_db_migration_tests:: validity_regression:: aggregate_determinism_tests::postgres_ large_history_page_is_gzipped_and_negotiated \
   outbox_isolation_tests::postgres_
 

@@ -90,16 +90,17 @@ For indicators, follow [Import and enable](../README.md#use-indicators).
 not on the status code. It is normally `false` during startup, source recovery or
 while bars wait to be written; do not restart the container for that.
 
-Two counters in `/health` mean closed bars are missing from the database. Neither
-changes `"healthy"` (the pipeline keeps running), so alert on them as well:
+Three more fields in `/health` are about bars that could not be stored:
 
 | Field | Meaning | What to do |
 | --- | --- | --- |
-| `rejected_pending_bars` | Outbox rows that can never be written: the row cannot be read, or the database refuses that one row. Each was set aside so the rows behind it and start-up are not held up. Survives restarts. | The rows are kept with their reason in table `rejected_pending_bars` of the outbox file (`id`, `payload`, `reason`, `rejected_at_ms`); read them with any SQLite client. The log has one line per row. Delete a row there once it is dealt with. |
-| `refused_bars` | Closed bars that could not enter the outbox because a value is not a finite number. Counted since start. Their buckets are published as invalid. | Check the log line for the source and time. A restart re-seeds that source from the database. |
+| `outbox_delivery_blocked` | Not `null`: the next row of the outbox cannot be read, so nothing is being written to the database. Rows are never skipped. Ingestion and the chart continue and bars keep being queued (`pending_bars` grows). `healthy` is `false`. | Restart. Start-up sets that row aside with everything queued behind it, and each source fetches the bars it is missing from the exchange. |
+| `set_aside_pending_bars` | Rows a start-up took out of the queue: a row left by the previous run that cannot be read, and every row queued at or behind it, for all sources. Nothing queued behind an unreadable row is written, so the database never holds bars past a gap; recovery fetches them again like any bar that never reached the database. A total that survives restarts; it does not change `healthy`. | Watch each source's `recovery` until it is `live`. The rows are kept byte for byte, with the reason, in table `set_aside_pending_bars` of the outbox file (`id`, `payload`, `reason`, `set_aside_at_ms`); read them with any SQLite client and delete them when they are no longer needed. |
+| `refused_bars` | Closed bars with a value that is not a finite number, since start. They are not stored and their buckets are published as invalid. The source is put in `needs_backfill` with the reason, so `healthy` is `false`. | Restart: the source is seeded again from its last stored bar. A re-arm without a restart stops again at the same point. |
 
-A database that is down, slow or missing its table is not such a case: those bars
-stay in `pending_bars` and are retried until they are written.
+A database that refuses a write (down, slow, a missing table, a constraint) never
+moves a row out of the queue: the rows stay in `pending_bars`, in order, and are
+retried until they are written. Start-up reports the failure and tries again.
 
 The image's built-in health check uses `/livez`.
 

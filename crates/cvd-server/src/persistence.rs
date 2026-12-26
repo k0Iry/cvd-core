@@ -80,6 +80,44 @@ impl std::fmt::Display for EnqueueError {
 
 impl std::error::Error for EnqueueError {}
 
+/// A queued row whose bytes this server cannot read as a bar: not UTF-8, not
+/// JSON, or JSON of another shape. That is a property of the row alone and
+/// will be the same on every attempt.
+#[derive(Debug)]
+pub struct Unreadable {
+    pub id: i64,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "outbox row {} cannot be read: {}", self.id, self.reason)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// What start-up set aside ([`Outbox::set_aside_unreadable_tail`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct SetAside {
+    /// The first row that could not be read, and why.
+    pub unreadable_id: i64,
+    pub reason: String,
+    /// First row set aside (the unreadable one, or the start of its batch).
+    pub from_id: i64,
+    pub rows: u64,
+}
+
+fn read_payload(bytes: &[u8]) -> std::result::Result<PendingBar, String> {
+    serde_json::from_slice(bytes).map_err(|error| format!("unreadable payload: {error}"))
+}
+
+/// Position of a timeframe within one batch of closed bars (they are queued
+/// in this order); anything else sorts last.
+fn tf_rank(tf: &str) -> usize {
+    ["1m", "5m", "15m", "30m", "1h"].iter().position(|known| *known == tf).unwrap_or(5)
+}
+
 pub struct Outbox {
     pub(crate) pool: SqlitePool,
     notify: Notify,
@@ -87,6 +125,9 @@ pub struct Outbox {
     refused: AtomicU64,
     /// Rows the queue may hold (`MAX_PENDING_BARS`; tests lower it).
     limit: AtomicI64,
+    /// Why the drainer is not delivering, while it is not: the head row cannot
+    /// be read. Cleared by the next delivery.
+    blocked: std::sync::Mutex<Option<String>>,
 }
 
 impl Outbox {
@@ -110,11 +151,11 @@ impl Outbox {
         sqlx::query("CREATE TABLE IF NOT EXISTS retired_pending_bars (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
             .execute(&pool)
             .await?;
-        // Rows that can never be delivered (see `deliver_one`): kept verbatim,
-        // with the reason, out of the way of every row behind them.
+        // Rows start-up took out of the queue (`set_aside_unreadable_tail`):
+        // their bytes exactly as stored, with the reason.
         sqlx::query(
-            "CREATE TABLE IF NOT EXISTS rejected_pending_bars (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, \
-             reason TEXT NOT NULL, rejected_at_ms INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS set_aside_pending_bars (id INTEGER PRIMARY KEY, payload BLOB NOT NULL, \
+             reason TEXT NOT NULL, set_aside_at_ms INTEGER NOT NULL)",
         )
         .execute(&pool)
         .await?;
@@ -124,7 +165,13 @@ impl Outbox {
         sqlx::query("DELETE FROM pending_bars WHERE CASE WHEN json_valid(payload) THEN json_extract(payload, '$.exchange') END = 'bybit' OR (CASE WHEN json_valid(payload) THEN json_extract(payload, '$.exchange') END = 'coinbase' AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.market') END = 'usdm')")
             .execute(&mut *transaction).await?;
         transaction.commit().await?;
-        Ok(Self { pool, notify: Notify::new(), refused: AtomicU64::new(0), limit: AtomicI64::new(MAX_PENDING_BARS) })
+        Ok(Self {
+            pool,
+            notify: Notify::new(),
+            refused: AtomicU64::new(0),
+            limit: AtomicI64::new(MAX_PENDING_BARS),
+            blocked: std::sync::Mutex::new(None),
+        })
     }
 
     #[cfg(test)]
@@ -194,58 +241,149 @@ impl Outbox {
         Ok(sqlx::query_scalar("SELECT COUNT(*) FROM retired_pending_bars").fetch_one(&self.pool).await?)
     }
 
-    pub async fn rejected_count(&self) -> Result<i64> {
-        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM rejected_pending_bars").fetch_one(&self.pool).await?)
+    pub async fn set_aside_count(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM set_aside_pending_bars").fetch_one(&self.pool).await?)
     }
 
-    /// Takes a row that can never be delivered out of the queue, in one
-    /// transaction: nothing is discarded, and the rows behind it are free.
-    async fn reject(&self, id: i64, reason: &str) -> Result<()> {
+    /// Why delivery is stopped, if it is (see `run_until_sealed`).
+    pub fn delivery_blocked(&self) -> Option<String> {
+        self.blocked.lock().unwrap().clone()
+    }
+
+    /// Start-up only, before the drain: if a row left by the previous run
+    /// cannot be read, take it and every row from there on out of the queue.
+    ///
+    /// Why the whole tail and not the one row: the database must hold, for each
+    /// source, an unbroken run of that source's bars up to its newest one.
+    /// Start-up seeds each source from its newest stored minute and asks the
+    /// exchange only for what came after, so a missing minute in the middle
+    /// would go unnoticed and the longer bars rebuilt from the minutes would be
+    /// wrong, yet valid to every reader. Delivering nothing from the first
+    /// unreadable row on keeps every source's stored bars an unbroken prefix,
+    /// and recovery then fetches the rest from the exchange like any bar that
+    /// never reached the database. A row that cannot be read may belong to any
+    /// source, so the cut is for all of them.
+    ///
+    /// The bars of one close are queued together, minute first. The cut starts
+    /// at the first row of the batch the unreadable row may belong to, so no
+    /// minute is stored without the longer bars that closed with it.
+    ///
+    /// Nothing is discarded: the rows are kept byte for byte in
+    /// `set_aside_pending_bars`.
+    pub async fn set_aside_unreadable_tail(&self) -> Result<Option<SetAside>> {
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT id, CAST(payload AS BLOB) FROM pending_bars ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?;
+        // The up to four rows before the current one: (id, source, rank).
+        let mut before: std::collections::VecDeque<(i64, String, usize)> = std::collections::VecDeque::new();
+        let mut found = None;
+        for (id, bytes) in &rows {
+            match read_payload(bytes) {
+                Ok(bar) => {
+                    if before.len() == 4 {
+                        before.pop_front();
+                    }
+                    before.push_back((
+                        *id,
+                        format!("{}/{}/{}", bar.exchange, bar.market, bar.symbol),
+                        tf_rank(&bar.tf),
+                    ));
+                }
+                Err(reason) => {
+                    found = Some((*id, bytes, reason));
+                    break;
+                }
+            }
+        }
+        let Some((unreadable_id, bytes, reason)) = found else {
+            return Ok(None);
+        };
+        // What can still be told about the unreadable row, to bound its batch.
+        let hint: Option<serde_json::Value> = serde_json::from_slice(bytes).ok();
+        let text = |key: &str| hint.as_ref().and_then(|value| value.get(key)).and_then(|value| value.as_str());
+        let mut source = match (text("exchange"), text("market"), text("symbol")) {
+            (Some(exchange), Some(market), Some(symbol)) => Some(format!("{exchange}/{market}/{symbol}")),
+            _ => None,
+        };
+        let mut rank = text("tf").map_or(5, tf_rank);
+        let mut from_id = unreadable_id;
+        for (id, row_source, row_rank) in before.iter().rev() {
+            if *row_rank >= rank || source.as_ref().is_some_and(|known| known != row_source) {
+                break;
+            }
+            (from_id, rank, source) = (*id, *row_rank, Some(row_source.clone()));
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let withheld = format!(
+            "withheld: at or behind unreadable row {unreadable_id}; recovery fetches these bars from the exchange"
+        );
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO rejected_pending_bars (id, payload, reason, rejected_at_ms) \
-             SELECT id, payload, ?, ? FROM pending_bars WHERE id = ?",
+            "INSERT INTO set_aside_pending_bars (id, payload, reason, set_aside_at_ms) \
+             SELECT id, CAST(payload AS BLOB), CASE WHEN id = ? THEN ? ELSE ? END, ? FROM pending_bars WHERE id >= ?",
         )
-        .bind(reason)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .bind(id)
+        .bind(unreadable_id)
+        .bind(&reason)
+        .bind(&withheld)
+        .bind(now)
+        .bind(from_id)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query("DELETE FROM pending_bars WHERE id = ?").bind(id).execute(&mut *transaction).await?;
+        let moved =
+            sqlx::query("DELETE FROM pending_bars WHERE id >= ?").bind(from_id).execute(&mut *transaction).await?;
         transaction.commit().await?;
-        eprintln!("outbox row {id} can never be delivered and was set aside in rejected_pending_bars: {reason}");
-        Ok(())
+        let report = SetAside { unreadable_id, reason, from_id, rows: moved.rows_affected() };
+        eprintln!(
+            "outbox row {} cannot be read ({}); it and the rows from {} on ({} in all) were set aside in \
+             set_aside_pending_bars; recovery fetches their bars from the exchange",
+            report.unreadable_id, report.reason, report.from_id, report.rows
+        );
+        Ok(Some(report))
     }
 
-    async fn deliver_one<Writer, WriteFuture>(&self, writer: Writer) -> Result<bool>
+    /// Start-up: set aside what cannot be delivered, then deliver the rest in
+    /// order. Returns a delivery error with the undelivered rows retained.
+    pub async fn recover_leftover(&self, db: &PgPool) -> Result<Option<SetAside>> {
+        let set_aside = self.set_aside_unreadable_tail().await?;
+        self.drain(db).await?;
+        Ok(set_aside)
+    }
+
+    pub(crate) async fn deliver_one<Writer, WriteFuture>(&self, writer: Writer) -> Result<bool>
     where
         Writer: FnOnce(PendingBar) -> WriteFuture,
         WriteFuture: Future<Output = Result<()>>,
     {
-        let row: Option<(i64, String)> = sqlx::query_as("SELECT id, payload FROM pending_bars ORDER BY id LIMIT 1")
-            .fetch_optional(&self.pool)
-            .await?;
-        let Some((id, payload)) = row else {
+        // The bytes as stored: a TEXT value that is not UTF-8 must fail as this
+        // row's content, not as a failure of the read.
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT id, CAST(payload AS BLOB) FROM pending_bars ORDER BY id LIMIT 5")
+                .fetch_all(&self.pool)
+                .await?;
+        let Some(&(id, _)) = rows.first() else {
             return Ok(false);
         };
-        // A failure that belongs to this row and would repeat on every retry
-        // must not hold the queue: the head row would block every bar behind it,
-        // and start-up, forever. Such a row is set aside with its reason.
-        // Every other failure is returned and the row stays where it is.
-        let pending = match serde_json::from_str(&payload) {
-            Ok(pending) => pending,
-            Err(error) => {
-                self.reject(id, &format!("unreadable payload: {error}")).await?;
-                return Ok(true);
+        // Rows are delivered strictly in order and nothing is skipped: the
+        // database holds an unbroken prefix of every source (see
+        // `set_aside_unreadable_tail`). An unreadable row therefore stops
+        // delivery, as its own kind of error; any failure of the write keeps
+        // the row too, whatever the database says about it.
+        //
+        // Delivery stops four rows early: the bars of one close are queued
+        // together (five rows at most), and the minute of a batch must not be
+        // stored when a longer bar that closed with it cannot be.
+        let mut head = None;
+        for (row, bytes) in &rows {
+            match read_payload(bytes) {
+                Ok(pending) => {
+                    head.get_or_insert(pending);
+                }
+                Err(reason) => return Err(Unreadable { id: *row, reason }.into()),
             }
-        };
-        if let Err(error) = writer(pending).await {
-            let Some(reason) = row_refused(&error) else {
-                return Err(error);
-            };
-            self.reject(id, &reason).await?;
-            return Ok(true);
         }
+        let pending = head.expect("at least the head row was read");
+        writer(pending).await?;
         #[cfg(test)]
         failpoint::hit(failpoint::Stage::AfterPgUpsert).await;
         sqlx::query("DELETE FROM pending_bars WHERE id = ?").bind(id).execute(&self.pool).await?;
@@ -269,7 +407,10 @@ impl Outbox {
             // no producer could have enqueued after it.
             let sealed = *seal.borrow();
             match self.deliver_one(|bar| persist_bar(&db, bar)).await {
-                Ok(true) => retry_seconds = 1,
+                Ok(true) => {
+                    retry_seconds = 1;
+                    *self.blocked.lock().unwrap() = None;
+                }
                 Ok(false) if sealed => return Ok(()),
                 Ok(false) => {
                     tokio::select! {
@@ -279,7 +420,28 @@ impl Outbox {
                 }
                 Err(error) if sealed => return Err(error.context("final outbox drain failed; bars retained")),
                 Err(error) => {
-                    eprintln!("outbox delivery failed; retained for retry: {error}");
+                    // An unreadable row will not become readable: delivery is
+                    // stopped, said once and reported in `/health`. Bars keep
+                    // being queued; the next start-up sets the row aside and
+                    // recovers. The head is still looked at again, slowly, in
+                    // case the row is removed by hand.
+                    match error.downcast_ref::<Unreadable>() {
+                        Some(unreadable) => {
+                            let reason = unreadable.to_string();
+                            let mut blocked = self.blocked.lock().unwrap();
+                            if blocked.as_deref() != Some(reason.as_str()) {
+                                eprintln!(
+                                    "outbox delivery stopped: {reason}. Bars stay queued; restart to set the row \
+                                     aside and recover from the exchange"
+                                );
+                                *blocked = Some(reason);
+                            }
+                        }
+                        None => {
+                            *self.blocked.lock().unwrap() = None;
+                            eprintln!("outbox delivery failed; retained for retry: {error}");
+                        }
+                    }
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {}
                         () = wait_sealed(&mut seal) => {}
@@ -306,20 +468,7 @@ async fn wait_sealed(seal: &mut watch::Receiver<bool>) {
     }
 }
 
-/// The database's answer when it is about this row and will be the same on
-/// every retry: a data exception (SQLSTATE class 22) or an integrity constraint
-/// violation (class 23). Everything else is retried: a lost connection, a
-/// timeout, a shutdown, exhausted resources, and also a schema that is wrong
-/// for every row alike (setting the whole queue aside would help nobody).
-fn row_refused(error: &anyhow::Error) -> Option<String> {
-    let database = error.downcast_ref::<sqlx::Error>()?.as_database_error()?;
-    // PostgreSQL's SQLSTATE only: other drivers number their errors differently.
-    let code = database.try_downcast_ref::<sqlx::postgres::PgDatabaseError>()?.code();
-    (code.starts_with("22") || code.starts_with("23"))
-        .then(|| format!("the database refuses this row ({code}): {}", database.message()))
-}
-
-async fn persist_bar(db: &PgPool, pending: PendingBar) -> Result<()> {
+pub(crate) async fn persist_bar(db: &PgPool, pending: PendingBar) -> Result<()> {
     let bar = pending.bar;
     sqlx::query(
         r#"
@@ -495,70 +644,177 @@ mod tests {
         assert!(!reopened.deliver_one(|_| async { panic!("already acknowledged") }).await.unwrap());
     }
 
-    #[tokio::test]
-    async fn unreadable_rows_are_set_aside_verbatim_and_free_the_queue_across_reopen() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("outbox.sqlite");
-        let outbox = Outbox::open(&path).await.unwrap();
-        let good = PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &crate::tests::bar(59, 42.0));
-        // Not JSON at all, and JSON of another shape (a payload this version
-        // cannot read: a field it needs is missing).
-        let mut older = serde_json::to_value(&good).unwrap();
-        older["bar"].as_object_mut().unwrap().remove("buy_volume_base");
-        let unreadable = ["not json".to_string(), serde_json::to_string(&older).unwrap()];
-        for payload in &unreadable {
-            sqlx::query("INSERT INTO pending_bars(payload) VALUES (?)")
-                .bind(payload)
-                .execute(&outbox.pool)
-                .await
-                .unwrap();
-        }
-        outbox.enqueue(&good).await.unwrap();
-        // Each unreadable row is progress (it left the queue) without a write.
-        for _ in &unreadable {
-            assert!(outbox.deliver_one(|_| async { panic!("an unreadable row reaches no writer") }).await.unwrap());
-        }
-        assert_eq!((outbox.pending_count().await.unwrap(), outbox.rejected_count().await.unwrap()), (1, 2));
-        outbox.pool.close().await;
-        // Nothing comes back into the queue on reopen, and nothing is lost.
-        let reopened = Outbox::open(&path).await.unwrap();
-        let kept: Vec<(String, String, i64)> =
-            sqlx::query_as("SELECT payload, reason, rejected_at_ms FROM rejected_pending_bars ORDER BY id")
-                .fetch_all(&reopened.pool)
-                .await
-                .unwrap();
-        assert_eq!(kept.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), unreadable, "payloads kept verbatim");
-        assert!(kept.iter().all(|row| row.1.starts_with("unreadable payload: ") && row.2 > 0), "{kept:?}");
-        assert!(kept[1].1.contains("buy_volume_base"), "the reason names what could not be read: {}", kept[1].1);
-        assert!(reopened
-            .deliver_one(|pending| async move {
-                assert_eq!(pending.bar.cvd_usdt, 42.0);
-                Ok(())
-            })
+    fn pending(market: Market, tf: Tf, time: i64) -> PendingBar {
+        PendingBar::new(Exchange::Binance, market, Symbol::Btc, tf, &crate::tests::bar(time, 42.0))
+    }
+
+    /// A stored payload this server cannot read: not UTF-8 (kept as TEXT, the
+    /// way a damaged file presents it), or JSON without a field it needs.
+    async fn insert_unreadable(outbox: &Outbox, payload: &[u8]) -> i64 {
+        sqlx::query("INSERT INTO pending_bars(payload) VALUES (CAST(? AS TEXT))")
+            .bind(payload)
+            .execute(&outbox.pool)
             .await
-            .unwrap());
-        assert_eq!((reopened.pending_count().await.unwrap(), reopened.rejected_count().await.unwrap()), (0, 2));
+            .unwrap()
+            .last_insert_rowid()
+    }
+
+    fn without_field(bar: &PendingBar, field: &str) -> Vec<u8> {
+        let mut value = serde_json::to_value(bar).unwrap();
+        value["bar"].as_object_mut().unwrap().remove(field);
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    async fn pending_ids(outbox: &Outbox) -> Vec<i64> {
+        sqlx::query_scalar("SELECT id FROM pending_bars ORDER BY id").fetch_all(&outbox.pool).await.unwrap()
+    }
+
+    async fn set_aside(outbox: &Outbox) -> Vec<(i64, Vec<u8>, String)> {
+        sqlx::query_as("SELECT id, payload, reason FROM set_aside_pending_bars ORDER BY id")
+            .fetch_all(&outbox.pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn a_failure_that_is_not_about_the_row_sets_nothing_aside() {
+    async fn start_up_sets_aside_an_unreadable_row_its_batch_and_everything_behind_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("outbox.sqlite");
+        let outbox = Outbox::open(&path).await.unwrap();
+        const NOT_UTF8: &[u8] = &[b'{', 0xff, 0xfe, b'}'];
+        // Queue order as the producers write it, one batch per close:
+        outbox.enqueue_batch(&[pending(Market::Spot, Tf::M1, 59)]).await.unwrap(); // 1
+        outbox.enqueue_batch(&[pending(Market::Usdm, Tf::M1, 299), pending(Market::Usdm, Tf::M5, 299)]).await.unwrap(); // 2 3
+        outbox.enqueue_batch(&[pending(Market::Spot, Tf::M1, 299)]).await.unwrap(); // 4: the minute of a batch...
+        assert_eq!(insert_unreadable(&outbox, NOT_UTF8).await, 5); // ...whose next row is lost
+        outbox.enqueue_batch(&[pending(Market::Spot, Tf::M15, 299)]).await.unwrap(); // 6
+        outbox.enqueue_batch(&[pending(Market::Usdm, Tf::M1, 359)]).await.unwrap(); // 7: another source, behind it
+        outbox.pool.close().await;
+
+        let reopened = Outbox::open(&path).await.unwrap();
+        let report = reopened.set_aside_unreadable_tail().await.unwrap().expect("an unreadable row");
+        // Row 5 names no source, so it may be the 5m of the batch row 4 began:
+        // the cut starts at row 4. Row 3 closed another source's batch and stays.
+        assert_eq!((report.unreadable_id, report.from_id, report.rows), (5, 4, 4));
+        assert!(report.reason.starts_with("unreadable payload: "), "{}", report.reason);
+        assert_eq!(pending_ids(&reopened).await, [1, 2, 3], "an unbroken prefix of every source stays queued");
+        let kept = set_aside(&reopened).await;
+        assert_eq!(kept.iter().map(|row| row.0).collect::<Vec<_>>(), [4, 5, 6, 7]);
+        assert_eq!(kept[1].1, NOT_UTF8, "the bytes exactly as stored");
+        assert_eq!(kept[1].2, report.reason);
+        for row in [&kept[0], &kept[2], &kept[3]] {
+            assert!(read_payload(&row.1).is_ok(), "readable rows are kept as they were");
+            assert!(row.2.starts_with("withheld: at or behind unreadable row 5"), "{}", row.2);
+        }
+        // Nothing unreadable is left: a second pass and the drain find a clean queue.
+        assert_eq!(reopened.set_aside_unreadable_tail().await.unwrap(), None);
+        let mut delivered = Vec::new();
+        while reopened
+            .deliver_one(|bar| {
+                delivered.push((bar.market.clone(), bar.tf.clone(), bar.bar.time));
+                async { Ok(()) }
+            })
+            .await
+            .unwrap()
+        {}
+        assert_eq!(delivered.len(), 3);
+        assert_eq!((reopened.pending_count().await.unwrap(), reopened.set_aside_count().await.unwrap()), (0, 4));
+    }
+
+    #[tokio::test]
+    async fn the_cut_starts_at_the_unreadable_row_when_it_begins_a_batch_or_names_another_source() {
+        // A minute begins a batch: the rows before it are complete batches.
         let outbox = Outbox::memory().await;
-        let bar = PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &crate::tests::bar(59, 42.0));
-        outbox.enqueue(&bar).await.unwrap();
-        // Database unreachable, a timeout, an error of another driver that
-        // happens to carry a code: none of them says anything about this row.
-        let other_driver = sqlx::query("INSERT INTO pending_bars (id, payload) VALUES (1, NULL)")
+        outbox.enqueue_batch(&[pending(Market::Spot, Tf::M1, 59)]).await.unwrap();
+        let minute = without_field(&pending(Market::Spot, Tf::M1, 119), "buy_volume_base");
+        assert_eq!(insert_unreadable(&outbox, &minute).await, 2);
+        let report = outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
+        assert_eq!((report.unreadable_id, report.from_id, report.rows), (2, 2, 1));
+        assert!(
+            report.reason.contains("buy_volume_base"),
+            "the reason names what could not be read: {}",
+            report.reason
+        );
+        assert_eq!(pending_ids(&outbox).await, [1]);
+
+        // A longer bar of a source other than the row before it: not that row's batch.
+        let outbox = Outbox::memory().await;
+        outbox.enqueue_batch(&[pending(Market::Spot, Tf::M1, 299)]).await.unwrap();
+        let other = without_field(&pending(Market::Usdm, Tf::M5, 299), "trades");
+        insert_unreadable(&outbox, &other).await;
+        let report = outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
+        assert_eq!((report.unreadable_id, report.from_id, report.rows), (2, 2, 1));
+
+        // The same longer bar behind its own source's minute and 5m: their batch.
+        let outbox = Outbox::memory().await;
+        outbox.enqueue_batch(&[pending(Market::Usdm, Tf::M1, 239)]).await.unwrap();
+        outbox.enqueue_batch(&[pending(Market::Usdm, Tf::M1, 299), pending(Market::Usdm, Tf::M5, 299)]).await.unwrap();
+        let fifteen = without_field(&pending(Market::Usdm, Tf::M15, 299), "trades");
+        insert_unreadable(&outbox, &fifteen).await;
+        let report = outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
+        assert_eq!((report.unreadable_id, report.from_id, report.rows), (4, 2, 3), "back to the minute, not past it");
+        assert_eq!(pending_ids(&outbox).await, [1]);
+    }
+
+    #[tokio::test]
+    async fn the_drainer_never_skips_a_row_it_cannot_read() {
+        let outbox = Outbox::memory().await;
+        insert_unreadable(&outbox, &[0xff, 0xfe]).await;
+        outbox.enqueue(&pending(Market::Spot, Tf::M1, 59)).await.unwrap();
+        // Not UTF-8 is this row's content, reported as such: not a failed read.
+        let error = outbox.deliver_one(|_| async { panic!("an unreadable row reaches no writer") }).await.unwrap_err();
+        let unreadable = error.downcast_ref::<Unreadable>().expect("its own kind of error");
+        assert_eq!(unreadable.id, 1);
+        assert!(unreadable.reason.starts_with("unreadable payload: "), "{}", unreadable.reason);
+        assert_eq!((outbox.pending_count().await.unwrap(), outbox.set_aside_count().await.unwrap()), (2, 0));
+
+        // Neither is a readable row delivered when a row of its batch may be the
+        // unreadable one: a minute is not stored without the longer bars that
+        // closed with it.
+        let ahead = Outbox::memory().await;
+        ahead.enqueue(&pending(Market::Spot, Tf::M1, 299)).await.unwrap();
+        insert_unreadable(&ahead, &without_field(&pending(Market::Spot, Tf::M5, 299), "trades")).await;
+        let error = ahead.deliver_one(|_| async { panic!("nothing is written") }).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<Unreadable>().expect("stops for the row behind").id, 2);
+        assert_eq!(ahead.pending_count().await.unwrap(), 2);
+
+        // The running drainer stops there, says why, and keeps every bar queued.
+        let outbox = Arc::new(outbox);
+        let db = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/never_reached").unwrap();
+        let (seal, sealed) = watch::channel(false);
+        let drainer = tokio::spawn(outbox.clone().run_until_sealed(db, sealed));
+        for _ in 0..200 {
+            if outbox.delivery_blocked().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let blocked = outbox.delivery_blocked().expect("delivery reported as stopped");
+        assert!(blocked.starts_with("outbox row 1 cannot be read: unreadable payload: "), "{blocked}");
+        seal.send(true).unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(10), drainer).await.unwrap().unwrap();
+        assert!(format!("{:#}", end.unwrap_err()).contains("bars retained"), "the final drain reports it");
+        assert_eq!((outbox.pending_count().await.unwrap(), outbox.set_aside_count().await.unwrap()), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_the_row_whatever_the_database_says() {
+        let outbox = Outbox::memory().await;
+        outbox.enqueue(&pending(Market::Spot, Tf::M1, 59)).await.unwrap();
+        // Unreachable, timed out, or an error that carries a code: none of them
+        // proves that this row, and only this row, can never be written.
+        let constraint = sqlx::query("INSERT INTO pending_bars (id, payload) VALUES (1, NULL)")
             .execute(&outbox.pool)
             .await
-            .expect_err("a constraint of the outbox's own SQLite file");
-        assert!(other_driver.as_database_error().is_some());
-        let mut failures = vec![anyhow::anyhow!("database unavailable"), anyhow::Error::from(other_driver)];
-        failures.push(anyhow::Error::from(sqlx::Error::PoolTimedOut));
+            .expect_err("a constraint error with a code");
+        assert!(constraint.as_database_error().is_some());
+        let failures = [anyhow::anyhow!("database unavailable"), constraint.into(), sqlx::Error::PoolTimedOut.into()];
         for failure in failures {
             let shown = format!("{failure:#}");
             let error = outbox.deliver_one(|_| async move { Err(failure) }).await.expect_err("returned to the caller");
             assert_eq!(format!("{error:#}"), shown);
-            assert_eq!((outbox.pending_count().await.unwrap(), outbox.rejected_count().await.unwrap()), (1, 0));
+            assert!(error.downcast_ref::<Unreadable>().is_none());
+            assert_eq!((outbox.pending_count().await.unwrap(), outbox.set_aside_count().await.unwrap()), (1, 0));
         }
     }
 

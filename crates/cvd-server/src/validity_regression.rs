@@ -134,7 +134,7 @@ pub(crate) async fn app(db: PgPool) -> Arc<AppState> {
 }
 
 /// Production /history handler; returns the JSON body. No bar may carry inline quality.
-async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
+pub(crate) async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
     let uri: axum::http::Uri = format!("/history?{query}").parse().unwrap();
     let q = Query::<Params>::try_from_uri(&uri).unwrap();
     let resp = history(State(state.clone()), q).await.into_response();

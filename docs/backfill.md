@@ -96,8 +96,8 @@ that source until an operator acts.
    - Queue overflow (`recovery input queue exhausted`), a stopped worker, or an
      outage that ended an episode: re-arming can fix it.
 2. Check `pending_bars` in `/health`. Only closed minutes that have left the
-   outbox are durable. `rejected_pending_bars` counts rows that never will be
-   (see [Health checks](deployment.md#health-checks)).
+   outbox are durable. If `outbox_delivery_blocked` is set, nothing is leaving
+   it (see [Health checks](deployment.md#health-checks)).
 3. Re-arm, by the CLI or by restart.
 
 ### Re-arm with the CLI (Binance and Coinbase spot)
