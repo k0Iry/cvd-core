@@ -132,6 +132,59 @@ async fn finite_trades_that_overflow_the_running_total_stop_that_source_and_no_o
 }
 
 #[tokio::test]
+async fn a_source_out_of_service_does_not_end_the_socket_its_siblings_share() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let state = Arc::new(tests::state().await);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // One combined stream, as the exchange sends it: ETH 1, BTC 1..4 (two
+    // trades that overflow together, then the next minute closing them), BTC 5
+    // after BTC is out of service, ETH 2..3.
+    let huge = format!("{:e}", f64::MAX / 150.0);
+    let frames: Vec<(&str, &str, u64, i64, String)> = vec![
+        ("ethusdt@aggTrade", "ETHUSDT", 1, T0 + 5, "2".into()),
+        ("btcusdt@aggTrade", "BTCUSDT", 1, T0 + 10, huge.clone()),
+        ("btcusdt@aggTrade", "BTCUSDT", 2, T0 + 20, huge),
+        ("btcusdt@aggTrade", "BTCUSDT", 3, T0 + 70, "1".into()),
+        ("btcusdt@aggTrade", "BTCUSDT", 4, T0 + 71, "1".into()),
+        ("btcusdt@aggTrade", "BTCUSDT", 5, T0 + 72, "1".into()),
+        ("ethusdt@aggTrade", "ETHUSDT", 2, T0 + 75, "2".into()),
+        ("ethusdt@aggTrade", "ETHUSDT", 3, T0 + 76, "2".into()),
+    ];
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for (stream, native, id, sec, quantity) in frames {
+            let frame = serde_json::json!({"stream": stream, "data": {
+                "e": "aggTrade", "s": native, "a": id, "p": "100", "q": quantity, "T": sec * 1000, "m": false
+            }});
+            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        ws.close(None).await.unwrap();
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+    let (write, read) = socket.split();
+    // The production market engine. It ends only because the socket closes.
+    let engine = binance::run_binance_market_engine(&state, MK, write, read);
+    let ended = tokio::time::timeout(Duration::from_secs(10), engine).await.unwrap().unwrap_err();
+    server.await.unwrap();
+    assert!(!ended.to_string().contains("backfill"), "the refusal of one symbol did not end the engine: {ended:#}");
+    // BTC stopped at the overflow and dropped what came after.
+    let health = health_json(&state).await;
+    assert_eq!(source_health(&health, MK, SY)["recovery"]["state"], "needs_backfill");
+    assert_eq!(pick_shard(&state, EX, MK, SY).engine.lock().await.last_trade_id.as_deref(), Some("4"));
+    // ETH on the same socket kept going: every trade taken, its minute queued.
+    assert_eq!(pick_shard(&state, EX, MK, Symbol::Eth).engine.lock().await.last_trade_id.as_deref(), Some("3"));
+    let rows = queued(&state).await;
+    assert_eq!(
+        rows.iter().map(|row| (row["symbol"].as_str().unwrap(), row["tf"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("ETH", "1m")]
+    );
+    assert_eq!(source_health(&health, MK, Symbol::Eth)["recovery"]["state"], "live");
+}
+
+#[tokio::test]
 async fn the_storable_bars_of_a_batch_are_stored_when_one_of_them_is_not() {
     let state = tests::state().await;
     let mut broken = tests::bar(T0 + 299, 7.0);
@@ -367,38 +420,194 @@ async fn postgres_a_database_that_refuses_writes_keeps_every_row_queued_in_order
     .await;
 }
 
+/// Two sources of one exchange, three minutes each (deltas 400, 200, 100 for
+/// ETH) and the trades that close the third.
+fn pair_tape(symbol: Symbol) -> Vec<Trade> {
+    let scale = if symbol == Symbol::Eth { 1.0 } else { 10.0 };
+    vec![
+        trade(1, T0 + 10, 100.0, 4.0 * scale, true),
+        trade(2, T0 + 70, 100.0, 2.0 * scale, true),
+        trade(3, T0 + 130, 100.0, scale, true),
+        trade(4, T0 + 190, 100.0, scale, true),
+        trade(5, T0 + 191, 100.0, scale, true),
+    ]
+}
+
+/// A first run on an empty database that closes and queues the first minute of
+/// BTC, then of ETH, delivers nothing, and stops.
+async fn first_minutes_queued(path: &std::path::Path, db: &PgPool) -> persistence::Outbox {
+    let mut first = tests::state().await;
+    first.outbox = Arc::new(persistence::Outbox::open(path).await.unwrap());
+    first.db = db.clone();
+    for symbol in [SY, Symbol::Eth] {
+        for trade in pair_tape(symbol).into_iter().take(3) {
+            ingest_trade(&first, EX, MK, symbol, trade).await.unwrap();
+        }
+    }
+    let rows = queued(&first).await;
+    assert_eq!(rows.iter().map(|row| row["symbol"].as_str().unwrap()).collect::<Vec<_>>(), ["BTC", "ETH"]);
+    assert_eq!(rows[1]["bar"]["cvd_usdt"], 400.0);
+    first.outbox.pool.close().await;
+    persistence::Outbox::open(path).await.unwrap()
+}
+
+async fn minutes(db: &PgPool, symbol: Symbol) -> Vec<(i64, f64, f64)> {
+    sqlx::query_as(
+        "SELECT time, delta_usdt, cvd_usdt FROM bars WHERE exchange = 'binance' AND market = 'spot' \
+         AND symbol = $1 AND tf = '1m' ORDER BY time",
+    )
+    .bind(symbol.as_str())
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// Catch up from the exchange's history (the tape) and store what closes.
+async fn replay_and_store(state: &Arc<AppState>, db: &PgPool) {
+    for symbol in [SY, Symbol::Eth] {
+        for trade in pair_tape(symbol) {
+            ingest_trade(state, EX, MK, symbol, trade).await.unwrap();
+        }
+    }
+    state.outbox.drain(db).await.unwrap();
+}
+
+async fn boundary(state: &AppState, symbol: Symbol) -> Option<i64> {
+    pick_shard(state, EX, MK, symbol).engine.lock().await.recovery_from_ms
+}
+
 #[tokio::test]
 #[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
-async fn postgres_startup_completes_when_the_first_leftover_row_is_not_even_text() {
+async fn postgres_a_source_with_no_stored_bar_resumes_where_its_set_aside_bars_begin() {
     with_private_db(|db| async move {
+        // Reference: the same first run, nothing damaged, restart, catch up.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reference.sqlite");
+        first_minutes_queued(&path, &db).await.pool.close().await;
+        let reference = restart(&path, &db).await;
+        assert_eq!(boundary(&reference, Symbol::Eth).await, Some((T0 + 60) * 1000), "seeded from its stored minute");
+        replay_and_store(&reference, &db).await;
+        let want = (minutes(&db, SY).await, minutes(&db, Symbol::Eth).await);
+        assert_eq!(want.1, vec![(T0 + 59, 400.0, 400.0), (T0 + 119, 200.0, 600.0), (T0 + 179, 100.0, 700.0)]);
+        sqlx::query("TRUNCATE bars").execute(&db).await.unwrap();
+
+        // The same first run; then BTC's row, ahead of ETH's, loses a field.
+        let path = directory.path().join("damaged.sqlite");
+        let outbox = first_minutes_queued(&path, &db).await;
+        let mut damaged: serde_json::Value = serde_json::from_str(
+            &sqlx::query_scalar::<_, String>("SELECT payload FROM pending_bars WHERE id = 1")
+                .fetch_one(&outbox.pool)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        damaged["bar"].as_object_mut().unwrap().remove("buy_volume_base");
+        sqlx::query("UPDATE pending_bars SET payload = ? WHERE id = 1")
+            .bind(damaged.to_string())
+            .execute(&outbox.pool)
+            .await
+            .unwrap();
+        outbox.pool.close().await;
+
+        // Restart: both rows are set aside and neither source has a stored bar.
+        // Each still knows where its bars begin, so recovery has something to
+        // ask the exchange for. The same again after a second restart, before
+        // anything was stored.
+        for attempt in 0..2 {
+            let state = restart(&path, &db).await;
+            assert_eq!(state.outbox.set_aside_count().await.unwrap(), 2);
+            assert_eq!(minutes(&db, Symbol::Eth).await, vec![], "attempt {attempt}");
+            for symbol in [SY, Symbol::Eth] {
+                assert_eq!(boundary(&state, symbol).await, Some(T0 * 1000), "attempt {attempt}: {symbol:?}");
+                let health = health_json(&state).await;
+                assert_ne!(source_health(&health, MK, symbol)["recovery"]["state"], "needs_backfill");
+            }
+            state.outbox.pool.close().await;
+        }
+        let state = restart(&path, &db).await;
+        replay_and_store(&state, &db).await;
+        assert_eq!((minutes(&db, SY).await, minutes(&db, Symbol::Eth).await), want, "as if nothing had been damaged");
+        state.outbox.pool.close().await;
+
+        // Once a source has stored bars, they are its boundary, not the set-aside rows.
+        let state = restart(&path, &db).await;
+        assert_eq!(boundary(&state, Symbol::Eth).await, Some((T0 + 180) * 1000));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn postgres_a_row_that_names_no_source_takes_sources_without_a_stored_bar_out_of_service_until_dealt_with() {
+    with_private_db(|db| async move {
+        const BYTES: [u8; 4] = [0xff, 0xfe, 0x00, 0x7b];
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("outbox.sqlite");
         {
             let outbox = persistence::Outbox::open(&path).await.unwrap();
+            // A source that already has a stored bar...
+            let stored = persistence::PendingBar::new(EX, Market::Usdm, SY, Tf::M1, &tests::bar(T0 + 59, 9.0));
+            outbox.enqueue_batch(&[stored]).await.unwrap();
+            outbox.drain(&db).await.unwrap();
+            // ...then a row that is not even text, and a good first minute of ETH behind it.
             sqlx::query("INSERT INTO pending_bars (payload) VALUES (CAST(? AS TEXT))")
-                .bind(&[0xffu8, 0xfe, 0x00, 0x7b][..])
+                .bind(&BYTES[..])
                 .execute(&outbox.pool)
                 .await
                 .unwrap();
-            let good = persistence::PendingBar::new(EX, MK, SY, Tf::M1, &tests::bar(T0 + 59, 5.0));
+            let good = persistence::PendingBar::new(EX, MK, Symbol::Eth, Tf::M1, &tests::bar(T0 + 59, 400.0));
             outbox.enqueue_batch(&[good]).await.unwrap();
             outbox.pool.close().await;
         }
-        // Used to fail on every attempt (and, read as text, as a failed read).
+        // Start-up completes (it used to fail on every attempt), delivers nothing
+        // past the unreadable row, and says which sources it cannot vouch for.
+        // That is not forgotten by another restart.
+        for attempt in 0..2 {
+            let state = restart(&path, &db).await;
+            assert_eq!(
+                (state.outbox.pending_count().await.unwrap(), state.outbox.set_aside_count().await.unwrap()),
+                (0, 2)
+            );
+            assert_eq!(minutes(&db, Symbol::Eth).await, vec![]);
+            let health = health_json(&state).await;
+            for symbol in [SY, Symbol::Eth] {
+                let source = source_health(&health, MK, symbol);
+                assert_eq!(source["recovery"]["state"], "needs_backfill", "attempt {attempt}: {source}");
+                let detail = source["recovery"]["detail"].as_str().unwrap();
+                assert!(detail.contains("outbox row 2") && detail.contains("no stored bar"), "{detail}");
+                assert_eq!(boundary(&state, symbol).await, None, "no start is inferred from a later row");
+            }
+            let refused = ingest_trade(&state, EX, MK, Symbol::Eth, trade(9, T0 + 600, 100.0, 1.0, true)).await;
+            assert!(refused.unwrap_err().to_string().contains("requires historical backfill"));
+            // A source with a stored bar resumes after it: whatever the row held for it lies later.
+            let seeded =
+                health["sources"].as_array().unwrap().iter().find(|s| s["market"] == "usdm" && s["symbol"] == "BTC");
+            assert_ne!(seeded.unwrap()["recovery"]["state"], "needs_backfill");
+            assert_eq!(
+                pick_shard(&state, EX, Market::Usdm, SY).engine.lock().await.recovery_from_ms,
+                Some((T0 + 60) * 1000)
+            );
+            let bytes: Vec<u8> = sqlx::query_scalar("SELECT payload FROM set_aside_pending_bars WHERE id = 2")
+                .fetch_one(&state.outbox.pool)
+                .await
+                .unwrap();
+            assert_eq!(bytes, BYTES, "kept byte for byte");
+            state.outbox.pool.close().await;
+        }
+        // The operator has looked at the row and removes it: what remains can be
+        // attributed, so ETH resumes where its set-aside minute begins, and BTC
+        // (nothing set aside for it) starts as a source without a past.
+        {
+            let outbox = persistence::Outbox::open(&path).await.unwrap();
+            sqlx::query("DELETE FROM set_aside_pending_bars WHERE id = 2").execute(&outbox.pool).await.unwrap();
+            outbox.pool.close().await;
+        }
         let state = restart(&path, &db).await;
-        assert_eq!(stored(&db, "1m").await, vec![], "the bar behind it is left to recovery, not delivered past a gap");
-        assert_eq!(
-            (state.outbox.pending_count().await.unwrap(), state.outbox.set_aside_count().await.unwrap()),
-            (0, 2)
-        );
-        let bytes: Vec<u8> = sqlx::query_scalar("SELECT payload FROM set_aside_pending_bars WHERE id = 1")
-            .fetch_one(&state.outbox.pool)
-            .await
-            .unwrap();
-        assert_eq!(bytes, [0xff, 0xfe, 0x00, 0x7b], "kept byte for byte");
-        // No stored minute for this source: it starts without a boundary, as a
-        // source does on its first run, and its recovery decides what to fetch.
-        assert_eq!(pick_shard(&state, EX, MK, SY).engine.lock().await.recovery_from_ms, None);
+        let health = health_json(&state).await;
+        for symbol in [SY, Symbol::Eth] {
+            assert_ne!(source_health(&health, MK, symbol)["recovery"]["state"], "needs_backfill");
+        }
+        assert_eq!((boundary(&state, Symbol::Eth).await, boundary(&state, SY).await), (Some(T0 * 1000), None));
     })
     .await;
 }

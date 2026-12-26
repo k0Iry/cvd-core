@@ -1794,7 +1794,52 @@ fn market_http_client() -> Result<reqwest::Client> {
 /// unbroken prefix for every source.
 pub(crate) async fn startup_recover(state: &AppState) -> Result<()> {
     state.outbox.recover_leftover(&state.db).await?;
-    seed_cvd_closed_from_db(state).await
+    seed_cvd_closed_from_db(state).await?;
+    anchor_unseeded_sources(state).await
+}
+
+/// A source with a stored minute resumes after it, and whatever was set aside
+/// for that source lies after it too. A source with NO stored minute has no
+/// such boundary: recovery would fetch nothing and the first live trade would
+/// start it as if it had no past, although bars it closed are sitting among the
+/// set-aside rows. Those rows are kept across restarts, so this is decided the
+/// same way at every start-up until the source has stored a bar:
+///
+/// * Every set-aside row can be attributed: the source resumes from the
+///   earliest second its set-aside bars cover (its running total starts at
+///   zero there, as it did the first time).
+/// * A set-aside row cannot be attributed: it may be an earlier bar of this
+///   source, so no later row is taken as its start. The source is taken out of
+///   service with the reason (`needs_backfill`) until the row is dealt with.
+async fn anchor_unseeded_sources(state: &AppState) -> Result<()> {
+    let summary = state.outbox.set_aside_summary().await?;
+    if summary.earliest.is_empty() && summary.unidentified.is_empty() {
+        return Ok(());
+    }
+    for ((exchange, market, symbol), shard) in state.shards.iter() {
+        let mut engine = shard.engine.lock().await;
+        if engine.recovery_from_ms.is_some() {
+            continue;
+        }
+        let name = format!("{} {} {}", exchange.as_str(), market.as_str(), symbol.as_str());
+        if let Some(row) = summary.unidentified.first() {
+            drop(engine);
+            let detail = format!(
+                "outbox row {row} was set aside at start-up and cannot be attributed to a source; this source has \
+                 no stored bar, so bars it closed may be missing; inspect set_aside_pending_bars, remove the row \
+                 once it is dealt with, and restart"
+            );
+            eprintln!("{name} not started: {detail}");
+            recovery::reject_source(state, *exchange, *market, *symbol, detail).await;
+            continue;
+        }
+        let key = (exchange.as_str().to_string(), market.as_str().to_string(), symbol.as_str().to_string());
+        if let Some(start) = summary.earliest.get(&key) {
+            engine.recovery_from_ms = Some(start * 1000);
+            eprintln!("{name} has no stored bar; it resumes from {start}, where its set-aside bars begin");
+        }
+    }
+    Ok(())
 }
 
 async fn startup_data_pipeline(state: Arc<AppState>) -> shutdown::Producers {

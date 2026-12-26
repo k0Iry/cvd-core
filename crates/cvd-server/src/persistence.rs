@@ -109,7 +109,38 @@ pub struct SetAside {
 }
 
 fn read_payload(bytes: &[u8]) -> std::result::Result<PendingBar, String> {
-    serde_json::from_slice(bytes).map_err(|error| format!("unreadable payload: {error}"))
+    let bar: PendingBar = serde_json::from_slice(bytes).map_err(|error| format!("unreadable payload: {error}"))?;
+    // JSON can carry a NUL in a string; the database's text cannot. That is
+    // known from the row alone, before any write is tried.
+    if [&bar.exchange, &bar.market, &bar.symbol, &bar.tf].iter().any(|text| text.contains('\0')) {
+        return Err("unreadable payload: a NUL character in a text field".into());
+    }
+    Ok(bar)
+}
+
+/// The second a bar's bucket starts, from its closing second and timeframe.
+fn bucket_start(tf: &str, time: i64) -> Option<i64> {
+    let seconds = match tf {
+        "1m" => 60,
+        "5m" => 300,
+        "15m" => 900,
+        "30m" => 1800,
+        "1h" => 3600,
+        _ => return None,
+    };
+    Some(time + 1 - seconds)
+}
+
+/// What the rows start-up set aside say about where sources must resume
+/// ([`Outbox::set_aside_summary`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SetAsideSummary {
+    /// Per source (exchange, market, symbol): the earliest second any of its
+    /// set-aside bars covers.
+    pub earliest: std::collections::BTreeMap<(String, String, String), i64>,
+    /// Rows whose source or time cannot be told: they may hold a bar of any
+    /// source, from any time.
+    pub unidentified: Vec<i64>,
 }
 
 /// Position of a timeframe within one batch of closed bars (they are queued
@@ -315,9 +346,7 @@ impl Outbox {
             (from_id, rank, source) = (*id, *row_rank, Some(row_source.clone()));
         }
         let now = chrono::Utc::now().timestamp_millis();
-        let withheld = format!(
-            "withheld: at or behind unreadable row {unreadable_id}; recovery fetches these bars from the exchange"
-        );
+        let withheld = format!("withheld: at or behind unreadable row {unreadable_id}; not delivered past a gap");
         let mut transaction = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO set_aside_pending_bars (id, payload, reason, set_aside_at_ms) \
@@ -336,10 +365,35 @@ impl Outbox {
         let report = SetAside { unreadable_id, reason, from_id, rows: moved.rows_affected() };
         eprintln!(
             "outbox row {} cannot be read ({}); it and the rows from {} on ({} in all) were set aside in \
-             set_aside_pending_bars; recovery fetches their bars from the exchange",
+             set_aside_pending_bars; each source resumes from its last stored bar",
             report.unreadable_id, report.reason, report.from_id, report.rows
         );
         Ok(Some(report))
+    }
+
+    /// Where the set-aside rows say each source's bars begin. A readable row
+    /// gives its source and bucket; an unreadable one is used only as far as
+    /// its JSON still names both, and is otherwise counted as unidentified.
+    pub async fn set_aside_summary(&self) -> Result<SetAsideSummary> {
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT id, payload FROM set_aside_pending_bars ORDER BY id").fetch_all(&self.pool).await?;
+        let mut summary = SetAsideSummary::default();
+        for (id, bytes) in rows {
+            let value: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+            let text =
+                |key: &str| value.as_ref()?.get(key)?.as_str().filter(|text| !text.is_empty() && !text.contains('\0'));
+            let time = value.as_ref().and_then(|value| value.get("bar")?.get("time")?.as_i64());
+            let start = text("tf").zip(time).and_then(|(tf, time)| bucket_start(tf, time));
+            match (text("exchange"), text("market"), text("symbol"), start) {
+                (Some(exchange), Some(market), Some(symbol), Some(start)) => {
+                    let earliest =
+                        summary.earliest.entry((exchange.into(), market.into(), symbol.into())).or_insert(start);
+                    *earliest = start.min(*earliest);
+                }
+                _ => summary.unidentified.push(id),
+            }
+        }
+        Ok(summary)
     }
 
     /// Start-up: set aside what cannot be delivered, then deliver the rest in
@@ -754,6 +808,71 @@ mod tests {
         let report = outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
         assert_eq!((report.unreadable_id, report.from_id, report.rows), (4, 2, 3), "back to the minute, not past it");
         assert_eq!(pending_ids(&outbox).await, [1]);
+    }
+
+    #[tokio::test]
+    async fn text_the_database_cannot_hold_is_unreadable_before_any_write() {
+        // Valid JSON, and it deserializes: but a NUL cannot be stored as text.
+        for field in ["symbol", "tf"] {
+            let outbox = Outbox::memory().await;
+            outbox.enqueue(&pending(Market::Spot, Tf::M1, 59)).await.unwrap();
+            let mut middle = serde_json::to_value(pending(Market::Usdm, Tf::M1, 59)).unwrap();
+            middle[field] = format!("{}\u{0}", middle[field].as_str().unwrap()).into();
+            let payload = middle.to_string();
+            assert!(payload.contains("\\u0000") && serde_json::from_str::<PendingBar>(&payload).is_ok());
+            insert_unreadable(&outbox, payload.as_bytes()).await;
+            outbox.enqueue(&pending(Market::Spot, Tf::M1, 119)).await.unwrap();
+            // Live: delivery stops for it without offering it to the database.
+            let error = outbox.deliver_one(|_| async { panic!("not offered") }).await.unwrap_err();
+            let unreadable = error.downcast_ref::<Unreadable>().unwrap();
+            assert_eq!(
+                (unreadable.id, unreadable.reason.as_str()),
+                (2, "unreadable payload: a NUL character in a text field")
+            );
+            // Start-up: set aside with what is behind it; the row before it is delivered.
+            let report = outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
+            assert_eq!((report.unreadable_id, report.from_id, report.rows), (2, 2, 2), "{field}");
+            assert_eq!(pending_ids(&outbox).await, [1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn set_aside_rows_say_where_a_source_begins_only_when_they_can_be_attributed() {
+        let outbox = Outbox::memory().await;
+        assert_eq!(outbox.set_aside_summary().await.unwrap(), SetAsideSummary::default());
+        // Damaged, but its JSON still names source, timeframe and time.
+        insert_unreadable(&outbox, &without_field(&pending(Market::Spot, Tf::M5, 599), "trades")).await;
+        outbox.enqueue(&pending(Market::Usdm, Tf::M1, 359)).await.unwrap();
+        outbox.enqueue(&pending(Market::Usdm, Tf::M1, 419)).await.unwrap();
+        outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
+        let key = |market: &str| ("binance".to_string(), market.to_string(), "BTC".to_string());
+        let summary = outbox.set_aside_summary().await.unwrap();
+        // The 5m bar closing at 599 covers 300..=599; the minutes begin at 300 and 360.
+        assert_eq!(summary.earliest, [(key("spot"), 300), (key("usdm"), 300)].into_iter().collect());
+        assert_eq!(summary.unidentified, Vec::<i64>::new());
+        // Rows that name no source, no time, or a timeframe nobody knows: unidentified.
+        let mut nameless = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
+        nameless.as_object_mut().unwrap().remove("symbol");
+        let mut timeless = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
+        timeless["bar"].as_object_mut().unwrap().remove("time");
+        let mut odd = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
+        odd["tf"] = "7m".into();
+        odd["bar"].as_object_mut().unwrap().remove("trades");
+        for payload in [
+            b"\xff\xfe".to_vec(),
+            nameless.to_string().into_bytes(),
+            timeless.to_string().into_bytes(),
+            odd.to_string().into_bytes(),
+        ] {
+            sqlx::query("INSERT INTO set_aside_pending_bars (payload, reason, set_aside_at_ms) VALUES (?, 'test', 1)")
+                .bind(payload)
+                .execute(&outbox.pool)
+                .await
+                .unwrap();
+        }
+        let summary = outbox.set_aside_summary().await.unwrap();
+        assert_eq!(summary.unidentified.len(), 4);
+        assert_eq!(summary.earliest.len(), 2, "what can be attributed still is");
     }
 
     #[tokio::test]
