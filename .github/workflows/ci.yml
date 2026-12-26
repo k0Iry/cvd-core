@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
       - name: Rust toolchain
         run: rustup show
-      - name: Lint gate (rustfmt check; clippy -D warnings for the workspace and the coordinator)
+      - name: Lint gate (rustfmt check; clippy -D warnings for the workspace and the coordinator; licence notices up to date)
         run: bash scripts/lint-gate.sh "$RUNNER_TEMP/lint-gate"
   image:
     needs: [test, lint]

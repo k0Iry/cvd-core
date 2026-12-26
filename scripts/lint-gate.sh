@@ -8,6 +8,10 @@
 #     crates/browser-coordinator (its own workspace). The lints allowed on
 #     purpose are listed in the two Cargo.toml files.
 #
+#   - THIRD_PARTY_LICENSES.txt is what scripts/third-party-licenses.py writes
+#     for the two Cargo.lock files: a dependency change that is not followed by
+#     a regenerated file fails here.
+#
 # crates/browser-coordinator is not format-checked: it is written in a dense
 # hand format that rustfmt would rewrite throughout.
 #
@@ -25,4 +29,6 @@ echo "== clippy (root workspace, all targets, warnings denied)"
 cargo clippy --locked --workspace --all-targets --target-dir "$T" -- -D warnings
 echo "== clippy (coordinator, all targets, warnings denied)"
 ( cd crates/browser-coordinator && cargo clippy --locked --all-targets --target-dir "$T/coordinator" -- -D warnings )
+echo "== third-party licence notices match the locked dependency graph"
+python3 scripts/third-party-licenses.py --check
 echo "LINT GATE PASS"
