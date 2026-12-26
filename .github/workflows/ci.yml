@@ -49,6 +49,14 @@ jobs:
             printf '::error title=Rust test diagnostic::%s\n' "$diagnostic"
           fi
           exit "$result"
+      # Schema start-up/migration, source isolation and crash durability against a
+      # disposable Unix-socket cluster the gate creates and removes itself.
+      - name: PostgreSQL gate (database tests on a run-owned cluster; reuses the workspace test build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends postgresql; }
+          CVD_TARGET_DIR="$RUNNER_TEMP/wasm-gate/target" bash scripts/pg-gate.sh "$RUNNER_TEMP/pg-gate"
       - name: Frontend unit contracts (browser-free)
         run: bash scripts/node-unit-gate.sh "$RUNNER_TEMP/node-unit"
       - name: Owned process-group + output-path cleanup controls

@@ -473,6 +473,10 @@ async fn postgres_router_http_ws_isolate_usdt_usdc_sources_across_timeframes() {
                 frames.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
             }
         }
+        // The socket's keepalive is the one frame that is not a bar; whether one
+        // falls into the read window is a matter of timing, so it is set aside.
+        let heartbeat = serde_json::json!({ "type": "heartbeat" });
+        frames.retain(|f| *f != heartbeat);
         let base: Vec<_> = frames.iter().filter(|f| f.get("bar").is_some()).collect();
         assert!(!base.is_empty(), "no base frame for {q}");
         assert!(
@@ -486,7 +490,10 @@ async fn postgres_router_http_ws_isolate_usdt_usdc_sources_across_timeframes() {
             let cvd = f["bar"]["cvd_usdt"].as_f64().unwrap();
             assert_eq!((cvd / 1000.0).floor(), code(s, m), "{q}: cvd band {cvd}");
         }
-        assert!(frames.iter().all(|f| f.get("bar").is_some() && f.get("type").is_none()), "{q}: only base frames on /ws");
+        assert!(
+            frames.iter().all(|f| f.get("bar").is_some() && f.get("type").is_none()),
+            "{q}: only base frames (and the keepalive) on /ws"
+        );
         ws_out.insert(q, serde_json::Value::Array(frames));
         let _ = ws.close(None).await;
     }

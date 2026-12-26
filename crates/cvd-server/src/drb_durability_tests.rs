@@ -81,7 +81,11 @@ async fn assert_run_owned(pool: &sqlx::PgPool) -> String {
     assert!(db.starts_with("cvd_drb_durability_"), "refusing non run-owned database {db}");
     let tcp: Option<String> = sqlx::query_scalar("SELECT inet_server_addr()::text").fetch_one(pool).await.unwrap();
     assert!(tcp.is_none(), "must be a Unix-socket connection, got {tcp:?}");
-    assert!(sock.starts_with("/opt/data/cache/scratch/"), "socket {sock} must be run-owned scratch");
+    // The socket must live inside the directory this run was given: a shared or
+    // system cluster (whose socket is elsewhere) is refused on any machine.
+    let owned = std::fs::canonicalize(std::env::var("CVD_DURABILITY_DIR").expect("run-owned scratch dir")).unwrap();
+    let inside = |s: &str| std::fs::canonicalize(s.trim()).is_ok_and(|p| p.starts_with(&owned));
+    assert!(!sock.is_empty() && sock.split(',').all(inside), "socket {sock} must be inside CVD_DURABILITY_DIR");
     db
 }
 
