@@ -104,7 +104,7 @@ fn m1_time(start: i64) -> i64 {
     start + 59
 }
 
-async fn with_private_db<F, Fut>(f: F)
+pub(crate) async fn with_private_db<F, Fut>(f: F)
 where
     F: FnOnce(PgPool) -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -127,14 +127,14 @@ where
     }
 }
 
-async fn app(db: PgPool) -> Arc<AppState> {
+pub(crate) async fn app(db: PgPool) -> Arc<AppState> {
     let mut state = tests::state().await;
     state.db = db;
     Arc::new(state)
 }
 
 /// Production /history handler; returns the JSON body. No bar may carry inline quality.
-async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
+pub(crate) async fn get_history(state: &Arc<AppState>, query: &str) -> serde_json::Value {
     let uri: axum::http::Uri = format!("/history?{query}").parse().unwrap();
     let q = Query::<Params>::try_from_uri(&uri).unwrap();
     let resp = history(State(state.clone()), q).await.into_response();

@@ -90,6 +90,18 @@ For indicators, follow [Import and enable](../README.md#use-indicators).
 not on the status code. It is normally `false` during startup, source recovery or
 while bars wait to be written; do not restart the container for that.
 
+Three more fields in `/health` are about bars that could not be stored:
+
+| Field | Meaning | What to do |
+| --- | --- | --- |
+| `outbox_delivery_blocked` | Not `null`: a row at the head of the outbox cannot be read, so nothing is being written to the database. Rows are never skipped. Ingestion and the chart continue and bars keep being queued (`pending_bars` grows). `healthy` is `false`. | Restart. Start-up sets that row aside with everything queued behind it; see the next row for what each source does then. |
+| `set_aside_pending_bars` | Rows a start-up took out of the queue: a row left by the previous run that cannot be read, and every row queued at or behind it, for all sources. Nothing queued behind an unreadable row is written, so the database never holds bars past a gap. A total that survives restarts; it does not change `healthy`. | Watch each source under `sources`. A source with a stored bar resumes after it and fetches the rest from the exchange. A source with no stored bar resumes where its set-aside bars begin, if every set-aside row can be attributed to a source. If one cannot, such a source is put in `needs_backfill` and says so in its `detail`: look at the row, delete it once it is dealt with, and restart. The rows are kept byte for byte, with the reason, in table `set_aside_pending_bars` of the outbox file (`id`, `payload`, `reason`, `set_aside_at_ms`); read them with any SQLite client. |
+| `refused_bars` | Closed bars with a value that is not a finite number, since start. They are not stored and their buckets are published as invalid. The source is put in `needs_backfill` with the reason, so `healthy` is `false`. | Restart: the source is seeded again from its last stored bar. A re-arm without a restart stops again at the same point. |
+
+A database that refuses a write (down, slow, a missing table, a constraint) never
+moves a row out of the queue: the rows stay in `pending_bars`, in order, and are
+retried until they are written. Start-up reports the failure and tries again.
+
 The image's built-in health check uses `/livez`.
 
 ## Reverse proxy and caching

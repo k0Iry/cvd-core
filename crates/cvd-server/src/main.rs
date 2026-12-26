@@ -21,6 +21,8 @@ mod orderbook;
 #[cfg(test)]
 mod orderbook_served_tests;
 #[cfg(test)]
+mod outbox_isolation_tests;
+#[cfg(test)]
 mod overlay_validity_tests;
 mod persistence;
 mod quality;
@@ -1783,9 +1785,60 @@ fn market_http_client() -> Result<reqwest::Client> {
 
 /// Startup recovery prefix (outbox drain -> closed-CVD seed), shared verbatim
 /// with the persisted-restart durability test.
+///
+/// The seed takes each source's newest stored minute as complete history up to
+/// there, and recovery asks the exchange only for what follows. That holds
+/// because the drain never skips a row: rows the previous run left that cannot
+/// be read are set aside together with everything queued behind them
+/// (`Outbox::set_aside_unreadable_tail`), so what reaches the database is an
+/// unbroken prefix for every source.
 pub(crate) async fn startup_recover(state: &AppState) -> Result<()> {
-    state.outbox.drain(&state.db).await?;
-    seed_cvd_closed_from_db(state).await
+    state.outbox.recover_leftover(&state.db).await?;
+    seed_cvd_closed_from_db(state).await?;
+    anchor_unseeded_sources(state).await
+}
+
+/// A source with a stored minute resumes after it, and whatever was set aside
+/// for that source lies after it too. A source with NO stored minute has no
+/// such boundary: recovery would fetch nothing and the first live trade would
+/// start it as if it had no past, although bars it closed are sitting among the
+/// set-aside rows. Those rows are kept across restarts, so this is decided the
+/// same way at every start-up until the source has stored a bar:
+///
+/// * Every set-aside row can be attributed: the source resumes from the
+///   earliest second its set-aside bars cover (its running total starts at
+///   zero there, as it did the first time).
+/// * A set-aside row cannot be attributed: it may be an earlier bar of this
+///   source, so no later row is taken as its start. The source is taken out of
+///   service with the reason (`needs_backfill`) until the row is dealt with.
+async fn anchor_unseeded_sources(state: &AppState) -> Result<()> {
+    let summary = state.outbox.set_aside_summary().await?;
+    if summary.earliest_ms.is_empty() && summary.unidentified.is_empty() {
+        return Ok(());
+    }
+    for ((exchange, market, symbol), shard) in state.shards.iter() {
+        let mut engine = shard.engine.lock().await;
+        if engine.recovery_from_ms.is_some() {
+            continue;
+        }
+        let name = format!("{} {} {}", exchange.as_str(), market.as_str(), symbol.as_str());
+        if let Some(row) = summary.unidentified.first() {
+            drop(engine);
+            let detail = format!(
+                "outbox row {row} was set aside at start-up and cannot be attributed to a source; this source has \
+                 no stored bar, so bars it closed may be missing; inspect set_aside_pending_bars, remove the row \
+                 once it is dealt with, and restart"
+            );
+            eprintln!("{name} not started: {detail}");
+            recovery::reject_source(state, *exchange, *market, *symbol, detail).await;
+            continue;
+        }
+        if let Some(start_ms) = summary.earliest_ms.get(&(*exchange, *market, *symbol)) {
+            engine.recovery_from_ms = Some(*start_ms);
+            eprintln!("{name} has no stored bar; it resumes from {start_ms} ms, where its set-aside bars begin");
+        }
+    }
+    Ok(())
 }
 
 async fn startup_data_pipeline(state: Arc<AppState>) -> shutdown::Producers {
@@ -1956,9 +2009,17 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
     let pending = state.outbox.pending_count().await;
     let retired = state.outbox.retired_count().await;
+    // Lifetime totals, not states: rows start-up took out of the queue (they
+    // stay until removed by hand) and closed bars that never entered the outbox
+    // (since start). What is unresolved shows elsewhere: a source taken out of
+    // service under `sources`, a stopped drainer under `outbox_delivery_blocked`.
+    let set_aside = state.outbox.set_aside_count().await;
+    let refused = state.outbox.refused_count();
+    let blocked = state.outbox.delivery_blocked();
     // A stop makes the server unready at once, even while startup is still storing the flag.
     let ready = state.ready.load(Ordering::Acquire) && !state.stop.is_stopping();
     let healthy = ready
+        && blocked.is_none()
         && pending.as_ref().is_ok_and(|count| *count == 0)
         && sources.iter().all(|source| {
             source["error"].is_null()
@@ -1966,7 +2027,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 && source["last_trade_ms"].as_i64().is_some_and(|time| Utc::now().timestamp_millis() - time < 90_000)
         });
     Json(
-        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "sources": sources}),
+        serde_json::json!({"healthy": healthy, "ready": ready, "pending_bars": pending.ok(), "retired_pending_bars": retired.ok(), "set_aside_pending_bars": set_aside.ok(), "refused_bars": refused, "outbox_delivery_blocked": blocked, "sources": sources}),
     )
 }
 
@@ -2489,14 +2550,9 @@ pub async fn flush_second(
         }
         live.push((tf, make_live_bar(bucket, tf, ts_ms_flush, current_cvd)));
     }
-    let pending: Vec<_> =
-        closed.iter().map(|(tf, bar)| persistence::PendingBar::new(exchange, market, symbol, *tf, bar)).collect();
-    while let Err(error) = state.outbox.enqueue_batch(&pending).await {
-        eprintln!("outbox enqueue failed; ingestion paused without discarding bars: {error}");
-        sleep(Duration::from_secs(1)).await;
-    }
+    let _enqueued = enqueue_closed(state, exchange, market, symbol, &closed).await;
     #[cfg(test)]
-    if !pending.is_empty() {
+    if _enqueued > 0 {
         persistence::failpoint::hit(persistence::failpoint::Stage::AfterOutboxCommitBeforePublish).await;
     }
     for (tf, bar) in closed {
@@ -2504,6 +2560,83 @@ pub async fn flush_second(
     }
     for (tf, bar) in live {
         broadcast_live_payload(state, exchange, market, symbol, tf, bar).await;
+    }
+}
+
+/// Makes closed bars durable before they are published; returns how many
+/// entered the outbox.
+///
+/// The caller holds its source's engine lock, so this decides how long that
+/// source stops ingesting. Two failures, two reactions:
+///
+/// * The outbox cannot take the batch now (full, or its file failed): wait and
+///   offer the same bars again. Nothing is discarded; ingestion of this source
+///   pauses until persistence catches up.
+/// * A bar can never enter it (a non-finite number): offering it again would
+///   pause the source forever. It is left out, counted and logged, and
+///   publication then marks its bucket invalid, as for any non-renderable bar.
+///   The others of the batch are stored. A source that produced such a bar can
+///   no longer vouch for its running totals (a non-finite cumulative delta
+///   stays non-finite), so it is taken out of service explicitly:
+///   `needs_backfill`, with the reason. Its totals are left as they are, never
+///   reset: a re-arm without a restart meets the same state and stops again,
+///   and a restart seeds from the last stored bar.
+pub(crate) async fn enqueue_closed(
+    state: &AppState,
+    exchange: Exchange,
+    market: Market,
+    symbol: Symbol,
+    closed: &[(Tf, Bar)],
+) -> usize {
+    let mut pending = Vec::with_capacity(closed.len());
+    let mut refused = 0;
+    for (tf, bar) in closed {
+        let candidate = persistence::PendingBar::new(exchange, market, symbol, *tf, bar);
+        match candidate.refusal() {
+            None => pending.push(candidate),
+            Some(reason) => {
+                refused += 1;
+                eprintln!(
+                    "closed bar left out of the outbox ({} {} {} {} time={}): {reason}; its bucket is published as invalid",
+                    exchange.as_str(),
+                    market.as_str(),
+                    symbol.as_str(),
+                    tf.as_str(),
+                    bar.time
+                );
+            }
+        }
+    }
+    if refused > 0 {
+        state.outbox.note_refused(refused);
+        recovery::reject_source(
+            state,
+            exchange,
+            market,
+            symbol,
+            format!(
+                "{refused} closed bar(s) at {} had a non-finite value and were not stored; continuity of this \
+                 source cannot be guaranteed; restart to re-seed it from the last stored bar",
+                closed.iter().map(|(_, bar)| bar.time).max().unwrap_or_default()
+            ),
+        )
+        .await;
+    }
+    loop {
+        match state.outbox.enqueue_batch(&pending).await {
+            Ok(()) => return pending.len(),
+            Err(persistence::EnqueueError::Unavailable(error)) => {
+                eprintln!("outbox enqueue failed; ingestion paused without discarding bars: {error:#}");
+                sleep(Duration::from_secs(1)).await;
+            }
+            // Not reachable while both sides ask `PendingBar::refusal`. Should
+            // they ever disagree, this must still not become the endless retry.
+            Err(persistence::EnqueueError::Refused(reason)) => {
+                eprintln!("outbox refused a batch its caller admitted ({reason}); {} bars not stored", pending.len());
+                state.outbox.note_refused(pending.len());
+                return 0;
+            }
+        }
     }
 }
 

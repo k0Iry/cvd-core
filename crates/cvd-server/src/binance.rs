@@ -287,6 +287,11 @@ pub async fn run_binance_market_engine(
                             id: t.id.to_string(), timestamp_ms: t.trade_time,
                             price, base, quote, is_buy: !t.is_buyer_maker,
                         };
+                        // A source taken out of service drops its input; its
+                        // refusal must not end the socket its siblings share.
+                        if crate::recovery::is_terminal(state, exchange, market, symbol).await {
+                            continue;
+                        }
                         crate::recovery::binance_before(state, market, symbol, &trade, contract_sizes.get(&symbol).copied()).await?;
                         ingest_trade(state, exchange, market, symbol, trade).await?;
                         crate::recovery::mark_live(state, exchange, market, symbol).await;
