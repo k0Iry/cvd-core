@@ -3173,6 +3173,9 @@ const AGGREGATE_ONLY_FIELDS = new Set(["apo", "aph", "apl", "apc", "ac", "ad", "
 // Newest bars a live plugin session can still Replace in place: its window is
 // context + 1 + SDK LIVE_REPLACE_SLACK (64); context 0 is the lower bound.
 // Older corrections take the history-basis fallback (full History recompute).
+// This is the SDK's `LIVE_REPLACE_DEPTH`, which the coordinator also uses; the
+// test crates/browser-coordinator/tests/page_constants.rs reads this line and
+// fails if the two differ. Keep it a plain integer on one line.
 const LIVE_REPLACE_DEPTH = 65
 const changedInputKeys = (old, next) => [...new Set([...Object.keys(old), ...Object.keys(next)])]
     .filter(key => key !== "quality" && !equalBarData(old[key], next[key]))

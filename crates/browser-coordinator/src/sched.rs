@@ -25,7 +25,7 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
 use cvd_indicator_sdk::{bar_period_start, tf_seconds, Mode, PeriodBaseline, PeriodKind, MAX_PERIODS};
-use cvd_indicator_sdk::live_window::live_window_cap;
+use cvd_indicator_sdk::live_window::{live_window_cap, LIVE_REPLACE_DEPTH};
 
 /// Bounded cache of broker-fetched period boundary references.
 const PERIOD_CACHE_CAP: usize = 512;
@@ -77,9 +77,10 @@ fn output_slots(descriptor: &Value) -> usize {
 }
 
 /// Bars kept per compute token for the stale-presentation diff: as deep as the
-/// page patches corrections in place (app.js `LIVE_REPLACE_DEPTH`), else a
-/// corrected bar would be admitted from an in-flight result as current.
-const SNAP: usize = 65;
+/// page patches corrections in place, else a corrected bar would be admitted
+/// from an in-flight result as current. The page's depth is app.js
+/// `LIVE_REPLACE_DEPTH`; `tests/page_constants.rs` holds it to this one.
+const SNAP: usize = LIVE_REPLACE_DEPTH;
 
 #[derive(Debug, Clone, Default)]
 pub struct OlderRange { pub from_index: usize, pub to_index: usize, pub from: i64, pub to: i64 }
