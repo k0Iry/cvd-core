@@ -40,18 +40,35 @@ async fn rpc_result_absent_is_an_error_but_explicit_null_reaches_downstream_vali
         Err(drb::HistoryError::Retry(e)) => format!("retry: {e}"),
         Ok(v) => format!("ok: {v}"),
     };
-    assert_eq!(text(drb::metadata(&http, &format!("{base}/absent"), Symbol::Btc).await), "fatal: missing DRB RPC result");
+    assert_eq!(
+        text(drb::metadata(&http, &format!("{base}/absent"), Symbol::Btc).await),
+        "fatal: missing DRB RPC result"
+    );
     // Explicit null is returned as the result and rejected by the caller's own validation.
-    assert_eq!(text(drb::metadata(&http, &format!("{base}/null"), Symbol::Btc).await), "fatal: missing/invalid instrument_name");
+    assert_eq!(
+        text(drb::metadata(&http, &format!("{base}/null"), Symbol::Btc).await),
+        "fatal: missing/invalid instrument_name"
+    );
     assert_eq!(text(drb::metadata(&http, &format!("{base}/ok"), Symbol::Btc).await), "ok: 0.0001");
-    assert_eq!(text(drb::metadata(&http, &format!("{base}/version"), Symbol::Btc).await), "fatal: invalid DRB RPC version");
-    assert!(text(drb::metadata(&http, &format!("{base}/error"), Symbol::Btc).await).starts_with("retry: DRB RPC error:"));
+    assert_eq!(
+        text(drb::metadata(&http, &format!("{base}/version"), Symbol::Btc).await),
+        "fatal: invalid DRB RPC version"
+    );
+    assert!(
+        text(drb::metadata(&http, &format!("{base}/error"), Symbol::Btc).await).starts_with("retry: DRB RPC error:")
+    );
     let latest = |r: std::result::Result<Option<Trade>, drb::HistoryError>| match r {
         Err(drb::HistoryError::Fatal(e)) => format!("fatal: {e}"),
         other => format!("{other:?}"),
     };
-    assert_eq!(latest(drb::latest(&http, &format!("{base}/absent"), Symbol::Btc, 0.0001).await), "fatal: missing DRB RPC result");
-    assert_eq!(latest(drb::latest(&http, &format!("{base}/null"), Symbol::Btc, 0.0001).await), "fatal: missing latest trades");
+    assert_eq!(
+        latest(drb::latest(&http, &format!("{base}/absent"), Symbol::Btc, 0.0001).await),
+        "fatal: missing DRB RPC result"
+    );
+    assert_eq!(
+        latest(drb::latest(&http, &format!("{base}/null"), Symbol::Btc, 0.0001).await),
+        "fatal: missing latest trades"
+    );
 }
 
 /// Exactly two producers are authoritative holes; every other history Retry is transient.
@@ -79,11 +96,13 @@ async fn history_retry_producers_keep_their_messages_and_hole_classification() {
     assert!(!e.hole);
     // Archive chunk: the first requested interval is missing.
     let (archive, _) = fixture((103..=110).map(|s| row(s, 1000 + s as i64, name)).collect(), 0).await;
-    let e = retry(drb::archive_chunk(&http, &archive, Symbol::Btc, 0.0001, Some(100), Some(1000), 111, 999_999_999).await);
+    let e =
+        retry(drb::archive_chunk(&http, &archive, Symbol::Btc, 0.0001, Some(100), Some(1000), 111, 999_999_999).await);
     assert_eq!(e.to_string(), "archive missing sequence interval 101-102");
     assert!(e.hole, "archive skip is an authoritative hole");
     // Transport/HTTP retries stay transient.
-    let e = retry(drb::history(&http, "http://127.0.0.1:1", Symbol::Btc, 0.0001, Some(100), None, 103, 1000, (0, 0)).await);
+    let e =
+        retry(drb::history(&http, "http://127.0.0.1:1", Symbol::Btc, 0.0001, Some(100), None, 103, 1000, (0, 0)).await);
     assert!(!e.hole);
 }
 
@@ -136,7 +155,10 @@ async fn first_episode(script: Script) -> std::result::Result<String, String> {
     .expect("first bounded episode did not end");
     assert_eq!(sh.engine.lock().await.last_trade_id.as_deref(), Some("100"), "never past the gap");
     drop(tx);
-    tokio::time::timeout(Duration::from_secs(20), w).await.expect("worker did not stop after its FIFO closed").expect("worker panicked");
+    tokio::time::timeout(Duration::from_secs(20), w)
+        .await
+        .expect("worker did not stop after its FIFO closed")
+        .expect("worker panicked");
     out
 }
 
@@ -158,9 +180,14 @@ async fn drb_later_hole_overrides_an_earlier_transient() {
 async fn drb_deadline_or_timeout_overrides_an_earlier_hole() {
     // After the hole, each request is held ~14s (< 15s client timeout); the
     // episode ends by its deadline or a held empty answer: never terminal.
-    let out =
-        first_episode(Arc::new(|n| if n == 0 { (Duration::ZERO, vec![101, 103]) } else { (Duration::from_secs(14), vec![]) }))
-            .await;
+    let out = first_episode(Arc::new(|n| {
+        if n == 0 {
+            (Duration::ZERO, vec![101, 103])
+        } else {
+            (Duration::from_secs(14), vec![])
+        }
+    }))
+    .await;
     let detail = out.expect("a last attempt that timed out is transient");
     assert!(!detail.contains("unproven sequence"), "{detail}");
 }

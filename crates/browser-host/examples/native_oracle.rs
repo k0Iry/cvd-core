@@ -93,7 +93,11 @@ type Sample = cvd_indicator_sdk::author::Instance<sample_indicator::SampleChanne
 
 /// One SDK call rendered as the wire `(status, json)` pair the module returns.
 #[cfg(not(target_arch = "wasm32"))]
-fn call<P: Indicator<Domain = Bars>>(i: &mut cvd_indicator_sdk::author::Instance<P>, op: u32, body: &[u8]) -> (i32, String) {
+fn call<P: Indicator<Domain = Bars>>(
+    i: &mut cvd_indicator_sdk::author::Instance<P>,
+    op: u32,
+    body: &[u8],
+) -> (i32, String) {
     match i.invoke(op, body) {
         Ok(o) => (STATUS_OK, serde_json::to_string(&o).unwrap()),
         Err(e) => (STATUS_ERROR, serde_json::to_string(&e).unwrap()),
@@ -137,26 +141,46 @@ fn live_script() -> serde_json::Value {
     // Host-rejected controls (never reach the plugin; state unchanged).
     let trimmed = mk(next - 600); // outside the 565-bar cap
     for (body, code) in [
-        (serde_json::to_string(&LiveUpdate { revision: 77, seq: 153, ops: vec![], periods: None }).unwrap(), "sequence_gap"),
-        (serde_json::to_string(&LiveUpdate { revision: 76, seq: 151, ops: vec![], periods: None }).unwrap(), "stale_revision"),
         (
-            serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Replace { bar: trimmed }], periods: None })
-                .unwrap(),
+            serde_json::to_string(&LiveUpdate { revision: 77, seq: 153, ops: vec![], periods: None }).unwrap(),
+            "sequence_gap",
+        ),
+        (
+            serde_json::to_string(&LiveUpdate { revision: 76, seq: 151, ops: vec![], periods: None }).unwrap(),
+            "stale_revision",
+        ),
+        (
+            serde_json::to_string(&LiveUpdate {
+                revision: 77,
+                seq: 151,
+                ops: vec![LiveOp::Replace { bar: trimmed }],
+                periods: None,
+            })
+            .unwrap(),
             "invalid_input",
         ),
         (
-            serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Append { bar: mk(next) }], periods: None })
-                .unwrap()
-                .replacen("\"price_close\":", "\"price_close\":1e999,\"x\":", 1),
+            serde_json::to_string(&LiveUpdate {
+                revision: 77,
+                seq: 151,
+                ops: vec![LiveOp::Append { bar: mk(next) }],
+                periods: None,
+            })
+            .unwrap()
+            .replacen("\"price_close\":", "\"price_close\":1e999,\"x\":", 1),
             "invalid_input",
         ),
     ] {
         steps.push(json!({"op": 3, "body": body, "err": code}));
     }
     // Recovery with the correct next seq.
-    let body =
-        serde_json::to_string(&LiveUpdate { revision: 77, seq: 151, ops: vec![LiveOp::Append { bar: mk(next) }], periods: None })
-            .unwrap();
+    let body = serde_json::to_string(&LiveUpdate {
+        revision: 77,
+        seq: 151,
+        ops: vec![LiveOp::Append { bar: mk(next) }],
+        periods: None,
+    })
+    .unwrap();
     let (st, out) = call(&mut n, OP_LIVE_UPDATE, body.as_bytes());
     assert_eq!(st, STATUS_OK);
     steps.push(json!({"op": 3, "body": body, "ok": out}));
@@ -191,12 +215,18 @@ fn stateful_script() -> serde_json::Value {
     b.output_from = 30;
     let ha = serde_json::to_string(&a).unwrap();
     let hb = serde_json::to_string(&b).unwrap();
-    let init =
-        serde_json::to_string(&LiveInit { scope: a.scope.clone(), revision: 42, bars: a.bars[..60].to_vec(), periods: None }).unwrap();
+    let init = serde_json::to_string(&LiveInit {
+        scope: a.scope.clone(),
+        revision: 42,
+        bars: a.bars[..60].to_vec(),
+        periods: None,
+    })
+    .unwrap();
     let upd = |seq: u64| {
         let mut bar = a.bars[59 + seq as usize].clone();
         bar.price_close += 0.25;
-        serde_json::to_string(&LiveUpdate { revision: 42, seq, ops: vec![LiveOp::Append { bar }], periods: None }).unwrap()
+        serde_json::to_string(&LiveUpdate { revision: 42, seq, ops: vec![LiveOp::Append { bar }], periods: None })
+            .unwrap()
     };
     let plan: Vec<(u32, String)> = vec![
         (OP_HISTORY, ha.clone()),
@@ -214,7 +244,8 @@ fn stateful_script() -> serde_json::Value {
     let mut live = mk();
     let mut steps = Vec::new();
     for (op, body) in plan {
-        let out = if op == OP_HISTORY { run(&mut mk(), op, body.as_bytes()) } else { run(&mut live, op, body.as_bytes()) };
+        let out =
+            if op == OP_HISTORY { run(&mut mk(), op, body.as_bytes()) } else { run(&mut live, op, body.as_bytes()) };
         steps.push(json!({"op": op, "body": body, "ok": out}));
     }
     json!({ "params": "{}", "scope_key": "binance:spot:BTCUSDT:1m:source", "revision": 42, "steps": steps })

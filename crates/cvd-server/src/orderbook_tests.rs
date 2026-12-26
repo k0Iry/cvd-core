@@ -262,7 +262,11 @@ impl BookFeed for ReplayFeed {
             Ok(Box::pin(s) as TextStream)
         })
     }
-    fn snapshot(&self, _v: BookKey, _n: &str) -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
+    fn snapshot(
+        &self,
+        _v: BookKey,
+        _n: &str,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
         let s = self.snapshots.lock().unwrap().pop();
         Box::pin(async move { s.ok_or_else(|| anyhow!("no snapshot")) })
     }
@@ -830,7 +834,15 @@ fn m2_ten_exact_keys_distinct_and_registered() {
     assert_eq!(keys.len(), 10);
     // Same native string on spot and USD-M are distinct keys.
     assert_ne!(supported("binance", "spot", "BTC"), supported("binance", "usdm", "BTC"));
-    for (e, m, s) in [("coinbase", "usdc", "SOL"), ("coinbase", "SPOT", "BTC"), ("coinbase", "spot", "SOL"), ("binance", "usdc", "BTC"), ("binance", "usdm", "SOL"), ("binance", "SPOT", "BTC"), ("binance", "coinm", "btc")] {
+    for (e, m, s) in [
+        ("coinbase", "usdc", "SOL"),
+        ("coinbase", "SPOT", "BTC"),
+        ("coinbase", "spot", "SOL"),
+        ("binance", "usdc", "BTC"),
+        ("binance", "usdm", "SOL"),
+        ("binance", "SPOT", "BTC"),
+        ("binance", "coinm", "btc"),
+    ] {
         assert_eq!(supported(e, m, s), None, "{e}/{m}/{s}");
     }
 }
@@ -871,18 +883,35 @@ fn m2_inverse_conversion_per_level_price() {
 }
 
 fn ladder(mid: f64, n: usize, tick: f64, bid: bool) -> Vec<[String; 2]> {
-    (1..=n).map(|i| {
-        let p = if bid { mid - tick * i as f64 } else { mid + tick * i as f64 };
-        [format!("{p:.1}"), "10".to_string()]
-    }).collect()
+    (1..=n)
+        .map(|i| {
+            let p = if bid { mid - tick * i as f64 } else { mid + tick * i as f64 };
+            [format!("{p:.1}"), "10".to_string()]
+        })
+        .collect()
 }
 
 #[test]
 fn m2_coinm_frame_converts_each_level_at_its_price() {
     let k = BookKey::binance(Market::Coinm, Symbol::Btc);
     let mut b = BookSync::with_venue("BTCUSD_PERP", k.venue());
-    b.on_snapshot(RestSnapshot { last_update_id: 10, bids: ladder(50_000.0, 60, 100.0, true), asks: ladder(50_000.0, 60, 100.0, false) }).unwrap();
-    b.on_event(DiffEvent { event: "depthUpdate".into(), event_time: 1, symbol: "BTCUSD_PERP".into(), first: 9, last: 11, prev: Some(8), bids: vec![], asks: vec![] }).unwrap();
+    b.on_snapshot(RestSnapshot {
+        last_update_id: 10,
+        bids: ladder(50_000.0, 60, 100.0, true),
+        asks: ladder(50_000.0, 60, 100.0, false),
+    })
+    .unwrap();
+    b.on_event(DiffEvent {
+        event: "depthUpdate".into(),
+        event_time: 1,
+        symbol: "BTCUSD_PERP".into(),
+        first: 9,
+        last: 11,
+        prev: Some(8),
+        bids: vec![],
+        asks: vec![],
+    })
+    .unwrap();
     assert!(b.is_live());
     let f = frame(k, BookStatus::Live, 1, Some(&b), None);
     let v: serde_json::Value = serde_json::from_str(&f.json).unwrap();
@@ -905,12 +934,31 @@ fn m2_futures_publish_cap_1000_exact_truncation_boundary() {
     // state past 1000; transmission stays 1000 with exact coverage boundary.
     let k = BookKey::binance(Market::UsdmUsdc, Symbol::Eth);
     let mut b = BookSync::with_venue("ETHUSDC", k.venue());
-    b.on_snapshot(RestSnapshot { last_update_id: 100, bids: ladder(2000.0, 1000, 0.2, true), asks: ladder(2000.0, 1000, 0.2, false) }).unwrap();
-    let ins = |n: usize, bid: bool| (0..n).map(|i| {
-        let p = if bid { 2000.0 - 0.1 - 0.2 * i as f64 } else { 2000.0 + 0.1 + 0.2 * i as f64 };
-        [format!("{p:.1}"), "1".to_string()]
-    }).collect::<Vec<_>>();
-    b.on_event(DiffEvent { event: "depthUpdate".into(), event_time: 1, symbol: "ETHUSDC".into(), first: 99, last: 101, prev: Some(98), bids: ins(10, true), asks: ins(10, false) }).unwrap();
+    b.on_snapshot(RestSnapshot {
+        last_update_id: 100,
+        bids: ladder(2000.0, 1000, 0.2, true),
+        asks: ladder(2000.0, 1000, 0.2, false),
+    })
+    .unwrap();
+    let ins = |n: usize, bid: bool| {
+        (0..n)
+            .map(|i| {
+                let p = if bid { 2000.0 - 0.1 - 0.2 * i as f64 } else { 2000.0 + 0.1 + 0.2 * i as f64 };
+                [format!("{p:.1}"), "1".to_string()]
+            })
+            .collect::<Vec<_>>()
+    };
+    b.on_event(DiffEvent {
+        event: "depthUpdate".into(),
+        event_time: 1,
+        symbol: "ETHUSDC".into(),
+        first: 99,
+        last: 101,
+        prev: Some(98),
+        bids: ins(10, true),
+        asks: ins(10, false),
+    })
+    .unwrap();
     assert!(b.is_live());
     let f = frame(k, BookStatus::Live, 1, Some(&b), None);
     let v: serde_json::Value = serde_json::from_str(&f.json).unwrap();
@@ -928,13 +976,17 @@ fn m2_futures_publish_cap_1000_exact_truncation_boundary() {
 #[tokio::test]
 #[ignore]
 async fn m2_live_ten_sources() {
-    let feed = BinanceFeed { http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap() };
+    let feed =
+        BinanceFeed { http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap() };
     let mut out = Vec::new();
     for (m, s, native, _q, cap) in TEN {
         let k = supported("binance", m, s).unwrap();
         let mut row = serde_json::json!({"key": format!("binance/{m}/{s}"), "native": native, "cap": cap});
         let r: Result<(), String> = async {
-            let mut ws = tokio::time::timeout(CONNECT_DEADLINE, feed.connect(k, native)).await.map_err(|_| "connect_timeout")?.map_err(|e| format!("connect {e}"))?;
+            let mut ws = tokio::time::timeout(CONNECT_DEADLINE, feed.connect(k, native))
+                .await
+                .map_err(|_| "connect_timeout")?
+                .map_err(|e| format!("connect {e}"))?;
             let mut book = BookSync::with_venue(native, k.venue());
             let snap = feed.snapshot(k, native).await.map_err(|e| format!("snap {e}"))?;
             let snap: RestSnapshot = serde_json::from_str(&snap).map_err(|e| format!("parse {e}"))?;
@@ -956,8 +1008,11 @@ async fn m2_live_ten_sources() {
             row["best_bid"] = v["bids"][0].clone();
             row["coverage"] = v["coverage"].clone();
             Ok(())
-        }.await;
-        if let Err(e) = r { row["error"] = e.into(); }
+        }
+        .await;
+        if let Err(e) = r {
+            row["error"] = e.into();
+        }
         println!("M2LIVE {row}");
         out.push(row);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -971,8 +1026,10 @@ async fn m2_live_ten_sources() {
 const CB: BookKey = BookKey { exchange: crate::types::Exchange::Coinbase, market: Market::Spot, symbol: Symbol::Btc };
 
 fn cb_snap(product: &str, mid: f64, nb: usize, na: usize) -> String {
-    let bids: Vec<_> = (0..nb).map(|i| [format!("{:.2}", mid - 0.01 * (i as f64 + 1.0)), format!("{:.8}", 0.5)]).collect();
-    let asks: Vec<_> = (0..na).map(|i| [format!("{:.2}", mid + 0.01 * (i as f64 + 1.0)), format!("{:.8}", 0.25)]).collect();
+    let bids: Vec<_> =
+        (0..nb).map(|i| [format!("{:.2}", mid - 0.01 * (i as f64 + 1.0)), format!("{:.8}", 0.5)]).collect();
+    let asks: Vec<_> =
+        (0..na).map(|i| [format!("{:.2}", mid + 0.01 * (i as f64 + 1.0)), format!("{:.8}", 0.25)]).collect();
     serde_json::json!({"type": "snapshot", "product_id": product, "bids": bids, "asks": asks}).to_string()
 }
 fn cb_up(product: &str, changes: serde_json::Value) -> String {
@@ -1010,7 +1067,10 @@ fn m3a_large_snapshot_bounded_window_then_absolute_updates() {
     assert_eq!(feed_cb(&mut b, r#"{"type":"subscriptions","channels":[]}"#), Ok(false));
     // update before snapshot => resync
     let mut early = BookSync::with_venue("BTC-USD", CB.venue());
-    assert_eq!(feed_cb(&mut early, &cb_up("BTC-USD", serde_json::json!([["buy", "1.00", "1"]]))), Err("bridgegap".into()));
+    assert_eq!(
+        feed_cb(&mut early, &cb_up("BTC-USD", serde_json::json!([["buy", "1.00", "1"]]))),
+        Err("bridgegap".into())
+    );
     let snap = cb_snap("BTC-USD", 70000.0, 21767, 18986);
     assert!(snap.len() > 1_000_000 && snap.len() < COINBASE_MAX_MESSAGE_BYTES);
     assert_eq!(feed_cb(&mut b, &snap), Ok(false));
@@ -1024,7 +1084,10 @@ fn m3a_large_snapshot_bounded_window_then_absolute_updates() {
     // absolute replacement (not delta), zero deletes, outside window ignored
     let mut b = BookSync::with_venue("BTC-USD", CB.venue());
     feed_cb(&mut b, &snap).unwrap();
-    let up = cb_up("BTC-USD", serde_json::json!([["buy", "69999.99", "3.25"], ["sell", "70000.01", "0"], ["buy", "60000.00", "9"]]));
+    let up = cb_up(
+        "BTC-USD",
+        serde_json::json!([["buy", "69999.99", "3.25"], ["sell", "70000.01", "0"], ["buy", "60000.00", "9"]]),
+    );
     assert_eq!(feed_cb(&mut b, &up), Ok(true));
     assert!(b.is_live());
     assert_eq!(b.last_update_id(), Some(1), "internal revision, not exchange seq");
@@ -1079,7 +1142,10 @@ async fn m3a_hub_generation_resync_and_cross_exchange_isolation() {
     let (ctx2, crx2) = mpsc::unbounded_channel();
     let cfeed = Arc::new(ReplayFeed { streams: StdMutex::new(vec![crx2, crx1]), snapshots: StdMutex::new(vec![]) });
     let (btx, brx) = mpsc::unbounded_channel();
-    let bfeed = Arc::new(ReplayFeed { streams: StdMutex::new(vec![brx]), snapshots: StdMutex::new(vec![snap_json(10, 50000.0)]) });
+    let bfeed = Arc::new(ReplayFeed {
+        streams: StdMutex::new(vec![brx]),
+        snapshots: StdMutex::new(vec![snap_json(10, 50000.0)]),
+    });
     let chub = BookHub::new(cfeed.clone());
     let bhub = BookHub::new(bfeed);
     let mut cs = chub.subscribe(CB);
@@ -1144,7 +1210,8 @@ async fn live_coinbase_spot_btc_eth_sync() {
         })
         .await;
         assert_eq!(r, Ok(Ok(())), "{s}");
-        let f: serde_json::Value = serde_json::from_str(&frame(k, BookStatus::Live, 1, Some(&book), None).json).unwrap();
+        let f: serde_json::Value =
+            serde_json::from_str(&frame(k, BookStatus::Live, 1, Some(&book), None).json).unwrap();
         let row = serde_json::json!({"key": k.label(), "native": native, "snapshot_message_bytes": snap_bytes,
             "maintained_levels": [book.bids.len(), book.asks.len()], "published": [f["bids"].as_array().unwrap().len(), f["asks"].as_array().unwrap().len()],
             "applied_updates": applied, "seq_kind": f["seq_kind"], "seq": f["seq"], "exchange_time_ms": f["exchange_time_ms"],
@@ -1200,7 +1267,17 @@ fn m3a_closure_nonpositive_or_bad_time_rejected_before_mutation() {
     // Valid positive time: zero-size delete + absolute update still live and admitted.
     let mut b = BookSync::with_venue("BTC-USD", CB.venue());
     feed_cb(&mut b, &snap).unwrap();
-    assert_eq!(feed_cb(&mut b, &cb_up_t("BTC-USD", serde_json::json!([["sell", "100.01", "0"], ["buy", "99.99", "3"]]), "1970-01-01T00:00:00.001Z")), Ok(true));
+    assert_eq!(
+        feed_cb(
+            &mut b,
+            &cb_up_t(
+                "BTC-USD",
+                serde_json::json!([["sell", "100.01", "0"], ["buy", "99.99", "3"]]),
+                "1970-01-01T00:00:00.001Z"
+            )
+        ),
+        Ok(true)
+    );
     assert_eq!(b.last_event_ms, 1);
     sdk_admits(CB, &b).expect("positive 1ms admitted");
 }
@@ -1214,11 +1291,17 @@ fn drb_msg(native: &str, data: serde_json::Value) -> String {
 fn drb_snap(native: &str, mid: f64, nb: usize, na: usize, cid: u64) -> String {
     let bids: Vec<_> = (1..=nb).map(|i| serde_json::json!(["new", mid - i as f64 * 0.5, 1.5])).collect();
     let asks: Vec<_> = (1..=na).map(|i| serde_json::json!(["new", mid + i as f64 * 0.5, 2.5])).collect();
-    drb_msg(native, serde_json::json!({"type": "snapshot", "timestamp": 1793739394083i64, "change_id": cid, "instrument_name": native, "bids": bids, "asks": asks}))
+    drb_msg(
+        native,
+        serde_json::json!({"type": "snapshot", "timestamp": 1793739394083i64, "change_id": cid, "instrument_name": native, "bids": bids, "asks": asks}),
+    )
 }
 
 fn drb_chg(native: &str, prev: u64, cid: u64, bids: serde_json::Value, asks: serde_json::Value) -> String {
-    drb_msg(native, serde_json::json!({"type": "change", "timestamp": 1793739394183i64, "prev_change_id": prev, "change_id": cid, "instrument_name": native, "bids": bids, "asks": asks}))
+    drb_msg(
+        native,
+        serde_json::json!({"type": "change", "timestamp": 1793739394183i64, "prev_change_id": prev, "change_id": cid, "instrument_name": native, "bids": bids, "asks": asks}),
+    )
 }
 
 #[test]
@@ -1253,13 +1336,25 @@ fn m3b_change_chain_jump_gap_and_actions() {
     let n = "BTC_USDC-PERPETUAL";
     let mut b = BookSync::with_venue(n, Venue::Drb);
     // ack (exact channel) is control
-    assert_eq!(read_event(Some(Ok(format!(r#"{{"jsonrpc":"2.0","id":1,"result":["book.{n}.100ms"]}}"#))), &mut b), Ok(false));
+    assert_eq!(
+        read_event(Some(Ok(format!(r#"{{"jsonrpc":"2.0","id":1,"result":["book.{n}.100ms"]}}"#))), &mut b),
+        Ok(false)
+    );
     // change before snapshot
-    assert_eq!(read_event(Some(Ok(drb_chg(n, 1, 2, serde_json::json!([]), serde_json::json!([])))), &mut b), Err("bridgegap".into()));
+    assert_eq!(
+        read_event(Some(Ok(drb_chg(n, 1, 2, serde_json::json!([]), serde_json::json!([])))), &mut b),
+        Err("bridgegap".into())
+    );
     let mut b = BookSync::with_venue(n, Venue::Drb);
     read_event(Some(Ok(drb_snap(n, 1000.0, 60, 60, 100))), &mut b).unwrap();
     // jump in change_id with correct prev accepted; absolute overwrite + delete
-    let c = drb_chg(n, 100, 7777, serde_json::json!([["change", 999.5, 9.0], ["delete", 999.0, 0.0]]), serde_json::json!([["new", 1000.25, 0.1]]));
+    let c = drb_chg(
+        n,
+        100,
+        7777,
+        serde_json::json!([["change", 999.5, 9.0], ["delete", 999.0, 0.0]]),
+        serde_json::json!([["new", 1000.25, 0.1]]),
+    );
     assert_eq!(read_event(Some(Ok(c)), &mut b), Ok(true));
     assert_eq!(b.last_update_id(), Some(7777));
     assert_eq!(b.bids.get(&parse_price("999.5").unwrap()), Some(&9.0));
@@ -1267,7 +1362,13 @@ fn m3b_change_chain_jump_gap_and_actions() {
     assert_eq!(b.top(1).1[0], [1000.25, 0.1]);
     // wrong prev => gap; state untouched
     let before = (b.bids.clone(), b.asks.clone(), b.last_update_id());
-    assert_eq!(read_event(Some(Ok(drb_chg(n, 7776, 7778, serde_json::json!([["change", 999.5, 1.0]]), serde_json::json!([])))), &mut b), Err("sequencegap".into()));
+    assert_eq!(
+        read_event(
+            Some(Ok(drb_chg(n, 7776, 7778, serde_json::json!([["change", 999.5, 1.0]]), serde_json::json!([])))),
+            &mut b
+        ),
+        Err("sequencegap".into())
+    );
     assert_eq!((b.bids.clone(), b.asks.clone(), b.last_update_id()), before);
     // malformed: bad action, zero new, negative, wrong instrument/channel, bad time, second snapshot
     for bad in [
@@ -1305,7 +1406,11 @@ fn m3b_bounded_window_deep_and_outside() {
     assert_eq!(f["bids"][1200][0], 10000.0 - 1201.0 * 0.5, "deep >1000 level published");
     assert_eq!(f["coverage"]["bid_floor"], 10000.0 - 5000.0 * 0.5);
     // update outside anchored window ignored (unknown territory)
-    read_event(Some(Ok(drb_chg(n, 1, 2, serde_json::json!([["new", 10000.0 - 5500.0 * 0.5, 9.0]]), serde_json::json!([])))), &mut b).unwrap();
+    read_event(
+        Some(Ok(drb_chg(n, 1, 2, serde_json::json!([["new", 10000.0 - 5500.0 * 0.5, 9.0]]), serde_json::json!([])))),
+        &mut b,
+    )
+    .unwrap();
     assert_eq!(b.bids.len(), 5000);
     assert!(!b.bids.contains_key(&parse_price(&format!("{}", 10000.0 - 5500.0 * 0.5)).unwrap()));
 }
@@ -1341,7 +1446,8 @@ async fn live_coinbase_drb_btc_eth_sync() {
         })
         .await;
         assert_eq!(r, Ok(Ok(())), "{s}");
-        let f: serde_json::Value = serde_json::from_str(&frame(k, BookStatus::Live, 1, Some(&book), None).json).unwrap();
+        let f: serde_json::Value =
+            serde_json::from_str(&frame(k, BookStatus::Live, 1, Some(&book), None).json).unwrap();
         sdk_admits(k, &book).expect("live DRB admitted");
         let row = serde_json::json!({"key": k.label(), "native": native, "snapshot_message_bytes": snap_bytes, "messages": msgs,
             "maintained_levels": [book.bids.len(), book.asks.len()], "published": [f["bids"].as_array().unwrap().len(), f["asks"].as_array().unwrap().len()],
@@ -1382,7 +1488,9 @@ fn m4_drb_jsonrpc_envelope_and_ack_id() {
     for v in [None, Some("1.0"), Some("2")] {
         let mut m = serde_json::from_str::<serde_json::Value>(&chg).unwrap();
         match v {
-            None => { m.as_object_mut().unwrap().remove("jsonrpc"); }
+            None => {
+                m.as_object_mut().unwrap().remove("jsonrpc");
+            }
             Some(s) => m["jsonrpc"] = s.into(),
         }
         bad.push(m.to_string());

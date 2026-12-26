@@ -126,8 +126,13 @@ fn history_is_stateless_and_isolated_from_live() {
         serde_json::to_vec(&r).unwrap()
     };
     let scope: HistoryRequest = serde_json::from_slice(&req()).unwrap();
-    let init =
-        serde_json::to_vec(&LiveInit { scope: scope.scope.clone(), revision: 7, bars: scope.bars.clone(), periods: None }).unwrap();
+    let init = serde_json::to_vec(&LiveInit {
+        scope: scope.scope.clone(),
+        revision: 7,
+        bars: scope.bars.clone(),
+        periods: None,
+    })
+    .unwrap();
     let upd = |seq: u64, t: i64| {
         serde_json::to_vec(&LiveUpdate {
             revision: 7,

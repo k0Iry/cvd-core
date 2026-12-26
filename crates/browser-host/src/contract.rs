@@ -5,12 +5,14 @@ use crate::HostError;
 use cvd_indicator_sdk::abi::{
     OP_BOOK, OP_BOOK_UPDATE, OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE, STATUS_ERROR, STATUS_OK,
 };
+use cvd_indicator_sdk::author::{check_bars, LIVE_REPLACE_SLACK};
 use cvd_indicator_sdk::book::{check_book_meta, decode_full_book, BookDelta, BookSnapshot, PriceLevels};
 use cvd_indicator_sdk::wasm::{
     MAX_DESCRIPTOR_BYTES, MAX_INPUT_BYTES, MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, WASM_ABI_VERSION,
 };
-use cvd_indicator_sdk::author::{check_bars, LIVE_REPLACE_SLACK};
-use cvd_indicator_sdk::{check_periods, codes, Descriptor, HistoryRequest, LiveInit, LiveOp, LiveUpdate, Output, PluginError};
+use cvd_indicator_sdk::{
+    check_periods, codes, Descriptor, HistoryRequest, LiveInit, LiveOp, LiveUpdate, Output, PluginError,
+};
 
 /// Host mirror of the SDK live window (author.rs `LiveState`): same cap
 /// `context + 1 + LIVE_REPLACE_SLACK`, fixed revision, exact seq, replace
@@ -254,11 +256,15 @@ impl PluginSession {
                 let times = all[all.len().saturating_sub(cap)..].to_vec();
                 let from = times.len().saturating_sub(1);
                 admit(check_periods(&desc.context.periods, &r.scope.tf, r.periods.as_deref(), &times[from..]))?;
-                (times[from..].to_vec(), Some(LiveMirror { revision: r.revision, seq: 0, times, cap, tf: r.scope.tf.clone() }))
+                (
+                    times[from..].to_vec(),
+                    Some(LiveMirror { revision: r.revision, seq: 0, times, cap, tf: r.scope.tf.clone() }),
+                )
             }
             OP_LIVE_UPDATE => {
                 let r: LiveUpdate = serde_json::from_slice(body).map_err(|_| bad("live update"))?;
-                let st = self.live.as_ref().ok_or_else(|| HostError::new("lifecycle", "live session not initialised"))?;
+                let st =
+                    self.live.as_ref().ok_or_else(|| HostError::new("lifecycle", "live session not initialised"))?;
                 if r.revision != st.revision {
                     return Err(HostError::new("stale_revision", "live update revision differs from live init"));
                 }

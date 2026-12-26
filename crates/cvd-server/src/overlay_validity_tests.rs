@@ -169,7 +169,11 @@ async fn closed_bar_uses_db_aggregates_only_when_basis_matches() {
     assert_eq!(page.bars.len(), 4);
     assert_eq!(page.bars[0].aggregate_cvd_usdt, 9999.0);
     assert_eq!(page.bars[0].aggregate_delta_usdt, 999.9);
-    assert_eq!(serde_json::to_value(&page.bars[0].quality).unwrap(), serde_json::to_value(&mem[0].quality).unwrap(), "canonical non-aggregate fields kept");
+    assert_eq!(
+        serde_json::to_value(&page.bars[0].quality).unwrap(),
+        serde_json::to_value(&mem[0].quality).unwrap(),
+        "canonical non-aggregate fields kept"
+    );
     assert_eq!(j(&page.bars[1..2]), j(&mem[1..2]), "revised basis: canonical bar, no mixing");
     assert_eq!(page.bars[2].aggregate_cvd_usdt, 8888.0);
     assert_eq!(j(&page.bars[3..4]), j(std::slice::from_ref(&live)), "open bar keeps live aggregates");

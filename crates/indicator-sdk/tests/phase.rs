@@ -52,11 +52,25 @@ fn phase_is_explicit_per_operation() {
         Scope { exchange: "e".into(), market: "m".into(), symbol: "s".into(), tf: "1m".into(), mode: Mode::Source };
     let mut a = Instance::<Probe>::create(b"{}").unwrap();
     let bars: Vec<_> = (1..=10).map(bar).collect();
-    let h =
-        a.history(&HistoryRequest { scope: scope.clone(), revision: 1, output_from: 3, bars: bars.clone(), periods: None }).unwrap();
+    let h = a
+        .history(&HistoryRequest {
+            scope: scope.clone(),
+            revision: 1,
+            output_from: 3,
+            bars: bars.clone(),
+            periods: None,
+        })
+        .unwrap();
     assert_eq!(h.times, (4..=10).collect::<Vec<_>>());
     // A second history call is still History, not "live" by call count.
-    a.history(&HistoryRequest { scope: scope.clone(), revision: 1, output_from: 0, bars: bars[..2].to_vec(), periods: None }).unwrap();
+    a.history(&HistoryRequest {
+        scope: scope.clone(),
+        revision: 1,
+        output_from: 0,
+        bars: bars[..2].to_vec(),
+        periods: None,
+    })
+    .unwrap();
     let i = a.live_init(LiveInit { scope: scope.clone(), revision: 2, bars: bars.clone(), periods: None }).unwrap();
     assert_eq!(i.times, vec![10]);
     let u = a

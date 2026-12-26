@@ -163,7 +163,10 @@ pub fn validate_module(bytes: &[u8]) -> Result<ModuleReport, HostError> {
                         return Err(reject("bad_table", "only funcref tables are allowed"));
                     }
                     if s.byte()? != 0x01 {
-                        return Err(reject("bad_table", "table must declare a maximum (no growable/shared/64-bit tables)"));
+                        return Err(reject(
+                            "bad_table",
+                            "table must declare a maximum (no growable/shared/64-bit tables)",
+                        ));
                     }
                     let min = s.leb(32)?;
                     let max = s.leb(32)?;

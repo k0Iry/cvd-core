@@ -102,7 +102,8 @@ fn tick_size_projection_is_opt_in_and_exact() {
     // before it can reach a possibly strict pre-tick decoder.
     let mut old = tick_session(false);
     old.begin(OP_BOOK, &book(1.0, 2.0)).unwrap();
-    old.accept_result(STATUS_OK, &levels(1.0, 2.0, serde_json::json!([{"price": 2.0, "bid": 0.0, "ask": 2.0}]))).unwrap();
+    old.accept_result(STATUS_OK, &levels(1.0, 2.0, serde_json::json!([{"price": 2.0, "bid": 0.0, "ask": 2.0}])))
+        .unwrap();
     assert_eq!(old.begin(OP_BOOK, &tick_book("0.1".into())).unwrap_err().code, "invalid_input");
     // Declaring module: exact decimal admitted, malformed refused, absent ok.
     let mut s = tick_session(true);

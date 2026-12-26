@@ -8,7 +8,12 @@ fn desc() -> Descriptor {
         name: "x".into(),
         description: String::new(),
         abi: abi::ABI_VERSION,
-        context: ContextSpec { bars: 10, per_tf: [("1h".to_string(), 3)].into(), periods: vec![], ..Default::default() },
+        context: ContextSpec {
+            bars: 10,
+            per_tf: [("1h".to_string(), 3)].into(),
+            periods: vec![],
+            ..Default::default()
+        },
         params: vec![
             ParamSpec { key: "n".into(), label: String::new(), kind: ParamKind::Int { default: 5, min: 1, max: 9 } },
             ParamSpec {

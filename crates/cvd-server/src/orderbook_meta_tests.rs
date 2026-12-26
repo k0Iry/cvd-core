@@ -106,7 +106,9 @@ fn canonical_decimal_and_malformed_rejection() {
     // DRB numeric tick: the RAW JSON lexeme is used (never an f64 round
     // trip), so valid decimals keep their exact width; non-plain lexical
     // numbers (exponent, sign) are unavailable rather than reinterpreted.
-    let raw = |t: &str| format!(r#"{{"jsonrpc":"2.0","result":{{"instrument_name":"{n}","tick_size":{t},"tick_size_steps":[]}}}}"#);
+    let raw = |t: &str| {
+        format!(r#"{{"jsonrpc":"2.0","result":{{"instrument_name":"{n}","tick_size":{t},"tick_size_steps":[]}}}}"#)
+    };
     for (lexeme, want) in [
         ("0.1", "0.1"),
         ("5.0", "5"),
@@ -122,7 +124,9 @@ fn canonical_decimal_and_malformed_rejection() {
     ] {
         assert_eq!(parse_tick(d, n, &raw(lexeme)).unwrap(), want, "{lexeme}");
     }
-    for lexeme in ["1e-5", "2.5e-1", "1E2", "1.0e1", "-0.1", "0", "0.0", "0.0000000000000000000000000000001", "null", "true"] {
+    for lexeme in
+        ["1e-5", "2.5e-1", "1E2", "1.0e1", "-0.1", "0", "0.0", "0.0000000000000000000000000000001", "null", "true"]
+    {
         assert!(parse_tick(d, n, &raw(lexeme)).is_err(), "{lexeme}");
     }
 }

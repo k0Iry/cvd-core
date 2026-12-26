@@ -380,7 +380,8 @@ pub(super) async fn history_until(
     Ok(output) // bounded contiguous prefix; the worker resumes from its new cursor
 }
 
-const IDENTITY_FIELDS: [&str; 7] = ["trade_seq", "trade_id", "timestamp", "price", "amount", "direction", "instrument_name"];
+const IDENTITY_FIELDS: [&str; 7] =
+    ["trade_seq", "trade_id", "timestamp", "price", "amount", "direction", "instrument_name"];
 
 /// Same trade on one tape: every required identity field present and equal;
 /// the documented-optional `contracts` may be absent on either side but must
@@ -457,7 +458,9 @@ pub(super) async fn archive_identity(
     let base = if matches!(symbol, Symbol::Btc) { "BTC" } else { "ETH" };
     let ok = field(&v, "instrument_name").ok() == Some(name)
         && field(&v, "base_currency").ok() == Some(base)
-        && ["quote_currency", "counter_currency", "settlement_currency"].iter().all(|k| field(&v, k).ok() == Some("USDC"))
+        && ["quote_currency", "counter_currency", "settlement_currency"]
+            .iter()
+            .all(|k| field(&v, k).ok() == Some("USDC"))
         && field(&v, "kind").ok() == Some("future")
         && field(&v, "future_type").ok() == Some("linear")
         && v["is_active"] == true;
@@ -639,10 +642,8 @@ pub(crate) async fn worker(state: Arc<AppState>, symbol: Symbol, rx: mpsc::Recei
     let mut engine = shard.engine.lock().await;
     let committed = engine.last_trade_id.as_deref().and_then(|s| s.parse::<u64>().ok());
     let seq = |t: &Trade| t.id.parse::<u64>().unwrap_or(0);
-    let known = [engine.drb_known_frontier.take(), pending.pop_last().map(|(_, t)| t)]
-        .into_iter()
-        .flatten()
-        .max_by_key(seq);
+    let known =
+        [engine.drb_known_frontier.take(), pending.pop_last().map(|(_, t)| t)].into_iter().flatten().max_by_key(seq);
     // Without an ingested cursor, a startup trade on/after the uncommitted
     // closed-minute boundary is still owed by the recovery.
     let from = engine.recovery_from_ms;

@@ -405,8 +405,11 @@ mod tests {
         let eth = src(Exchange::Coinbase, Market::Spot, Symbol::Eth);
         terminal(&state, eth, None).await;
         clear_boundary(&state, eth).await;
-        crate::pick_shard(&state, Exchange::Coinbase, Market::Spot, Symbol::Eth).engine.lock().await.spot_bootstrap_id =
-            Some(7);
+        crate::pick_shard(&state, Exchange::Coinbase, Market::Spot, Symbol::Eth)
+            .engine
+            .lock()
+            .await
+            .spot_bootstrap_id = Some(7);
         retry(&state, eth).await.unwrap();
         assert_eq!(state_of(&state, eth).await, "recovering");
     }

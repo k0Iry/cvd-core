@@ -150,8 +150,14 @@ fn session_validates_outputs_and_lifecycle() {
     assert_eq!(s.accept_abi(1).unwrap_err().code, "poisoned");
 
     let (mut s, mut g) = sample_flow();
-    let body =
-        serde_json::to_vec(&HistoryRequest { scope: scope(), revision: 1, output_from: 2, bars: bars(6), periods: None }).unwrap();
+    let body = serde_json::to_vec(&HistoryRequest {
+        scope: scope(),
+        revision: 1,
+        output_from: 2,
+        bars: bars(6),
+        periods: None,
+    })
+    .unwrap();
     s.begin(OP_HISTORY, &body).unwrap();
     assert_eq!(s.begin(OP_HISTORY, &body).unwrap_err().code, "lifecycle", "one call in flight");
     let st = g.invoke(OP_HISTORY, &body);
@@ -370,9 +376,14 @@ fn live_mirror_matches_sdk_window_beyond_cap() {
     assert_eq!(s.begin(OP_LIVE_UPDATE, &b).unwrap_err().code, "stale_revision");
     let mut nan = bar(t + 60, 1.0);
     nan.price_close = f64::NAN;
-    let b = serde_json::to_string(&LiveUpdate { revision: 9, seq: 301, ops: vec![LiveOp::Append { bar: nan }], periods: None })
-        .unwrap()
-        .replace("null", "1e999");
+    let b = serde_json::to_string(&LiveUpdate {
+        revision: 9,
+        seq: 301,
+        ops: vec![LiveOp::Append { bar: nan }],
+        periods: None,
+    })
+    .unwrap()
+    .replace("null", "1e999");
     assert!(s.begin(OP_LIVE_UPDATE, b.as_bytes()).is_err(), "non-finite rejected");
     assert!(!s.is_poisoned());
     assert_eq!(s.live().unwrap().seq, 300, "rejections did not commit");

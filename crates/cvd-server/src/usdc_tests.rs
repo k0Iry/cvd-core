@@ -180,18 +180,7 @@ async fn postgres_usdc_rows_have_independent_seeds_history_and_outbox_delivery()
         [(Market::Spot, 10.0), (Market::SpotUsdc, 20.0), (Market::Usdm, 30.0), (Market::UsdmUsdc, 40.0)]
     {
         assert_eq!(pick_shard(&state, Exchange::Binance, market, Symbol::Btc).engine.lock().await.cvd_closed_usdt, cvd);
-        let page = load_history_page(
-            &db,
-            "binance",
-            "BTC",
-            market.as_str(),
-            "1m",
-            1,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let page = load_history_page(&db, "binance", "BTC", market.as_str(), "1m", 1, None, None).await.unwrap();
         assert_eq!(page.bars.len(), 1);
         assert_eq!(page.bars[0].cvd_usdt, cvd);
         assert_eq!(page.series, series_for_market(market));
@@ -209,18 +198,7 @@ async fn postgres_usdc_rows_have_independent_seeds_history_and_outbox_delivery()
             expected
         );
     }
-    let empty = load_history_page(
-        &db,
-        "binance",
-        "ETH",
-        "spot_usdc",
-        "1m",
-        10,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let empty = load_history_page(&db, "binance", "ETH", "spot_usdc", "1m", 10, None, None).await.unwrap();
     assert!(empty.bars.is_empty(), "new source has no invented zero history");
 }
 
@@ -454,7 +432,14 @@ async fn postgres_router_http_ws_isolate_usdt_usdc_sources_across_timeframes() {
                 let price = live_price(s, m);
                 // Second trade one second later flushes the first second through the real publisher.
                 for (n, at) in [live_ms, live_ms + 1000].into_iter().enumerate() {
-                    let trade = Trade { id: format!("r-{s}-{m}-{n}"), timestamp_ms: at, price, base: 0.01, quote: price * 0.01, is_buy: true };
+                    let trade = Trade {
+                        id: format!("r-{s}-{m}-{n}"),
+                        timestamp_ms: at,
+                        price,
+                        base: 0.01,
+                        quote: price * 0.01,
+                        is_buy: true,
+                    };
                     ingest_trade(&state, Exchange::Binance, MARKETS[m], *symbol, trade).await.unwrap();
                 }
             }
@@ -553,14 +538,26 @@ async fn postgres_router_validity_authority_and_page_seams() {
         })
     };
     // k: 0..=2 valid; 3 invalid; 4 valid; 5,6 invalid; 7 valid (closes with NaN = non-renderable).
-    let rows: Vec<Bar> = (0..8).map(|k| mk(k, if [3, 5, 6].contains(&k) { f64::NAN } else { 100.5 + k as f64 })).collect();
-    let input: Vec<_> = rows.iter().filter(|b| b.is_renderable()).map(|b| persistence::PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, b)).collect();
+    let rows: Vec<Bar> =
+        (0..8).map(|k| mk(k, if [3, 5, 6].contains(&k) { f64::NAN } else { 100.5 + k as f64 })).collect();
+    let input: Vec<_> = rows
+        .iter()
+        .filter(|b| b.is_renderable())
+        .map(|b| persistence::PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, b))
+        .collect();
     state.outbox.enqueue_batch(&input).await.unwrap();
     state.outbox.drain(&db).await.unwrap();
     // The outbox refuses invalid bars; non-renderable rows (legacy/corrupt
     // history) are written directly into the disposable temp table.
     for k in [3i64, 5, 6] {
-        sqlx::query("INSERT INTO bars VALUES ($2,$3,$4,'1m',$1,1,1,1,'NaN'::float8,5,1000,1,0.5,10,5,3)").bind(t0 + 60 * k).bind(Exchange::Binance.as_str()).bind(Market::Spot.as_str()).bind(Symbol::Btc.as_str()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO bars VALUES ($2,$3,$4,'1m',$1,1,1,1,'NaN'::float8,5,1000,1,0.5,10,5,3)")
+            .bind(t0 + 60 * k)
+            .bind(Exchange::Binance.as_str())
+            .bind(Market::Spot.as_str())
+            .bind(Symbol::Btc.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
     }
     seed_cvd_closed_from_db(&state).await.unwrap();
     hydrate_shard(&state, Exchange::Binance, Market::Spot, Symbol::Btc).await.unwrap();
@@ -572,11 +569,22 @@ async fn postgres_router_validity_authority_and_page_seams() {
     let get = |q: String| {
         let client = client.clone();
         async move {
-            client.get(format!("http://{addr}/history?exchange=binance&market=spot&symbol=btc&tf=1m&series=spot-v1{q}")).send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+            client
+                .get(format!("http://{addr}/history?exchange=binance&market=spot&symbol=btc&tf=1m&series=spot-v1{q}"))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
         }
     };
-    let times = |v: &serde_json::Value| v["bars"].as_array().unwrap().iter().map(|b| b["time"].as_i64().unwrap()).collect::<Vec<_>>();
-    let inv = |v: &serde_json::Value| v["invalid_times"].as_array().unwrap().iter().map(|t| t.as_i64().unwrap()).collect::<Vec<_>>();
+    let times = |v: &serde_json::Value| {
+        v["bars"].as_array().unwrap().iter().map(|b| b["time"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    let inv = |v: &serde_json::Value| {
+        v["invalid_times"].as_array().unwrap().iter().map(|t| t.as_i64().unwrap()).collect::<Vec<_>>()
+    };
     let t = |k: i64| t0 + 60 * k;
     let mut pages = serde_json::Map::new();
 
@@ -603,7 +611,8 @@ async fn postgres_router_validity_authority_and_page_seams() {
 
     // H1: live invalidation of t2 while the DB still holds the older valid row (outbox not drained).
     push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(2, f64::NAN)).await;
-    let db_close: f64 = sqlx::query_scalar("SELECT price_close FROM bars WHERE time = $1").bind(t(2)).fetch_one(&db).await.unwrap();
+    let db_close: f64 =
+        sqlx::query_scalar("SELECT price_close FROM bars WHERE time = $1").bind(t(2)).fetch_one(&db).await.unwrap();
     assert!(db_close.is_finite(), "precondition: DB lags with the older valid row");
     let p = get(format!("&limit=50")).await;
     assert!(!times(&p).contains(&t(2)), "lagging DB valid row must not be served after live invalidation: {p}");
@@ -631,7 +640,8 @@ async fn postgres_router_validity_authority_and_page_seams() {
     push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(4, f64::NAN)).await;
     broadcast_live_payload(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(4, 444.25)).await;
     let p = get(format!("&limit=50")).await;
-    let b4 = p["bars"].as_array().unwrap().iter().find(|b| b["time"] == t(4)).cloned().expect("live-repaired t4 served");
+    let b4 =
+        p["bars"].as_array().unwrap().iter().find(|b| b["time"] == t(4)).cloned().expect("live-repaired t4 served");
     assert_eq!(b4["price_close"], 444.25, "valid mark must certify the live repair, not the stale DB row: {p}");
     let m4 = p["validity"].as_array().unwrap().iter().find(|m| m["time"] == t(4)).cloned().unwrap();
     assert_eq!(m4["valid"], true);
@@ -674,8 +684,13 @@ async fn postgres_served_app_chain() {
     state.db = db.clone();
     // Serve the ASSEMBLED static tree (scripts/assemble-static.sh output with
     // wasm-host/assets.json), never the source static/ directory.
-    state.static_dir = std::path::PathBuf::from(std::env::var("CVD_SERVED_STATIC_DIR").expect("CVD_SERVED_STATIC_DIR (assembled static tree) required"));
-    assert!(state.static_dir.join("wasm-host/assets.json").is_file(), "assembled static tree lacks wasm-host/assets.json");
+    state.static_dir = std::path::PathBuf::from(
+        std::env::var("CVD_SERVED_STATIC_DIR").expect("CVD_SERVED_STATIC_DIR (assembled static tree) required"),
+    );
+    assert!(
+        state.static_dir.join("wasm-host/assets.json").is_file(),
+        "assembled static tree lacks wasm-host/assets.json"
+    );
     let n: i64 = std::env::var("CVD_SERVED_CHAIN_BARS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let t0: i64 = now - now % 3600 - 60 * n;
@@ -685,17 +700,39 @@ async fn postgres_served_app_chain() {
         let p = 30000.0 + 200.0 * (x / 300.0).sin() + 50.0 * (x / 37.0).sin();
         Bar::from(models::BarRow {
             time: t0 + k * tf.ms() / 1000,
-            price_open: p - 1.0, price_high: p + 5.0, price_low: p - 5.0, price_close: close,
+            price_open: p - 1.0,
+            price_high: p + 5.0,
+            price_low: p - 5.0,
+            price_close: close,
             delta_usdt: buy - 5000.0,
             cvd_usdt: 1e6 * (x / 500.0).sin() + x * 10.0 + dcvd,
-            buy_volume_base: buy / p, sell_volume_base: 5000.0 / p,
-            buy_volume_usdt: buy, sell_volume_usdt: 5000.0, trades: 10,
+            buy_volume_base: buy / p,
+            sell_volume_base: 5000.0 / p,
+            buy_volume_usdt: buy,
+            sell_volume_usdt: 5000.0,
+            trades: 10,
         })
     };
     let close = |k: i64| 30000.0 + 200.0 * (k as f64 / 300.0).sin() + 50.0 * (k as f64 / 37.0).sin();
     let mut input = Vec::new();
-    for k in 0..n { input.push(persistence::PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, &mk(Tf::M1, k, close(k), 0.0))); }
-    for k in 0..n / 5 { input.push(persistence::PendingBar::new(Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M5, &mk(Tf::M5, k, close(k) + 1.0, 0.0))); }
+    for k in 0..n {
+        input.push(persistence::PendingBar::new(
+            Exchange::Binance,
+            Market::Spot,
+            Symbol::Btc,
+            Tf::M1,
+            &mk(Tf::M1, k, close(k), 0.0),
+        ));
+    }
+    for k in 0..n / 5 {
+        input.push(persistence::PendingBar::new(
+            Exchange::Binance,
+            Market::Spot,
+            Symbol::Btc,
+            Tf::M5,
+            &mk(Tf::M5, k, close(k) + 1.0, 0.0),
+        ));
+    }
     state.outbox.enqueue_batch(&input).await.unwrap();
     state.outbox.drain(&db).await.unwrap();
     assert_eq!(state.outbox.pending_count().await.unwrap(), 0);
@@ -711,10 +748,19 @@ async fn postgres_served_app_chain() {
     loop {
         assert!(std::time::Instant::now() < deadline, "driver did not stop");
         let cmd = dir.join(format!("cmd.{seq}"));
-        let Ok(text) = std::fs::read_to_string(&cmd) else { tokio::time::sleep(std::time::Duration::from_millis(20)).await; continue };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { tokio::time::sleep(std::time::Duration::from_millis(20)).await; continue };
+        let Ok(text) = std::fs::read_to_string(&cmd) else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
         let op = v["op"].as_str().unwrap_or("");
-        if op == "stop" { std::fs::write(dir.join(format!("ack.{seq}")), "stopped").unwrap(); break }
+        if op == "stop" {
+            std::fs::write(dir.join(format!("ack.{seq}")), "stopped").unwrap();
+            break;
+        }
         let k = v["k"].as_i64().unwrap();
         let c = v["close"].as_f64().unwrap_or(f64::NAN);
         let bar = mk(Tf::M1, k, c, v["dcvd"].as_f64().unwrap_or(0.0));

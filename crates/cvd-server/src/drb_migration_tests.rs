@@ -132,10 +132,7 @@ async fn http_and_authorized_ws_fence_before_database_and_advertise_source() {
     })
     .await
     .unwrap();
-    shard
-        .tx_1h
-        .send(WsPayload::bar(0, CONTRACT_SERIES, WsAction::Append, tests::bar(119, 1.0)))
-        .unwrap();
+    shard.tx_1h.send(WsPayload::bar(0, CONTRACT_SERIES, WsAction::Append, tests::bar(119, 1.0))).unwrap();
     let msg = tokio::time::timeout(Duration::from_secs(2), socket.next()).await.unwrap().unwrap().unwrap();
     let payload: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
     assert_eq!(payload["series"], CONTRACT_SERIES);

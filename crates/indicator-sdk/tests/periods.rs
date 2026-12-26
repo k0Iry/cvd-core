@@ -10,26 +10,56 @@ impl<const DECL: bool> Indicator for P<DECL> {
     type Domain = Bars;
     fn descriptor() -> Descriptor {
         Descriptor {
-            id: "p".into(), version: "1.0.0".into(), name: "P".into(), description: String::new(), abi: abi::ABI_VERSION,
-            context: ContextSpec { bars: 0, per_tf: Default::default(), periods: if DECL { vec![PeriodKind::UtcWeek] } else { vec![] }, ..Default::default() },
-            params: vec![], inputs: vec![InputField::Cvd],
-            outputs: vec![OutputSpec { key: "x".into(), label: "X".into(), pane: Pane::Separate, pane_group: None, colors: vec![], widths: vec![], readout_only: false, kind: OutputKind::Line }],
+            id: "p".into(),
+            version: "1.0.0".into(),
+            name: "P".into(),
+            description: String::new(),
+            abi: abi::ABI_VERSION,
+            context: ContextSpec {
+                bars: 0,
+                per_tf: Default::default(),
+                periods: if DECL { vec![PeriodKind::UtcWeek] } else { vec![] },
+                ..Default::default()
+            },
+            params: vec![],
+            inputs: vec![InputField::Cvd],
+            outputs: vec![OutputSpec {
+                key: "x".into(),
+                label: "X".into(),
+                pane: Pane::Separate,
+                pane_group: None,
+                colors: vec![],
+                widths: vec![],
+                readout_only: false,
+                kind: OutputKind::Line,
+            }],
             live: true,
         }
     }
-    fn new(_: &ParamValues) -> Result<Self, PluginError> { Ok(P) }
+    fn new(_: &ParamValues) -> Result<Self, PluginError> {
+        Ok(P)
+    }
     fn compute(&mut self, BarsInput { ctx, bars, output_from }: BarsInput<'_>) -> Result<SeriesSet, PluginError> {
-        let v = bars[output_from..].iter().map(|b| {
-            let s = bar_period_start(PeriodKind::UtcWeek, 60, b.time);
-            ctx.periods.iter().find(|p| p.start == s).and_then(|p| p.value).map(|base| b.cvd_usdt - base)
-        }).collect();
+        let v = bars[output_from..]
+            .iter()
+            .map(|b| {
+                let s = bar_period_start(PeriodKind::UtcWeek, 60, b.time);
+                ctx.periods.iter().find(|p| p.start == s).and_then(|p| p.value).map(|base| b.cvd_usdt - base)
+            })
+            .collect();
         Ok([("x".to_string(), SeriesValues::Line { values: v })].into())
     }
 }
 
-fn scope() -> Scope { Scope { exchange: "e".into(), market: "m".into(), symbol: "s".into(), tf: "1m".into(), mode: Mode::Source } }
-fn bar(t: i64, c: f64) -> InputBar { InputBar { time: t, cvd_usdt: c, ..Default::default() } }
-fn req(body: &str) -> Result<HistoryRequest, serde_json::Error> { serde_json::from_str(body) }
+fn scope() -> Scope {
+    Scope { exchange: "e".into(), market: "m".into(), symbol: "s".into(), tf: "1m".into(), mode: Mode::Source }
+}
+fn bar(t: i64, c: f64) -> InputBar {
+    InputBar { time: t, cvd_usdt: c, ..Default::default() }
+}
+fn req(body: &str) -> Result<HistoryRequest, serde_json::Error> {
+    serde_json::from_str(body)
+}
 
 #[test]
 fn week_start_math_and_bar_period() {
@@ -59,17 +89,40 @@ fn declaring_plugin_needs_capability_and_full_coverage() {
     let mut a = Instance::<P<true>>::create(b"{}").unwrap();
     let bars = vec![bar(MON + 4 * 86_400 + 59, 105.0), bar(MON + 4 * 86_400 + 119, 106.0)];
     let base = HistoryRequest { scope: scope(), revision: 1, output_from: 0, bars: bars.clone(), periods: None };
-    assert_eq!(a.history(&base).unwrap_err().message, "host lacks period baselines", "old host: rejected, never null-as-zero");
+    assert_eq!(
+        a.history(&base).unwrap_err().message,
+        "host lacks period baselines",
+        "old host: rejected, never null-as-zero"
+    );
     let missing = HistoryRequest { periods: Some(vec![]), ..base.clone() };
     assert_eq!(a.history(&missing).unwrap_err().message, "missing period baseline for an output bar");
-    let ok = HistoryRequest { periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: Some(100.0) }]), ..base.clone() };
+    let ok = HistoryRequest {
+        periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: Some(100.0) }]),
+        ..base.clone()
+    };
     let out = a.history(&ok).unwrap();
-    assert_eq!(out.series["x"], SeriesValues::Line { values: vec![Some(5.0), Some(6.0)] }, "1m late week, no 10080-bar warm-up");
-    let null = HistoryRequest { periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: None }]), ..base.clone() };
+    assert_eq!(
+        out.series["x"],
+        SeriesValues::Line { values: vec![Some(5.0), Some(6.0)] },
+        "1m late week, no 10080-bar warm-up"
+    );
+    let null = HistoryRequest {
+        periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: None }]),
+        ..base.clone()
+    };
     assert_eq!(a.history(&null).unwrap().series["x"], SeriesValues::Line { values: vec![None, None] });
-    let mis = HistoryRequest { periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON + 60, value: Some(1.0) }]), ..base.clone() };
+    let mis = HistoryRequest {
+        periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON + 60, value: Some(1.0) }]),
+        ..base.clone()
+    };
     assert!(a.history(&mis).is_err(), "misaligned start");
-    let undeclared = HistoryRequest { periods: Some(vec![PeriodBaseline { kind: PeriodKind::UtcDay, start: MON, value: Some(1.0) }, PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: Some(1.0) }]), ..base };
+    let undeclared = HistoryRequest {
+        periods: Some(vec![
+            PeriodBaseline { kind: PeriodKind::UtcDay, start: MON, value: Some(1.0) },
+            PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: Some(1.0) },
+        ]),
+        ..base
+    };
     assert!(a.history(&undeclared).is_err(), "undeclared kind");
 }
 
@@ -79,7 +132,10 @@ fn strict_wire_schema() {
     assert!(req(&format!("{b}}}]}}")).is_ok());
     assert!(req(&format!("{b},\"extra\":1}}]}}")).is_err(), "unknown period field rejected");
     assert!(req(&b.replace("utc_week", "utc_month").replace("null", "null}]}")).is_err(), "unknown kind rejected");
-    assert!(req(&b.replace(",\"value\":null", "").to_string().replace("1763942400", "1763942400}]}")).is_err(), "value is required (explicit null)");
+    assert!(
+        req(&b.replace(",\"value\":null", "").to_string().replace("1763942400", "1763942400}]}")).is_err(),
+        "value is required (explicit null)"
+    );
     let d = r#"{"id":"o","version":"1","name":"o","abi":1,"context":{"bars":0,"periods":["utc_week","utc_week"]},"outputs":[{"key":"x","label":"x","pane":"separate","type":"line"}]}"#;
     assert!(serde_json::from_str::<Descriptor>(d).unwrap().validate().is_err(), "duplicate period kinds");
 }
@@ -88,9 +144,13 @@ fn strict_wire_schema() {
 fn live_update_requires_periods_for_touched_bars() {
     let mut a = Instance::<P<true>>::create(b"{}").unwrap();
     let p = |s| Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: s, value: Some(0.0) }]);
-    a.live_init(LiveInit { scope: scope(), revision: 1, bars: vec![bar(MON - 1, 3.0)], periods: p(MON - 7 * 86_400) }).unwrap();
-    let up = |periods| LiveUpdate { revision: 1, seq: 1, ops: vec![LiveOp::Append { bar: bar(MON + 59, 4.0) }], periods };
+    a.live_init(LiveInit { scope: scope(), revision: 1, bars: vec![bar(MON - 1, 3.0)], periods: p(MON - 7 * 86_400) })
+        .unwrap();
+    let up =
+        |periods| LiveUpdate { revision: 1, seq: 1, ops: vec![LiveOp::Append { bar: bar(MON + 59, 4.0) }], periods };
     assert!(a.live_update(up(p(MON - 7 * 86_400))).is_err(), "rollover needs the new week's baseline");
-    let out = a.live_update(up(Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: Some(3.0) }]))).unwrap();
+    let out = a
+        .live_update(up(Some(vec![PeriodBaseline { kind: PeriodKind::UtcWeek, start: MON, value: Some(3.0) }])))
+        .unwrap();
     assert_eq!(out.series["x"], SeriesValues::Line { values: vec![Some(1.0)] });
 }

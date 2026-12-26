@@ -250,9 +250,25 @@ async fn assert_parity(
         partial = [er.a5.trades, er.a15.trades, er.a30.trades, er.a1h.trades];
     }
     // Served closed-history cache after hydrate+live equals the reference cache.
-    for tf in [crate::types::Tf::M1, crate::types::Tf::M5, crate::types::Tf::M15, crate::types::Tf::M30, crate::types::Tf::H1] {
-        let r: Vec<_> = rshard.for_tf(tf).0.read().await.iter().map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits())).collect();
-        let g: Vec<_> = sh2.for_tf(tf).0.read().await.iter().map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits())).collect();
+    for tf in
+        [crate::types::Tf::M1, crate::types::Tf::M5, crate::types::Tf::M15, crate::types::Tf::M30, crate::types::Tf::H1]
+    {
+        let r: Vec<_> = rshard
+            .for_tf(tf)
+            .0
+            .read()
+            .await
+            .iter()
+            .map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits()))
+            .collect();
+        let g: Vec<_> = sh2
+            .for_tf(tf)
+            .0
+            .read()
+            .await
+            .iter()
+            .map(|b| (b.time, b.trades, b.price_close, b.cvd_usdt.to_bits()))
+            .collect();
         assert_eq!(g[g.len() - r.len().min(g.len())..], r[r.len() - r.len().min(g.len())..], "{stage:?} {tf:?} cache");
         assert_eq!(g.len(), r.len(), "{stage:?} {tf:?} cache length");
     }

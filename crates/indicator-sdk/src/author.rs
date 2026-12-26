@@ -124,7 +124,8 @@ impl<P: Indicator<Domain = Bars>> Instance<P> {
             window.drain(..window.len() - cap);
         }
         let from = window.len().saturating_sub(1);
-        let out = self.run(ComputePhase::LiveInit, &init.scope, init.revision, &window, from, init.periods.as_deref())?;
+        let out =
+            self.run(ComputePhase::LiveInit, &init.scope, init.revision, &window, from, init.periods.as_deref())?;
         self.live = Some(LiveState { scope: init.scope, revision: init.revision, seq: 0, window, cap });
         Ok(out)
     }

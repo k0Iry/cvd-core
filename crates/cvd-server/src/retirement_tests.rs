@@ -143,18 +143,9 @@ async fn postgres_retirement_preserves_sources_and_excludes_legacy_rows() {
         for (before_time, after_time, expected_times) in
             [(None, None, vec![119, 179]), (Some(179), None, vec![59, 119]), (None, Some(59), vec![119, 179])]
         {
-            let page = load_history_page(
-                &db,
-                "coinbase",
-                "BTC",
-                "usdc",
-                tf.as_str(),
-                2,
-                before_time,
-                after_time,
-            )
-            .await
-            .unwrap();
+            let page = load_history_page(&db, "coinbase", "BTC", "usdc", tf.as_str(), 2, before_time, after_time)
+                .await
+                .unwrap();
             assert_eq!(page.series, CONTRACT_SERIES);
             assert_eq!(page.bars.iter().map(|b| b.time).collect::<Vec<_>>(), expected_times);
             for bar in &page.bars {
@@ -164,18 +155,7 @@ async fn postgres_retirement_preserves_sources_and_excludes_legacy_rows() {
                 assert_eq!(bar.aggregate_price_close, 400.0 / 3.0);
             }
         }
-        let empty = load_history_page(
-            &db,
-            "coinbase",
-            "ETH",
-            "usdc",
-            tf.as_str(),
-            2,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let empty = load_history_page(&db, "coinbase", "ETH", "usdc", tf.as_str(), 2, None, None).await.unwrap();
         assert!(empty.bars.is_empty());
         assert_eq!(empty.series, CONTRACT_SERIES);
 
@@ -214,18 +194,7 @@ async fn postgres_retirement_preserves_sources_and_excludes_legacy_rows() {
         assert_eq!(current.aggregate_price_close, 400.0 / 3.0);
     }
     for (before_time, after_time) in [(None, None), (Some(180), None), (None, Some(59))] {
-        let page = load_history_page(
-            &db,
-            "binance",
-            "BTC",
-            "spot",
-            "1m",
-            2,
-            before_time,
-            after_time,
-        )
-        .await
-        .unwrap();
+        let page = load_history_page(&db, "binance", "BTC", "spot", "1m", 2, before_time, after_time).await.unwrap();
         assert!(!page.bars.is_empty());
         for bar in page.bars {
             assert_eq!(bar.aggregate_cvd_usdt, 3.0 * bar.time as f64);

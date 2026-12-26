@@ -186,7 +186,14 @@ impl WsPayload {
         Self { rev, series, action, bar: Some(bar), invalid_time: None, epoch: crate::producer_epoch() }
     }
     pub fn invalidate(rev: u64, series: &'static str, time: i64) -> Self {
-        Self { rev, series, action: WsAction::Invalidate, bar: None, invalid_time: Some(time), epoch: crate::producer_epoch() }
+        Self {
+            rev,
+            series,
+            action: WsAction::Invalidate,
+            bar: None,
+            invalid_time: Some(time),
+            epoch: crate::producer_epoch(),
+        }
     }
 }
 

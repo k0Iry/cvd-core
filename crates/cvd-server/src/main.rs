@@ -1,7 +1,5 @@
 #[cfg(test)]
 mod aggregate_determinism_tests;
-#[cfg(test)]
-mod validity_regression;
 mod aggregator;
 #[cfg(unix)]
 mod backfill_cli;
@@ -12,12 +10,18 @@ mod config;
 mod edge;
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod history_alloc_tests;
 mod history_quality;
 mod ingestion;
+#[cfg(test)]
+mod live_access_tests;
 mod models;
 mod orderbook;
 #[cfg(test)]
 mod orderbook_served_tests;
+#[cfg(test)]
+mod overlay_validity_tests;
 mod persistence;
 mod quality;
 mod recovery;
@@ -28,11 +32,7 @@ mod types;
 #[cfg(test)]
 mod usdc_tests;
 #[cfg(test)]
-mod live_access_tests;
-#[cfg(test)]
-mod overlay_validity_tests;
-#[cfg(test)]
-mod history_alloc_tests;
+mod validity_regression;
 
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
@@ -333,7 +333,14 @@ impl BarBasis {
     pub fn of(b: &Bar) -> Self {
         Self {
             price: [b.price_open, b.price_high, b.price_low, b.price_close],
-            flow: [b.delta_usdt, b.cvd_usdt, b.buy_volume_base, b.sell_volume_base, b.buy_volume_usdt, b.sell_volume_usdt],
+            flow: [
+                b.delta_usdt,
+                b.cvd_usdt,
+                b.buy_volume_base,
+                b.sell_volume_base,
+                b.buy_volume_usdt,
+                b.sell_volume_usdt,
+            ],
             trades: b.trades,
         }
     }
@@ -1366,7 +1373,8 @@ async fn load_history_page_with_coverage(
     #[cfg(test)]
     run_history_after_page_read_hook().await;
     let mut coverage: HashMap<i64, SourceCoverage> = HashMap::new();
-    apply_aggregate_cvd_cov_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf, Some(&mut coverage)).await?;
+    apply_aggregate_cvd_cov_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf, Some(&mut coverage))
+        .await?;
     apply_aggregate_flow_in(&mut tx, &mut v, symbol, MarketCategory::from_market(market), tf).await?;
     tx.commit().await?;
     let invalid_times = invalid_bar_times(&v);
@@ -1380,27 +1388,35 @@ async fn load_history_page_with_coverage(
     // canonical producer reports every bucket dropped as non-renderable inside
     // the page's truthful SCAN coverage (computed before filtering), so leading
     // or trailing invalid rows at a page seam are never erased from both pages.
-    let (coverage_from, coverage_to) = page_coverage(before, after, has_more_before, has_more_after, oldest_time, newest_time, &invalid_times);
+    let (coverage_from, coverage_to) =
+        page_coverage(before, after, has_more_before, has_more_after, oldest_time, newest_time, &invalid_times);
     let invalid_times = invalid_times_in_page(&invalid_times, coverage_from, coverage_to);
 
     let served: std::collections::HashSet<i64> = v.iter().map(|b| b.time).collect();
     coverage.retain(|t, _| served.contains(t));
-    Ok((models::HistoryPayload {
-        series: if MarketCategory::from_market(market) == MarketCategory::Spot { SPOT_SERIES } else { CONTRACT_SERIES },
-        bars: v,
-        has_more_before,
-        has_more_after,
-        oldest_time,
-        newest_time,
-        // Old open clients read this as `realtime_enabled = !!data.realtime_enabled`;
-        // keep it constant-true so they never fall into the retired delay mode.
-        realtime_enabled: true,
-        invalid_times,
-        coverage_from,
-        coverage_to,
-        epoch: producer_epoch(),
-        validity: Vec::new(),
-    }, coverage))
+    Ok((
+        models::HistoryPayload {
+            series: if MarketCategory::from_market(market) == MarketCategory::Spot {
+                SPOT_SERIES
+            } else {
+                CONTRACT_SERIES
+            },
+            bars: v,
+            has_more_before,
+            has_more_after,
+            oldest_time,
+            newest_time,
+            // Old open clients read this as `realtime_enabled = !!data.realtime_enabled`;
+            // keep it constant-true so they never fall into the retired delay mode.
+            realtime_enabled: true,
+            invalid_times,
+            coverage_from,
+            coverage_to,
+            epoch: producer_epoch(),
+            validity: Vec::new(),
+        },
+        coverage,
+    ))
 }
 
 /// Inclusive time coverage this page is authoritative for (None = unbounded).
@@ -1431,7 +1447,10 @@ fn page_coverage(
 pub fn producer_epoch() -> u64 {
     static EPOCH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(|| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
         // Keep within JS Number's exact-integer range.
         ((now ^ ((std::process::id() as u64) << 20)) & ((1u64 << 52) - 1)) | 1
     })
@@ -1449,9 +1468,7 @@ fn db_aggregate_covers_snapshot(bar: &Bar, db: Option<&SourceCoverage>) -> bool 
     };
     quality.sources.iter().all(|s| match s.bar_time {
         None => true,
-        Some(seen) => db
-            .and_then(|c| c.get(&(s.exchange, s.market)))
-            .is_some_and(|&committed| committed >= seen),
+        Some(seen) => db.and_then(|c| c.get(&(s.exchange, s.market))).is_some_and(|&committed| committed >= seen),
     })
 }
 
@@ -1595,8 +1612,6 @@ fn invalid_times_in_page(invalid: &[i64], oldest: Option<i64>, newest: Option<i6
 fn invalid_bar_times<'a>(bars: impl IntoIterator<Item = &'a Bar>) -> Vec<i64> {
     bars.into_iter().filter(|b| !b.is_renderable()).map(|b| b.time).collect()
 }
-
-
 
 fn trim_history_page(bars: &mut Vec<Bar>, limit: usize, after: Option<i64>, has_more_before: bool) -> bool {
     if let Some(after) = after {
@@ -1798,12 +1813,7 @@ async fn startup_data_pipeline(state: Arc<AppState>) -> shutdown::Producers {
 
     // Single drainer: runs until the outbox is sealed after producers have stopped.
     let (seal_tx, seal_rx) = watch::channel(false);
-    let drainer = tokio::spawn(
-        state
-            .outbox
-            .clone()
-            .run_until_sealed(state.db.clone(), seal_rx),
-    );
+    let drainer = tokio::spawn(state.outbox.clone().run_until_sealed(state.db.clone(), seal_rx));
 
     let mut producers: JoinSet<Result<()>> = JoinSet::new();
     spawn_market_engines(&state, &mut producers);
@@ -2016,8 +2026,7 @@ async fn history_page(
     let limit = p.limit.unwrap_or(800).min(limit_cap);
     let before = p.before;
     let after = p.after;
-    match load_history_page_with_coverage(&state.db, exchange, symbol, market, tf, limit, before, after).await
-    {
+    match load_history_page_with_coverage(&state.db, exchange, symbol, market, tf, limit, before, after).await {
         Ok((mut payload, coverage)) => {
             let sh = pick_shard(state, exchange_enum, market_enum, symbol_enum);
             overlay_shard_validity(sh, tf_enum, &mut payload, &coverage).await;
@@ -2033,7 +2042,6 @@ async fn history_page(
         }
     }
 }
-
 
 async fn meta() -> impl IntoResponse {
     let exchanges = Exchange::ALL
@@ -2970,7 +2978,9 @@ mod tests {
             serde_json::json!({"rev": inv.rev, "series": SPOT_SERIES, "action": "invalidate", "invalid_time": 119, "epoch": producer_epoch()})
         );
         let healthy = serde_json::to_value(&f1).unwrap();
-        assert!(healthy.get("invalid_time").is_none() && healthy["bar"]["time"] == 119 && healthy["action"] == "append");
+        assert!(
+            healthy.get("invalid_time").is_none() && healthy["bar"]["time"] == 119 && healthy["action"] == "append"
+        );
         assert!(rx.try_recv().is_err(), "exactly one frame");
         assert!(other_rx.try_recv().is_err(), "other source scope untouched");
         assert!(other.invalid_times_for(Tf::M1).is_empty());
@@ -2981,7 +2991,9 @@ mod tests {
         bad_live.delta_usdt = f64::INFINITY;
         broadcast_live_payload(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, bad_live).await;
         let inv2 = rx.try_recv().unwrap();
-        assert!(matches!(inv2.action, WsAction::Invalidate) && inv2.invalid_time == Some(179) && inv2.rev == live.rev + 1);
+        assert!(
+            matches!(inv2.action, WsAction::Invalidate) && inv2.invalid_time == Some(179) && inv2.rev == live.rev + 1
+        );
         assert!(sh.live_bar_1m.read().await.is_none(), "stale live bar cleared");
         // valid repair: later rev, clears poison for that time only, re-appends
         push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, bar(119, 14.0)).await;
@@ -3069,10 +3081,7 @@ mod aggregate_sql_tests {
             Symbol::Btc,
             MarketCategory::Spot,
             119,
-            sources
-                .iter()
-                .map(|&(e, m, t)| (Exchange::from_str(e).unwrap(), Market::from_str(m), t))
-                .collect(),
+            sources.iter().map(|&(e, m, t)| (Exchange::from_str(e).unwrap(), Market::from_str(m), t)).collect(),
             200_000,
         ));
         b
@@ -3084,9 +3093,16 @@ mod aggregate_sql_tests {
 
     #[test]
     fn db_aggregate_replaces_snapshot_only_with_source_time_coverage() {
-        let snap = observed(&[("binance", "spot", Some(119)), ("coinbase", "spot", Some(119)), ("binance", "spot_usdc", Some(59))]);
+        let snap = observed(&[
+            ("binance", "spot", Some(119)),
+            ("coinbase", "spot", Some(119)),
+            ("binance", "spot_usdc", Some(59)),
+        ]);
         // B seen live in the bucket but not committed: less complete, keep snapshot.
-        assert!(!db_aggregate_covers_snapshot(&snap, Some(&cov(&[("binance", "spot", 119), ("binance", "spot_usdc", 59)]))));
+        assert!(!db_aggregate_covers_snapshot(
+            &snap,
+            Some(&cov(&[("binance", "spot", 119), ("binance", "spot_usdc", 59)]))
+        ));
         // B committed only up to an older bucket: still less complete.
         assert!(!db_aggregate_covers_snapshot(
             &snap,
