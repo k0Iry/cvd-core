@@ -223,13 +223,17 @@ docker stats --no-stream
    `POSTGRES_PASSWORD` 保持不变。
 3. 用当前的 `compose.yaml` 替换原文件。如果你改过服务名、数据卷、端口或数据库名，请把这些
    改动带过来：数据卷必须是你已有的那些。
-4. 先单独执行角色步骤，此时服务器仍按原样运行：
+4. 在数据库照常运行且健康的前提下，针对这个正在运行的数据库单独执行角色步骤：
 
    ```bash
-   docker compose run --rm postgres-roles
+   docker compose run --rm --no-deps postgres-roles
    ```
 
-5. 成功后再执行 `docker compose up -d`，服务器会以 `cvd` 重新连接。
+   `--no-deps` 很重要。不加的话，Compose 会先按新文件调整 `postgres` 服务，也就是在你想
+   单独尝试的步骤之前重建数据库容器。加上之后只运行角色步骤，无论它成功还是中止，服务器
+   都照原样继续运行。
+5. 成功后再执行 `docker compose up -d`。此时 PostgreSQL 会被重建（它的日志和停止设置变了，
+   数据卷保留），服务器会重启并以 `cvd` 重新连接。
 
 **角色步骤会改什么、绝不会做什么。** 它在一个事务里创建角色 `cvd`（可登录，无管理员权限），
 用一条注释把它标记为本应用的角色，允许它使用该数据库和 `public` 模式，并在 `bars` 表属于
@@ -252,15 +256,11 @@ docker stats --no-stream
 docker compose exec postgres psql -U cvdadmin -d cvd -c '\du cvd' -c '\dt'
 ```
 
-**回退。** 恢复原来的 `compose.yaml` 只会恢复“以管理员连接”这一点：角色 `cvd` 仍然存在，
-`bars` 仍然归它所有。两种状态下服务器都能正常工作。如果还要撤销其余改动，请在服务器已回到
-旧文件的情况下，原样执行下面三条语句：它们作为一个事务运行，遇到第一个错误即停止。
-`DROP OWNED BY cvd` 会删除 `cvd` 仍然拥有的一切，所以必须先把 `bars` 交还给管理员：
-
-```bash
-docker compose exec postgres psql -U cvdadmin -d cvd -v ON_ERROR_STOP=1 --single-transaction \
-  -c 'ALTER TABLE public.bars OWNER TO cvdadmin' -c 'DROP OWNED BY cvd' -c 'DROP ROLE cvd'
-```
+**回退。** 恢复原来的 `compose.yaml` 并执行 `docker compose up -d` 即可，这就足够了：
+服务器重新以管理员连接，并像以前一样工作。它恢复的是连接方式，而不是数据库先前的状态：
+角色 `cvd` 仍然存在，`bars` 仍归它所有，管理员照样可以读写。请保持原样。删除一个角色或它
+拥有的对象，是关乎整个数据库的决定（这个角色可能早已存在，或者现在已拥有其他对象），不属于
+回退的一部分。
 
 ## 备份与恢复
 

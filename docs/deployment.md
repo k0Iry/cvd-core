@@ -252,13 +252,20 @@ the server itself does not care which role it connects as.
 3. Replace `compose.yaml` with the current one. If you changed service names,
    volumes, ports or the database name in yours, carry those changes over: the
    volumes must be the ones you already have.
-4. Run the role step by itself, while the server keeps running as before:
+4. With your database running and healthy as it is, run the role step by itself,
+   against that running database:
 
    ```bash
-   docker compose run --rm postgres-roles
+   docker compose run --rm --no-deps postgres-roles
    ```
 
-5. If it succeeded, run `docker compose up -d`. The server reconnects as `cvd`.
+   `--no-deps` matters. Without it Compose first brings the `postgres` service in
+   line with the new file, which recreates the database container, before the
+   step you meant to try on its own. With it, nothing but the role step runs and
+   the server keeps running as before, whether the step succeeds or stops.
+5. If it succeeded, run `docker compose up -d`. Expect PostgreSQL to be recreated
+   now (its log and stop settings changed; the data volume is kept) and the
+   server to restart and reconnect as `cvd`.
 
 **What the role step changes, and what it never does.** In one transaction it
 creates the role `cvd` (login, no administrator rights), marks it as this
@@ -285,17 +292,13 @@ Check the result:
 docker compose exec postgres psql -U cvdadmin -d cvd -c '\du cvd' -c '\dt'
 ```
 
-**Going back.** Restoring the previous `compose.yaml` restores the administrator
-connection, and that is all it restores: the role `cvd` still exists and still
-owns `bars`. The server works either way. To undo the rest as well, with the
-server on the previous file, run the three statements below exactly as written, as
-one transaction that stops at the first error. `DROP OWNED BY cvd` removes whatever
-`cvd` still owns, so `bars` must have been handed back first:
-
-```bash
-docker compose exec postgres psql -U cvdadmin -d cvd -v ON_ERROR_STOP=1 --single-transaction \
-  -c 'ALTER TABLE public.bars OWNER TO cvdadmin' -c 'DROP OWNED BY cvd' -c 'DROP ROLE cvd'
-```
+**Going back.** Restore the previous `compose.yaml` and run `docker compose up -d`.
+That is sufficient: the server connects as the administrator again and works as
+before. It restores the connection, not the earlier state of the database: the
+role `cvd` still exists and still owns `bars`, which the administrator can read and
+write all the same. Leave them. Removing a role or what it owns is a decision
+about your database as a whole (the role may have existed before, or own other
+things by now) and is not part of going back.
 
 ## Back up and restore
 
