@@ -101,7 +101,8 @@ test('recovery hands the order-book panel the records as they are now, with requ
     h.run(DOWN_DRIVER)
     h.run(`globalThis.__up = false; globalThis.__restarts = []
         localCoord = { approve: () => { if (!globalThis.__up) throw Object.assign(new Error("down"), { code: "coordinator_down" }); return { book_requires: ["depth_meta"] } } }
-        bookPanel = { setSource() {}, setPlugins() {}, state: () => ({ status: { state: "off" }, plugins: [] }), metaAvailability: () => ({}), restart: specs => globalThis.__restarts.push(specs) }
+        bookPanel = { setSource() {}, setPlugins() {}, state: () => ({ status: { state: "off" }, plugins: [] }), metaAvailability: () => ({}), restart: specs => globalThis.__restarts.push(specs),
+            setRuntime: health => (globalThis.__told ??= []).push(health.state + ":" + health.reason) }
         localRecords.set("ob", { id: "ob", enabled: false, descriptor: { name: "OB", inputs: ["order_book"], context: { book: [] } }, params: {}, sha256: "ab".repeat(32), bytes: null })`)
     h.run('onLocalView(null, { clear: true }); onLocalRuntime({ state: "stopped", failures: 2, reason: "RuntimeError" })')
     // Enabled while the runtime is down: approval cannot answer, so the requirements read as none.
@@ -112,4 +113,6 @@ test('recovery hands the order-book panel the records as they are now, with requ
     const restarts = JSON.parse(JSON.stringify(h.run('globalThis.__restarts')))
     assert.equal(restarts.length, 1)
     assert.deepEqual(restarts[0].map(s => [s.id, s.requires]), [['ob', ['depth_meta']]], 'enabled during the outage, and its requirements asked again')
+    // The panel was told each change of the runtime's health, with the reason.
+    assert.deepEqual(JSON.parse(JSON.stringify(h.run('globalThis.__told'))), ['stopped:RuntimeError', 'ok:null'])
 })

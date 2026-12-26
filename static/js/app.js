@@ -1334,6 +1334,8 @@ function onLocalRuntime(health) {
         refreshPluginOutputs(new Set(registry.plugins.map(p => p.id)), true)
     }
     if (typeof document !== "undefined" && document.body) document.body.dataset.localRuntime = health.state
+    // The order-book panel says it where its levels were, with the same Retry.
+    bookPanel?.setRuntime(health)
     renderPluginState()
     renderIndicatorMenu()
 }
@@ -1461,6 +1463,7 @@ async function initLocalPlugins(configured = null) {
         localHost = await WasmPluginHost.create(await hostBytes, { workerUrl: new URL("/wasm-host/plugin-worker.js?v=local-wasm-27", location.origin) })
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
+            onRetry: () => localCompute?.recover(),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
         compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, onRuntime: onLocalRuntime, onRecovered: onLocalRecovered, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
     } catch (error) {
