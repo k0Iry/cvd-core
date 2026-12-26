@@ -776,3 +776,23 @@ test('runtime stopped with no order-book indicator enabled: the panel stays hidd
   h.panel.setPlugins([]); await flush()
   assert.equal(root.hidden, true)
 })
+
+test('collapsed on a phone: every block under the head is hidden, the runtime notice included', async t => {
+  // The collapse is CSS only (mobile.js sets data-collapsed). A block the rule
+  // forgets stays visible in the collapsed bar, and in landscape is squeezed
+  // into the 44px rail with its Retry still focusable off screen.
+  const css = fs.readFileSync(new URL('../static/css/app.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const hidden = new Set([...css.matchAll(/([^{}]+)\{\s*display:\s*none;\s*\}/g)].flatMap(m => m[1].split(',').map(s => s.trim())))
+  const { root } = fakeDom()
+  const h = await downable(t, { container: root, onRetry() {} })
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  const check = when => {
+    const classes = root.kids.map(k => k.className)
+    assert.equal(classes[0], 'book-head', when)
+    for (const c of classes.slice(1)) assert.ok(hidden.has(`.book-panel[data-collapsed] > .${c}`), `${when}: .${c} is not hidden when the panel is collapsed`)
+    return classes
+  }
+  assert.deepEqual(check('running'), ['book-head', 'book-plugin'])
+  h.fail(); h.panel.setRuntime({ state: 'stopped', failures: 4, reason: 'RuntimeError' })
+  assert.deepEqual(check('stopped'), ['book-head', 'book-outage', 'book-plugin'])
+})

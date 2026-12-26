@@ -434,7 +434,9 @@ input[type="password"] {
     .book-head, .book-title { padding-right: 40px; }
     .book-panel[data-collapsed] { justify-content: center; height: auto; min-height: 44px; padding: 0 8px; }
     .book-panel[data-collapsed] > .book-head { margin: 0; }
-    .book-panel[data-collapsed] > .book-plugin { display: none; }
+    /* The runtime notice goes with the body: collapsed, the head (or the rail's
+       tinted arrow) and the toolbar badge still say that something is wrong. */
+    .book-panel[data-collapsed] > .book-plugin, .book-panel[data-collapsed] > .book-outage { display: none; }
 }
 
 /* Phones: the market takes the rest of the first row, so the second row
