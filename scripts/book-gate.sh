@@ -5,8 +5,10 @@
 #   CVD_BOOK_WASM        order-book plugin .wasm to import (caller-supplied);
 #                        replay requires context.book_delta and a real op 5 chain
 #   CVD_PG_BIN           directory with initdb, postgres, pg_ctl
+#   CVD_BAR_WASM_DIR     dir with cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm (bar
+#                        peers). Required for `replay`, which asserts their values
+#                        beside the book; optional for `real`.
 # Optional:
-#   CVD_BAR_WASM_DIR     dir with cvd_indicator_cvd.wasm + cvd_indicator_flow.wasm (bar peers)
 #   CVD_CHROMIUM         browser binary (default /usr/bin/chromium)
 # Builds cvd_browser_host.wasm + cvd_browser_coordinator.wasm from THIS checkout
 # into OUT/target, assembles the static tree, starts a disposable unix-socket
@@ -29,8 +31,16 @@ magic() { head -c 4 "$1" | od -An -tx1 | grep -q '00 61 73 6d'; }
 # Stage 0: explicit inputs exist and are what they claim (identity recorded).
 [ -s "$BOOK" ] && magic "$BOOK" || fail "CVD_BOOK_WASM is not a wasm file: $BOOK"
 for b in initdb postgres pg_ctl; do [ -x "$PB/$b" ] || fail "missing $PB/$b"; done
+# replay checks the CVD and Flow values next to the book throughout: without the
+# two bar peers it can only time out, minutes later. Refuse here instead.
+[ "$MODE" != replay ] || [ -n "$BARS" ] || fail "replay needs the bar peers: set CVD_BAR_WASM_DIR to a directory with cvd_indicator_cvd.wasm and cvd_indicator_flow.wasm (release files of k0Iry/cvd-indicators)"
 if [ -n "$BARS" ]; then for f in cvd_indicator_cvd.wasm cvd_indicator_flow.wasm; do
   [ -s "$BARS/$f" ] && magic "$BARS/$f" || fail "bar plugin missing/invalid: $BARS/$f"; done; fi
+# The socket path is passed to PostgreSQL as an option string and in a
+# connection URL, and a Unix socket path holds about 100 bytes.
+TMPROOT=${TMPDIR:-/tmp}
+case "$TMPROOT" in *[!A-Za-z0-9_./-]*) fail "TMPDIR '$TMPROOT' has characters a socket path cannot carry here (space, quote, ...): rerun with TMPDIR=/tmp or another short plain path";; esac
+[ "${#TMPROOT}" -le 60 ] || fail "TMPDIR '$TMPROOT' is too long for a Unix socket path: rerun with TMPDIR=/tmp or another short plain path"
 # Drop ambient overrides; only the values validated above are passed on.
 for v in $(env | sed -n 's/^\(CVD_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
 unset DATABASE_URL CARGO_TARGET_DIR

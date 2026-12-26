@@ -9,6 +9,10 @@
 #   CVD_PG_BIN       directory with initdb, postgres, pg_ctl (default: `pg_config
 #                    --bindir`, else the newest /usr/lib/postgresql/*/bin)
 #   CVD_TARGET_DIR   cargo target directory to reuse (default: OUT_DIR/target)
+#   TMPDIR           where the cluster is created (default /tmp). It must be a
+#                    short plain path: the socket path is passed to PostgreSQL
+#                    as an option string and in connection URLs, and a Unix
+#                    socket path holds about 100 bytes.
 #
 # PostgreSQL refuses to run as root: run this as an ordinary user.
 #
@@ -24,6 +28,10 @@ PB=${CVD_PG_BIN:-}
 [ -n "$PB" ] || PB=$(pg_config --bindir 2>/dev/null || true)
 [ -n "$PB" ] && [ -x "$PB/initdb" ] || PB=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1 || true)
 for b in initdb postgres pg_ctl; do [ -x "$PB/$b" ] || fail "missing $b (set CVD_PG_BIN to the PostgreSQL bin directory)"; done
+TMPROOT=${TMPDIR:-/tmp}
+case "$TMPROOT" in *[!A-Za-z0-9_./-]*) fail "TMPDIR '$TMPROOT' has characters a socket path cannot carry here (space, quote, ...): rerun with TMPDIR=/tmp or another short plain path";; esac
+[ "${#TMPROOT}" -le 60 ] || fail "TMPDIR '$TMPROOT' is too long for a Unix socket path: rerun with TMPDIR=/tmp or another short plain path"
+[ -d "$TMPROOT" ] && [ -w "$TMPROOT" ] || fail "TMPDIR '$TMPROOT' is not a writable directory"
 TARGET=${CVD_TARGET_DIR:-}
 # Drop ambient overrides: only this run's cluster may be reached.
 for v in $(env | sed -n 's/^\(CVD_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
@@ -31,8 +39,10 @@ unset DATABASE_URL TEST_DATABASE_URL CARGO_TARGET_DIR PGHOST PGPORT PGUSER PGDAT
 mkdir -p "$OUT"; cd "$ROOT"
 T=${TARGET:-$OUT/target}
 
-S=$(mktemp -d "${TMPDIR:-/tmp}/pg-gate.XXXXXX"); mkdir -p "$S/sock"
+S=$(mktemp -d "$TMPROOT/pg-gate.XXXXXX"); mkdir -p "$S/sock"
 cleanup() { rc=$?; set +e
+  # The cluster directory goes away below: keep the server log of a failed run.
+  if [ "$rc" -ne 0 ] && [ -s "$S/log" ]; then cp "$S/log" "$OUT/postgres.log" && echo "PostgreSQL server log kept: $OUT/postgres.log" >&2; fi
   if [ -f "$S/data/postmaster.pid" ]; then "$PB"/pg_ctl -D "$S/data" stop -m fast -w >/dev/null 2>&1 || { echo "FAIL pg_ctl stop"; rc=1; }; fi
   [ ! -f "$S/data/postmaster.pid" ] || { echo "FAIL postmaster still present; keeping $S"; exit 1; }
   rm -rf "$S"; [ ! -e "$S" ] || { echo "FAIL $S not removed"; rc=1; }
@@ -44,7 +54,8 @@ echo "== stage pg: disposable unix-socket cluster ($("$PB"/postgres --version))"
 for db in cvd_gate_test cvd_retirement_test cvd_drb_durability_admin; do
   echo "CREATE DATABASE $db;" | "$PB"/postgres --single -D "$S/data" postgres >/dev/null || fail "createdb $db"
 done
-"$PB"/pg_ctl -D "$S/data" -o "-k $S/sock -c listen_addresses=''" -l "$S/log" -w start >/dev/null || fail "pg start"
+"$PB"/pg_ctl -D "$S/data" -o "-k $S/sock -c listen_addresses=''" -l "$S/log" -w start >/dev/null 2>"$OUT/pg_ctl.log" \
+  || { cat "$OUT/pg_ctl.log" >&2; fail "pg start (server log: $OUT/postgres.log)"; }
 url() { echo "postgres:///$1?host=$S/sock&user=cvdtest"; }
 
 echo "== stage build"

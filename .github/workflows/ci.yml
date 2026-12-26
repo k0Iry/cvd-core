@@ -148,7 +148,7 @@ jobs:
           curl -fsS http://127.0.0.1:18080/meta | python3 -c 'import json,sys; m=json.load(sys.stdin); assert "indicators" not in m and m["instruments"]'
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/indicators)" = 404
           curl -fsS 'http://127.0.0.1:18080/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1&limit=5' | python3 -c 'import json,sys; h=json.load(sys.stdin); assert "indicators" not in h and isinstance(h["invalid_times"], list)'
-          # The image's own HEALTHCHECK command: a broken probe would restart a healthy container forever.
+          # The image's own HEALTHCHECK command: a broken probe would report a healthy container as unhealthy.
           docker exec cvd cvd livez
           test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' cvd-core:ci)" = '["CMD","cvd","livez"]'
           # Served assets: exact manifest, wasm bytes+sha256, JS module MIME.

@@ -428,17 +428,21 @@ and without it the bare chart is measured. Further options are in the file heade
 
 ### Order-book gate
 
-The order-book gate also needs PostgreSQL binaries and an order-book module:
+The order-book gate also needs PostgreSQL binaries, an order-book module and, for
+`replay`, the two public bar indicators:
 
 ```sh
 CVD_BOOK_WASM=/path/to/orderbook.wasm CVD_PG_BIN=/path/to/postgres/bin \
+  CVD_BAR_WASM_DIR=/path/to/bar-indicators \
   bash scripts/book-gate.sh ../cvd-book-check replay
 ```
 
 `replay` uses a synthetic feed and fails without evidence of op 5 updates, so the
-module must declare `context.book_delta`. `real` uses public Binance data instead.
-`CVD_BAR_WASM_DIR` optionally names a directory with `cvd_indicator_cvd.wasm` and
-`cvd_indicator_flow.wasm` to include in the run.
+module must declare `context.book_delta`. It also checks the CVD and Flow values
+beside the book, so `CVD_BAR_WASM_DIR` must name a directory with
+`cvd_indicator_cvd.wasm` and `cvd_indicator_flow.wasm`; the gate refuses to start
+without it. `real` uses public Binance data instead, and there the directory is
+optional.
 
 Push/PR CI is browser-free. Real-browser checks remain available locally and on
 manual `workflow_dispatch`; these commands are not needed to deploy or use CVD.
