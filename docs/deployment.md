@@ -170,13 +170,15 @@ The server bounds what one WebSocket client can cost it:
 | Limit | Value | When it is reached |
 | --- | --- | --- |
 | Message a client sends | 1024 bytes | the connection is closed |
-| Messages from one connection | 40 in 10 seconds | closed with a policy-violation close frame |
+| Messages from one connection | 40 per 10-second window | closed with a policy-violation close frame |
 | Open chart sockets (`/ws`) | 256 | further upgrades get `503` with `Retry-After` until one closes |
 | Open order-book sockets (`/book`) | 128 | the same |
 | A send to a client that is not reading | 10 seconds | the connection is dropped |
 
 The page stays far inside all of them: a tab holds one chart socket (and one more
 with the order book open), sends a ping every 15 seconds and reconnects by itself.
+The message limit counts in fixed windows, not over a rolling interval: a burst
+across the end of one window and the start of the next can reach 80.
 `/health` reports `open_sockets`. The connection limits are for the whole server,
 not per address: behind a proxy every client has the proxy's address, so limit
 per client there if you serve the page to people you do not know.

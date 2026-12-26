@@ -558,7 +558,11 @@ impl Default for SocketLimits {
     }
 }
 
-/// Counts what one client sends, in fixed windows.
+/// Counts what one client sends, in fixed windows: a window starts with the
+/// connection, or with the first message after the previous one ended. It is
+/// not a rolling interval, so messages at the end of one window and the start
+/// of the next can add up to twice the budget in a short time. That is still a
+/// bound, and the page is two orders of magnitude below it.
 struct ClientBudget {
     window: tokio::time::Instant,
     seen: u32,
