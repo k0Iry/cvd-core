@@ -72,7 +72,7 @@ fn an_indicator_is_paused_exactly_when_outputs_times_bars_exceeds_its_limit() {
     assert_eq!(statuses(&r), vec![("a".into(), "paused".into(), "value_budget".into())]);
     assert!(r["events"].as_array().unwrap().iter().any(|e| e["ev"] == "disable" && e["id"] == "a"), "{r}");
     let i = inspect(&mut c, "a");
-    assert_eq!(i["budget"], json!({ "need": slots * (at_limit + 1), "limit": PLUGIN_VALUE_BUDGET, "scope": "indicator", "bars": at_limit + 1 }));
+    assert_eq!(i["budget"], json!({ "own": slots * (at_limit + 1), "need": slots * (at_limit + 1), "limit": PLUGIN_VALUE_BUDGET, "resume": PLUGIN_VALUE_BUDGET / 8 * 7, "scope": "indicator", "bars": at_limit + 1 }));
     assert_eq!((i["state"].as_str(), i["fault"].is_null(), i["loaded"].as_bool()), (Some("paused"), true, Some(false)), "paused, not faulted");
     assert_eq!(next(&mut c, "a")["act"], "idle");
     assert_eq!(call(&mut c, json!({ "cmd": "pending", "plugin": "a" })), false);
@@ -121,7 +121,8 @@ fn the_page_limit_admits_indicators_in_listed_order() {
         demand(&mut c, 1, 1000);
         for id in order { load(&mut c, id, slots); }
         assert_eq!(inspect(&mut c, kept)["budget"], Value::Null, "{order:?}");
-        assert_eq!(inspect(&mut c, paused)["budget"], json!({ "need": 2 * slots * 1000, "limit": PAGE_VALUE_BUDGET, "scope": "page", "bars": 1000 }), "{order:?}");
+        // Its own cost and the page total it would make are told apart.
+        assert_eq!(inspect(&mut c, paused)["budget"], json!({ "own": slots * 1000, "need": 2 * slots * 1000, "limit": PAGE_VALUE_BUDGET, "resume": PAGE_VALUE_BUDGET / 8 * 7, "scope": "page", "bars": 1000 }), "{order:?}");
         assert_eq!(next(&mut c, kept)["act"], "compute");
         assert_eq!(next(&mut c, paused)["act"], "idle");
         // The first one leaves: the other fits the page and starts.

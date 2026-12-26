@@ -473,7 +473,12 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         render()
     }
 
+    // What the page last asked for. Kept apart from `plugins` (the instances
+    // actually started): while the runtime is down nothing starts, and a
+    // restart must bring back the latest choice, not the last one that ran.
+    let wanted = []
     function setPlugins(specs) {
+        wanted = specs
         const r = book("plugins", { list: specs.map(s => ({ id: s.id, load_key: s.loadKey, requires: s.requires ?? [] })) })
         const want = new Map(specs.map(s => [s.id, s]))
         for (const [id, p] of plugins) {
@@ -485,7 +490,8 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             plugins.set(id, p)
             start(p)
         }
-        if (!active()) { disconnect(); setStatus("off") }
+        if (r === DOWN && specs.length) { disconnect(); setStatus("runtime") }
+        else if (!active()) { disconnect(); setStatus("off") }
         else {
             armView()
             if (!ws && !reconnectTimer && status.state !== "unsupported") connect()
@@ -718,9 +724,11 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         resume,
         metaAvailability,
         // The coordinator was restarted and knows nothing of this panel: stop the
-        // Workers it planned for, then register the same source and plugins again.
-        restart() {
-            const specs = [...plugins.values()].map(p => p.spec)
+        // Workers it planned for, then register the source and the plugins the
+        // page wants now. `specs`: the page's current list when it can give one
+        // (what was resolved while the runtime was down is not authoritative),
+        // else the last list it asked for.
+        restart(specs = wanted) {
             clearPark(); disconnect()
             for (const p of plugins.values()) host.disable(p.instance)
             plugins.clear()

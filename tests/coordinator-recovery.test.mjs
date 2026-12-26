@@ -171,3 +171,47 @@ test('driver: a restart that cannot start leaves the runtime stopped, and the pa
   await c.recover(); await tick(); await answerAll()
   assert.equal(c.health().state, 'ok')
 })
+
+// Only the compiled module may outlive a failed instance. Kept reachable, the
+// first instance's memory (up to the 512 MiB cap) would stay for the life of
+// the page while its replacement runs beside it.
+test('a failed instance and its memory are collectable while the replacement runs', async t => {
+  const v8 = await import('node:v8'), vm = await import('node:vm')
+  v8.setFlagsFromString('--expose-gc')
+  const gc = vm.runInNewContext('gc')
+  const real = WebAssembly.instantiate.bind(WebAssembly)
+  const made = []                 // [WeakRef(instance), WeakRef(memory)] per start, oldest first
+  let trap = false
+  // Patched by hand: a test-runner mock records every result it returned, which
+  // would itself keep each instance alive.
+  const original = WebAssembly.instantiate
+  t.after(() => { WebAssembly.instantiate = original })
+  WebAssembly.instantiate = async (source, imports) => {
+    const r = await real(source, imports)
+    const instance = r.instance ?? r, x = instance.exports
+    made.push([new WeakRef(instance), new WeakRef(x.memory)])
+    const exports = { memory: x.memory, coord_alloc: x.coord_alloc, coord_free: x.coord_free, coord_result_len: x.coord_result_len, coord_result_ptr: x.coord_result_ptr,
+      coord_call: (p, n) => { if (trap) { trap = false; throw new WebAssembly.RuntimeError('unreachable') } return x.coord_call(p, n) } }
+    return r.instance ? { module: r.module, instance: { exports } } : { exports }
+  }
+  const collect = async () => { for (let i = 0; i < 6; i++) { await tick(); gc() } }
+  const alive = () => made.map(([i, m]) => !!(i.deref() || m.deref()))
+  const coord = await createCoordinator(COORD)
+  coord.plugins([{ id: 'p', load_key: 'k' }])
+  await collect()
+  assert.deepEqual(alive(), [true], 'control: the running instance is held')
+  // First failure and restart: generation 1 goes, generation 2 runs.
+  trap = true
+  assert.throws(() => coord.idle(), isCoordinatorDown)
+  await coord.restart()
+  assert.equal(coord.idle(), true)
+  await collect()
+  assert.deepEqual(alive(), [false, true], 'the first instance is released while its replacement runs')
+  // And again: nothing accumulates per restart either.
+  trap = true
+  assert.throws(() => coord.idle(), isCoordinatorDown)
+  await coord.restart()
+  await collect()
+  assert.deepEqual(alive(), [false, false, true])
+  assert.equal(coord.generation(), 3)
+})

@@ -172,9 +172,11 @@ coordinator therefore bounds stored values separately:
   at its limit, 31,250 bars cached and the largest admissible result arriving in
   one frame, the coordinator peaks at 366 MiB.
 * Over a limit, only that indicator is paused: its Worker is released and its
-  values are withdrawn. The row and the status badge say `not running: needs …
-  values for … cached bars`. Nothing about its installation, parameters or enabled
-  state changes, and it is not a fault.
+  values are withdrawn. The row and the status badge say why, with the threshold at
+  which it comes back: `needs … values for … cached bars (limit … per indicator,
+  resumes at … or fewer)`, or for the page limit `its … values would bring the page
+  to …`. Nothing about its installation, parameters or enabled state changes, and
+  it is not a fault.
 * The page limit admits indicators in menu order, so the same set always gives the
   same result.
 * A paused indicator resumes by itself once it fits with an eighth to spare, for

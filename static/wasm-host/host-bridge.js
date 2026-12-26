@@ -321,10 +321,12 @@ export const isCoordinatorDown = error => error?.code === COORDINATOR_DOWN
 const coordinatorDown = cause => Object.assign(new Error("indicator runtime is not running"), { code: COORDINATOR_DOWN, cause })
 
 export async function createCoordinator(bytes) {
-    // The compiled module is kept: a restart instantiates it again, with new memory.
-    const first = await WebAssembly.instantiate(bytes, {})
-    const start = async () => { const r = await WebAssembly.instantiate(first.module ?? bytes, {}); return (r.instance ?? r).exports }
-    let x = first.instance.exports
+    // Only the compiled module is kept for restarts, never the first
+    // instantiation result: that would keep the first instance and its memory
+    // reachable for as long as the page lives, failed or not.
+    let x, module
+    { const first = await WebAssembly.instantiate(bytes, {}); x = first.instance.exports; module = first.module ?? bytes }
+    const start = async () => { const r = await WebAssembly.instantiate(module, {}); return (r.instance ?? r).exports }
     let generation = 1            // bumped by every restart: fences replies and tokens of older instances
     let restarting = null
     const downListeners = new Set()
@@ -651,6 +653,9 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
         for (const p of list) {
             const prev = io.get(p.id), digest = shortDigest(p.digest)
             if (!prev || prev.loadKey !== p.loadKey || prev.digest !== digest) diags.delete(p.id)
+            // Re-inserted, so `io` is always in the page's latest order: a restart
+            // replays it, and that order is the value budget's admission priority.
+            io.delete(p.id)
             io.set(p.id, { bytes: p.bytes, params: p.params, loadKey: p.loadKey, digest })
         }
         // While the runtime is down the set is only remembered; restart replays it.

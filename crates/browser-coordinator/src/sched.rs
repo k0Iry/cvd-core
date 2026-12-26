@@ -58,9 +58,10 @@ const MAX_LIVE_RETRIES: u32 = 2;
 pub const PLUGIN_VALUE_BUDGET: usize = 1_500_000;
 pub const PAGE_VALUE_BUDGET: usize = 2_500_000;
 
-/// Why an indicator is paused: it would hold `need` numbers against `limit`.
+/// Why an indicator is paused: its `own` numbers alone, or (`page`) on top of
+/// the indicators admitted before it, come to `need` against `limit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Over { need: usize, limit: usize, page: bool }
+struct Over { own: usize, need: usize, limit: usize, page: bool }
 
 /// Numbers one bar can hold across the declared outputs of a descriptor
 /// (`dual_range`/`band` two, `segmented_lines` one per layer, every other bar
@@ -611,8 +612,8 @@ impl Coordinator {
             let need = rt.slots.saturating_mul(bars);
             let was = rt.budget.is_some();
             let (plugin_limit, page_limit) = if was { (PLUGIN_VALUE_BUDGET / 8 * 7, PAGE_VALUE_BUDGET / 8 * 7) } else { (PLUGIN_VALUE_BUDGET, PAGE_VALUE_BUDGET) };
-            let over = if need > plugin_limit { Some(Over { need, limit: PLUGIN_VALUE_BUDGET, page: false }) }
-                else if page.saturating_add(need) > page_limit { Some(Over { need: page.saturating_add(need), limit: PAGE_VALUE_BUDGET, page: true }) }
+            let over = if need > plugin_limit { Some(Over { own: need, need, limit: PLUGIN_VALUE_BUDGET, page: false }) }
+                else if page.saturating_add(need) > page_limit { Some(Over { own: need, need: page.saturating_add(need), limit: PAGE_VALUE_BUDGET, page: true }) }
                 else { None };
             match over {
                 Some(o) => {
@@ -1565,7 +1566,10 @@ impl Coordinator {
             "coverage": rt.coverage, "fault": rt.fault.as_ref().map(|c| json!({ "code": c })), "reinits": rt.reinits,
             "ops": { "2": rt.ops[0], "3": rt.ops[1] }, "plans": rt.plans, "lastPlan": rt.last_plan, "inflight": rt.inflight.is_some(),
             "blocked": rt.hist.as_ref().is_some_and(|h| h.blocked),
-            "budget": rt.budget.map(|o| json!({ "need": o.need, "limit": o.limit, "scope": if o.page { "page" } else { "indicator" }, "bars": self.sched.bars.len() })),
+            // `need` against `limit` is why it is paused (`own`: its part of a
+            // page total); it resumes once `need` is at most `resume`.
+            "budget": rt.budget.map(|o| json!({ "own": o.own, "need": o.need, "limit": o.limit, "resume": o.limit / 8 * 7,
+                "scope": if o.page { "page" } else { "indicator" }, "bars": self.sched.bars.len() })),
             "olderDone": rt.older_done, "olderCov": rt.older_cov.iter().map(|(k, (c, n))| (k.clone(), json!({ "coverage": c, "needBefore": n }))).collect::<serde_json::Map<_, _>>() })
     }
     /// Accepted values of `id` (tests/diagnostics): `{key: {time: value}}`.
