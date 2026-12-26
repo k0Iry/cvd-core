@@ -529,7 +529,7 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     function presentationFailed(f) {
         log("local plugin presentation error", f.id, f.error)
         if (f.id == null) return
-        const again = emit(coord.presentationFault(f.id).events)
+        const again = safe(() => emit(coord.presentationFault(f.id).events), null)
         if (again) log("local plugin presentation error", again.id, again.error)
     }
     const code = error => String(error?.code ?? "trap")
@@ -694,6 +694,9 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
         // Only an accepted reply is a checkpoint (a full demand can still answer need_full).
         if (!r.need_full) sent = { scopeKey: next.scopeKey, historyRevision: next.historyRevision, len: bars.length }
         if (r.view?.clear) onView?.(null, r.view)
+        // The cache size decides the value budget: indicators paused or resumed by this demand.
+        const f = emit(r.events)
+        if (f) presentationFailed(f)
         for (const s of r.supersede ?? []) {
             try { if (host.supersede(s.inst, next.scopeKey, next.revision) > 0) coord.superseded(s.id) } catch (_) { coord.superseded(s.id) }
         }

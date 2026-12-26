@@ -69,3 +69,17 @@ test('a stopped runtime turns the badge into its retry control; recovery restore
     h.run('recoverLocalRuntime({ type: "click", preventDefault() {} })')
     assert.equal(h.run('globalThis.__recovered'), 2)
 })
+
+test('an indicator paused by the value budget says why, on its row and in the badge', () => {
+    const h = harness(); seed(h)
+    const id = h.run('registry.plugins[0].id'), label = h.run('registry.plugins[0].label')
+    h.run(`localCompute = { fault: () => null, diag: () => null, running: () => [], idle: () => true, health: () => localRuntime, setDemand() {}, setPlugins() {}, invalidate: () => null,
+        runtime: x => x === ${JSON.stringify(id)} ? { state: "paused", code: "value_budget", budget: { need: 2402000, limit: 2000000, scope: "indicator", bars: 1201 } }
+            : { state: "paused", code: "value_budget", budget: { need: 31000000, limit: 3000000, scope: "page", bars: 1201 } } }`)
+    const notes = h.run('pluginStateSummary()')
+    assert.ok(notes.includes(`${label} not running: needs 2.4M values for 1201 cached bars (limit 2.0M per indicator). It resumes by itself when fewer bars are cached or other indicators are disabled`), JSON.stringify(notes))
+    assert.ok(notes.some(n => n.includes('needs 31M values for 1201 cached bars (limit 3.0M per page)')), JSON.stringify(notes))
+    h.run('onLocalStatus("x", { state: "paused", code: "value_budget" })')
+    assert.match(h.run('pluginStateEl.textContent'), /indicator issue/)
+    assert.match(h.run('pluginStateEl.title'), /not running: needs 2\.4M values/)
+})

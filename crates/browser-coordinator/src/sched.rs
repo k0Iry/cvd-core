@@ -35,6 +35,39 @@ const RELOAD_CODES: [&str; 5] = ["superseded", "stale", "replaced", "disabled", 
 const NONFATAL_LIVE: [&str; 3] = ["sequence_gap", "stale_revision", "invalid_input"];
 /// Attempts per (scope, data revision) before a live basis is `stalled`.
 const MAX_LIVE_RETRIES: u32 = 2;
+/// Value budget. Accepted values are numbers kept per output and cached bar,
+/// here and again in the page (its projection and the chart series), so their
+/// count must be bounded by something a plugin does not control. The measure is
+/// deterministic and known before any work: the numbers one bar can hold
+/// across the indicator's declared outputs, times the bars cached right now.
+/// It is checked whenever either changes (load, every demand, membership), not
+/// once at import: history grows as the user scrolls back.
+///
+/// Over the limit, only that indicator is paused: its Worker is released and
+/// its values withdrawn; installation, parameters and the enabled choice stay.
+/// The page limit admits indicators in the order the page lists them, so the
+/// same set always yields the same result. A paused indicator resumes by
+/// itself once it fits again with an eighth to spare (a cache that hovers at
+/// the limit cannot make it flap).
+pub const PLUGIN_VALUE_BUDGET: usize = 2_000_000;
+pub const PAGE_VALUE_BUDGET: usize = 3_000_000;
+
+/// Why an indicator is paused: it would hold `need` numbers against `limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Over { need: usize, limit: usize, page: bool }
+
+/// Numbers one bar can hold across the declared outputs of a descriptor
+/// (`dual_range`/`band` two, `segmented_lines` one per layer, every other bar
+/// output one, including the ones that are only read out). 0 = not declared.
+fn output_slots(descriptor: &Value) -> usize {
+    descriptor.get("outputs").and_then(Value::as_array).map_or(0, |outputs| outputs.iter().map(|o| match o.get("type").and_then(Value::as_str) {
+        Some("dual_range") | Some("band") => 2,
+        Some("segmented_lines") => o.get("layers").and_then(Value::as_u64).map_or(1, |n| n.clamp(1, 1 << 16) as usize),
+        Some("price_levels") => 0,
+        _ => 1,
+    }).sum())
+}
+
 /// Bars kept per compute token for the stale-presentation diff: as deep as the
 /// page patches corrections in place (app.js `LIVE_REPLACE_DEPTH`), else a
 /// corrected bar would be admitted from an in-flight result as current.
@@ -144,6 +177,10 @@ struct Rt {
     /// withdrew and no admitted output has restored yet. A live step that
     /// cannot re-emit it (out of the window / unchanged) repairs via History.
     hole: Option<i64>,
+    /// Numbers per bar of the loaded descriptor's outputs (see `output_slots`).
+    slots: usize,
+    /// Paused by the value budget (not a fault: nothing is wrong with the plugin).
+    budget: Option<Over>,
 }
 
 /// One accepted value of one output at one bar time.
@@ -379,6 +416,8 @@ pub struct Scheduler {
     /// reply carries a stand-in for each; see [`Reply`]. Off for direct callers.
     stream: bool,
     views: Vec<View>,
+    /// Plugins in the order the page lists them (value-budget admission order).
+    order: Vec<String>,
 }
 
 /// Outcome of resolving the periods for a plan.
@@ -526,6 +565,9 @@ impl Coordinator {
                 let rt = self.sched.runtimes.get_mut(id).unwrap();
                 rt.fault = None;
                 rt.retry = false;
+                // Another package or parameters: its outputs are learned again at load.
+                rt.slots = 0;
+                rt.budget = None;
             }
             if !self.sched.runtimes.contains_key(id) {
                 self.sched.next_instance += 1;
@@ -534,7 +576,48 @@ impl Coordinator {
             }
             self.sched.runtimes.get_mut(id).unwrap().load_key = key.clone();
         }
+        self.sched.order = list.iter().map(|(id, _)| id.clone()).collect();
+        self.enforce_budget(&mut ev);
         ev
+    }
+
+    /// Apply the value budget to the current cache and membership (see
+    /// `PLUGIN_VALUE_BUDGET`). Emits events only when an indicator is paused or
+    /// resumed.
+    fn enforce_budget(&mut self, ev: &mut Vec<Value>) {
+        let bars = self.sched.bars.len();
+        let order: Vec<String> = self.sched.order.iter().filter(|id| self.sched.runtimes.contains_key(*id)).cloned().collect();
+        let mut page = 0usize;
+        for id in order {
+            let rt = &self.sched.runtimes[&id];
+            if rt.fault.is_some() { continue }
+            let need = rt.slots.saturating_mul(bars);
+            let was = rt.budget.is_some();
+            let (plugin_limit, page_limit) = if was { (PLUGIN_VALUE_BUDGET / 8 * 7, PAGE_VALUE_BUDGET / 8 * 7) } else { (PLUGIN_VALUE_BUDGET, PAGE_VALUE_BUDGET) };
+            let over = if need > plugin_limit { Some(Over { need, limit: PLUGIN_VALUE_BUDGET, page: false }) }
+                else if page.saturating_add(need) > page_limit { Some(Over { need: page.saturating_add(need), limit: PAGE_VALUE_BUDGET, page: true }) }
+                else { None };
+            match over {
+                Some(o) => {
+                    if !was {
+                        self.sched_retire(&id, ev);
+                        self.drop_values(&id, ev);
+                        ev.push(json!({ "ev": "log", "msg": "local plugin paused", "id": id, "code": "value_budget" }));
+                    }
+                    let rt = self.sched.runtimes.get_mut(&id).unwrap();
+                    rt.budget = Some(o);
+                    if !was { rt.status(ev, &id, "paused", "value_budget", json!({})) }
+                }
+                None => {
+                    if was {
+                        let rt = self.sched.runtimes.get_mut(&id).unwrap();
+                        rt.budget = None;
+                        rt.status(ev, &id, "starting", "", json!({}));
+                    }
+                    page = page.saturating_add(need);
+                }
+            }
+        }
     }
 
     /// Retry intent after a fault; the following membership call reloads.
@@ -616,8 +699,11 @@ impl Coordinator {
         let mut view = View::default();
         if scope_changed && !self.sched.vals.is_empty() { self.sched.vals.clear(); view.clear = true }
         self.sched.demand = Some(d);
+        // The cache may have grown or shrunk: pause or resume by the value budget.
+        let mut ev = Vec::new();
+        self.enforce_budget(&mut ev);
         let view_json = self.emit_view(view);
-        json!({ "need_full": false, "supersede": supersede, "view": view_json })
+        json!({ "need_full": false, "supersede": supersede, "view": view_json, "events": ev })
     }
 
     /// The driver's physical supersede cancelled an in-flight compute (or failed).
@@ -671,10 +757,10 @@ impl Coordinator {
     }
 
     pub fn sched_pending(&self, id: &str) -> bool {
-        self.sched.runtimes.get(id).is_some_and(|rt| rt.fault.is_none() && !self.up_to_date(rt))
+        self.sched.runtimes.get(id).is_some_and(|rt| rt.fault.is_none() && rt.budget.is_none() && !self.up_to_date(rt))
     }
     pub fn sched_idle(&self) -> bool {
-        self.sched.runtimes.values().all(|rt| rt.fault.is_some() || (rt.inflight.is_none() && self.up_to_date(rt)))
+        self.sched.runtimes.values().all(|rt| rt.fault.is_some() || rt.budget.is_some() || (rt.inflight.is_none() && self.up_to_date(rt)))
     }
 
     fn token(&mut self, id: &str, kind: Kind) -> Token {
@@ -720,7 +806,7 @@ impl Coordinator {
     fn sched_next_inner(&mut self, id: &str) -> Result<Value, CoordError> {
         let mut ev = Vec::new();
         let Some(rt) = self.sched.runtimes.get(id) else { return Ok(json!({ "act": "idle", "events": ev })) };
-        if rt.fault.is_some() || self.up_to_date(rt) { return Ok(json!({ "act": "idle", "events": ev })) }
+        if rt.fault.is_some() || rt.budget.is_some() || self.up_to_date(rt) { return Ok(json!({ "act": "idle", "events": ev })) }
         if rt.inflight.is_some() { return Ok(json!({ "act": "idle", "events": ev })) }
         let d = self.sched.demand.clone().expect("demand when not up to date");
         if !rt.loaded {
@@ -1079,6 +1165,7 @@ impl Coordinator {
         self.drop_values(id, ev);
         let Some(rt) = self.sched.runtimes.get_mut(id) else { return };
         rt.fault = Some(code.to_string());
+        rt.budget = None;
         ev.push(json!({ "ev": "log", "msg": "local plugin fault", "id": id, "code": code }));
         rt.status(ev, id, "fault", code, json!({}));
     }
@@ -1178,11 +1265,15 @@ impl Coordinator {
                         Err(_) => { self.fault(id, "bad_descriptor", &mut ev); return json!({ "more": false, "events": ev }) }
                     },
                 };
+                rt.slots = output_slots(&desc);
                 rt.loaded = true;
                 rt.hist = None;
                 rt.live_basis = None;
                 self.reset(id);
-                json!({ "more": true, "events": ev })
+                // Its outputs are known now: it may not fit the bars already cached.
+                self.enforce_budget(&mut ev);
+                let more = self.sched.runtimes.get(id).is_some_and(|rt| rt.budget.is_none());
+                json!({ "more": more, "events": ev })
             }
             Kind::History { keep_time, cont, plan, coverage, need_before, range } => {
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
@@ -1444,6 +1535,7 @@ impl Coordinator {
             "coverage": rt.coverage, "fault": rt.fault.as_ref().map(|c| json!({ "code": c })), "reinits": rt.reinits,
             "ops": { "2": rt.ops[0], "3": rt.ops[1] }, "plans": rt.plans, "lastPlan": rt.last_plan, "inflight": rt.inflight.is_some(),
             "blocked": rt.hist.as_ref().is_some_and(|h| h.blocked),
+            "budget": rt.budget.map(|o| json!({ "need": o.need, "limit": o.limit, "scope": if o.page { "page" } else { "indicator" }, "bars": self.sched.bars.len() })),
             "olderDone": rt.older_done, "olderCov": rt.older_cov.iter().map(|(k, (c, n))| (k.clone(), json!({ "coverage": c, "needBefore": n }))).collect::<serde_json::Map<_, _>>() })
     }
     /// Accepted values of `id` (tests/diagnostics): `{key: {time: value}}`.

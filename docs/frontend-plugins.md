@@ -152,6 +152,33 @@ Suspension is separate: a hidden page pauses bar computation and painting, but
 enabled indicators keep their share. Layout changes made meanwhile are applied at
 the next visible paint.
 
+### Value budget
+
+The layout budget bounds what is drawn. What is *stored* is a different quantity:
+a `readout` draws nothing and still has a value per bar, a band is one series and
+two numbers, a `segmented_lines` layer is two series and one number. The trusted
+coordinator therefore bounds stored values separately:
+
+* An indicator's size is the numbers one bar can hold across its declared outputs
+  (`dual_range`/`band` 2, `segmented_lines` one per layer, every other bar output
+  1) times the bars cached **right now**. It is known before any work is done.
+* Limits: 2,000,000 values per indicator and 3,000,000 for all running indicators
+  together. The public CVD, CVD (UTC reset) and Flow use 6 per bar between them; a
+  four-output indicator with four layers each uses 16.
+* The cache grows as you scroll back, so the budget is checked on every data
+  update, on load and whenever the running set changes, not once at import.
+* Over a limit, only that indicator is paused: its Worker is released and its
+  values are withdrawn. The row and the status badge say `not running: needs …
+  values for … cached bars`. Nothing about its installation, parameters or enabled
+  state changes, and it is not a fault.
+* The page limit admits indicators in menu order, so the same set always gives the
+  same result.
+* A paused indicator resumes by itself once it fits with an eighth to spare, for
+  example after the cache is trimmed or another indicator is disabled.
+
+The cache target of 9,600 bars is not a hard cap (bars in view, warm-up history
+and the range being loaded are kept), which is why the budget uses the real count.
+
 ### Indicator runtime failures
 
 Prices, history and the realtime feed do not depend on the indicator runtime (the
