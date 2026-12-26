@@ -127,7 +127,12 @@ pub fn call_bytes(c: &mut Coordinator, input: &[u8]) -> (u32, Vec<u8>) {
     let views = c.take_views();
     c.stream_replies(false);
     match result {
-        Ok(value) => (0, serde_json::to_vec(&sched::Reply { value: &value, views: &views }).unwrap()),
+        Ok(value) => {
+            // Sized once for the diffs: a doubling buffer would hold a large reply twice.
+            let mut out = Vec::with_capacity(256 + views.iter().map(sched::View::weight).sum::<usize>());
+            serde_json::to_writer(&mut out, &sched::Reply { value: &value, views: &views }).unwrap();
+            (0, out)
+        }
         Err(e) => (1, serde_json::to_vec(&e).unwrap()),
     }
 }
@@ -137,6 +142,8 @@ pub fn call_bytes(c: &mut Coordinator, input: &[u8]) -> (u32, Vec<u8>) {
 #[no_mangle]
 pub unsafe extern "C" fn coord_call(p: *const u8, n: usize) -> u32 {
     let input = std::slice::from_raw_parts(p, n);
+    // The previous reply is not needed any more; free it before this one is built.
+    RESULT.with(|r| *r.borrow_mut() = Vec::new());
     let (status, out) = COORD.with(|c| call_bytes(&mut c.borrow_mut(), input));
     RESULT.with(|r| *r.borrow_mut() = out);
     status

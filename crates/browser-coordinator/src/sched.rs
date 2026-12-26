@@ -49,8 +49,14 @@ const MAX_LIVE_RETRIES: u32 = 2;
 /// same set always yields the same result. A paused indicator resumes by
 /// itself once it fits again with an eighth to spare (a cache that hovers at
 /// the limit cannot make it flap).
-pub const PLUGIN_VALUE_BUDGET: usize = 2_000_000;
-pub const PAGE_VALUE_BUDGET: usize = 3_000_000;
+///
+/// The limits are sized from the coordinator's own 512 MiB. Measured with the
+/// page at its limit as single numbers (the densest storage) over 31,250
+/// cached bars, and the largest admissible result merged last in one frame:
+/// 366 MiB at the peak (the frame, its parsed form, the column, the diff and
+/// the reply exist together for a moment), 71% of the cap.
+pub const PLUGIN_VALUE_BUDGET: usize = 1_500_000;
+pub const PAGE_VALUE_BUDGET: usize = 2_500_000;
 
 /// Why an indicator is paused: it would hold `need` numbers against `limit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +298,14 @@ impl View {
         let cols: serde_json::Map<String, Value> = self.cols.iter().map(|(k, (s, d))|
             (k.clone(), json!({ "set": s.iter().map(|(t, v)| json!([t, v.to_value()])).collect::<Vec<_>>(), "del": d }))).collect();
         json!({ "clear": self.clear, "drop": self.drop, "cols": cols, "changed": self.changed, "shape": self.shape })
+    }
+}
+
+impl View {
+    /// About how many bytes the diff takes in a reply (to size its buffer once).
+    pub fn weight(&self) -> usize {
+        self.cols.iter().map(|(k, (s, d))| k.len() + 32 + s.iter().map(|(_, v)| 20 + 14 * v.slots()).sum::<usize>() + d.len() * 12).sum::<usize>()
+            + self.changed.len() * 12 + 64
     }
 }
 
@@ -1137,7 +1151,17 @@ impl Coordinator {
             }
             if !live { if let Some((_, ov)) = &col.ov { for (t, v) in ov { fin.insert(*t, v.clone()); } } }
             if !existed { view.shape = true }
-            for (t, v) in &fin { if col.v.get(t) != Some(v) { view.changed.insert(*t); view.set(&k, *t, v.clone()) } }
+            if col.v.is_empty() {
+                // First result of the column: every value is new, and the
+                // frame's map becomes the column as it is.
+                if !fin.is_empty() {
+                    view.changed.extend(fin.keys().copied());
+                    view.cols.insert(k, (fin.iter().map(|(t, v)| (*t, v.clone())).collect(), Vec::new()));
+                }
+                col.v = fin;
+                continue
+            }
+            let sets: Vec<(i64, Cell)> = fin.iter().filter(|(t, v)| col.v.get(t) != Some(v)).map(|(t, v)| (*t, v.clone())).collect();
             // Partial-range merge: cached values outside the recomputed
             // canonical range are preserved (never blanked by a bounded page),
             // so only that range is examined, not the whole column. Without a
@@ -1149,8 +1173,10 @@ impl Coordinator {
                 }
                 _ => col.v.keys().copied().filter(|t| !fin.contains_key(t)).collect(),
             };
-            for t in gone { view.changed.insert(t); view.del(&k, t); col.v.remove(&t); }
+            view.changed.extend(sets.iter().map(|(t, _)| *t).chain(gone.iter().copied()));
+            for t in &gone { col.v.remove(t); }
             col.v.extend(fin);
+            if !sets.is_empty() || !gone.is_empty() { view.cols.insert(k, (sets, gone)); }
         }
         if !live {
             let gone: Vec<String> = self.sched.vals.keys().filter(|k| k.starts_with(&pre) && k.ends_with(&suf) && !seen.contains(*k)).cloned().collect();
@@ -1247,7 +1273,8 @@ impl Coordinator {
             if i > 0 { bt(&self.sched.bars[i - 1]) } else { sf - 1 }
         });
         let rt = self.sched.runtimes.get_mut(id).unwrap();
-        let out = output.cloned().unwrap_or(Value::Null);
+        // Borrowed, never copied: a History frame can hold millions of numbers.
+        let out = output.unwrap_or(&Value::Null);
         match tok.kind {
             Kind::Load => {
                 let desc = descriptor.cloned().unwrap_or(Value::Null);
@@ -1301,7 +1328,7 @@ impl Coordinator {
                 rt.prune_older(&d);
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("tail", &plan);
-                let view = self.merge(id, &tok.mode, false, &out, stale_from, range, d.history_revision);
+                let view = self.merge(id, &tok.mode, false, out, stale_from, range, d.history_revision);
                 let view_json = self.emit_view(view);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "history", "coverage": c, "need_before": nb,
                     "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view_json }));
@@ -1329,7 +1356,7 @@ impl Coordinator {
                 }
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("older", &plan);
-                let view = self.merge(id, &tok.mode, false, &out, stale_from, range, d.history_revision);
+                let view = self.merge(id, &tok.mode, false, out, stale_from, range, d.history_revision);
                 let view_json = self.emit_view(view);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "history", "older": true, "coverage": c, "need_before": nb,
                     "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view_json }));
@@ -1365,7 +1392,7 @@ impl Coordinator {
                         if let Some((_, ov)) = &mut col.ov { let _ = ov.split_off(&sf); }
                     }
                 }
-                let view = self.merge(id, &tok.mode, true, &out, stale_from, (None, None), d.history_revision);
+                let view = self.merge(id, &tok.mode, true, out, stale_from, (None, None), d.history_revision);
                 let view_json = self.emit_view(view);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "live", "op": op, "touched": touched, "stale_from": stale_from, "view": view_json }));
                 let rt = rt_mut(self, id);

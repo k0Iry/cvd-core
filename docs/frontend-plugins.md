@@ -162,11 +162,14 @@ coordinator therefore bounds stored values separately:
 * An indicator's size is the numbers one bar can hold across its declared outputs
   (`dual_range`/`band` 2, `segmented_lines` one per layer, every other bar output
   1) times the bars cached **right now**. It is known before any work is done.
-* Limits: 2,000,000 values per indicator and 3,000,000 for all running indicators
+* Limits: 1,500,000 values per indicator and 2,500,000 for all running indicators
   together. The public CVD, CVD (UTC reset) and Flow use 6 per bar between them; a
   four-output indicator with four layers each uses 16.
 * The cache grows as you scroll back, so the budget is checked on every data
   update, on load and whenever the running set changes, not once at import.
+* The limits come from the coordinator's own memory cap (512 MiB). With the page
+  at its limit, 31,250 bars cached and the largest admissible result arriving in
+  one frame, the coordinator peaks at 366 MiB.
 * Over a limit, only that indicator is paused: its Worker is released and its
   values are withdrawn. The row and the status badge say `not running: needs …
   values for … cached bars`. Nothing about its installation, parameters or enabled

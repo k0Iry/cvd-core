@@ -58,7 +58,7 @@ fn load(c: &mut Coordinator, id: &str, slots: usize) -> Value {
 #[test]
 fn an_indicator_is_paused_exactly_when_outputs_times_bars_exceeds_its_limit() {
     let slots = 2000;
-    let at_limit = PLUGIN_VALUE_BUDGET / slots;                 // 1000 bars: exactly the limit
+    let at_limit = PLUGIN_VALUE_BUDGET / slots;                 // 750 bars: exactly the limit
     let mut c = Coordinator::new();
     plugins(&mut c, &["a"]);
     assert!(statuses(&demand(&mut c, 1, at_limit)).is_empty());
@@ -96,7 +96,7 @@ fn an_indicator_too_large_for_the_cache_is_paused_when_its_outputs_become_known(
     let mut c = Coordinator::new();
     plugins(&mut c, &["a", "b"]);
     demand(&mut c, 1, 1200);
-    // `a` declares 2000 numbers per bar: 2.4M for the 1200 bars already cached.
+    // `a` declares 2000 numbers per bar: 2.4M for the 1200 bars already cached (limit 1.5M).
     let r = load(&mut c, "a", 2000);
     assert_eq!(r["more"], false);
     assert_eq!(statuses(&r), vec![("a".into(), "paused".into(), "value_budget".into())]);
@@ -113,7 +113,7 @@ fn an_indicator_too_large_for_the_cache_is_paused_when_its_outputs_become_known(
 
 #[test]
 fn the_page_limit_admits_indicators_in_listed_order() {
-    let slots = 1600;                                           // 1.6M each at 1000 bars: fine alone, 3.2M together
+    let slots = 1300;                                           // 1.3M each at 1000 bars: fine alone, 2.6M together
     assert!(slots * 1000 <= PLUGIN_VALUE_BUDGET && 2 * slots * 1000 > PAGE_VALUE_BUDGET);
     for (order, kept, paused) in [(["a", "b"], "a", "b"), (["b", "a"], "b", "a")] {
         let mut c = Coordinator::new();
