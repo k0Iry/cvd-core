@@ -152,6 +152,29 @@ Suspension is separate: a hidden page pauses bar computation and painting, but
 enabled indicators keep their share. Layout changes made meanwhile are applied at
 the next visible paint.
 
+### Indicator runtime failures
+
+Prices, history and the realtime feed do not depend on the indicator runtime (the
+trusted coordinator on the main thread). If it fails with a WebAssembly trap or an
+unreadable reply:
+
+* Every indicator value is withdrawn at once; nothing computed before the failure
+  stays on screen as current. The order-book panel withdraws its levels and says
+  the runtime is not running.
+* The status badge shows **Indicators restarting…**. The connection status is
+  unchanged: this is not a reconnect, and no history is requested again.
+* The runtime is restarted once and the enabled indicators recompute from the bars
+  already cached.
+* A second failure within two minutes is not retried. The badge becomes
+  **Indicators stopped · Retry**; clicking it (or Enter/Space) starts the runtime
+  again. Until then the page is price-only.
+* Installed indicators, their parameters and which ones are enabled are never
+  changed by a runtime failure, and no indicator is marked faulty for it: the
+  indicator that happened to be running is not necessarily the cause.
+
+An indicator's own failures (trap, timeout, invalid output, over a budget) are
+separate and still stop only that indicator.
+
 ### Price scale
 
 The **↕** button beside the **Price** label sets how far price overlays may extend

@@ -1018,6 +1018,9 @@ let localDb = null
 let localHost = null
 let localCoord = null
 let localCompute = null
+// Indicator runtime (coordinator) health: ok | recovering | stopped. Never a
+// market-data state: prices, history and the realtime feed do not depend on it.
+let localRuntime = { state: "ok", failures: 0, reason: null }
 const localRecords = new Map()     // id -> persisted record
 let importNotice = { kind: "", text: "", seq: 0, op: null }
 // Registry operations (import / uninstall / params) are serialized: each runs
@@ -1315,6 +1318,26 @@ function onLocalView(id, view) {
     if (id != null) refreshPluginOutputs(new Set([id]), true)
 }
 
+// The indicator runtime failed or came back. While it is not `ok` every value
+// has been withdrawn (the driver sent a clearing view first), so nothing
+// computed before the failure is drawn or read out as current.
+function onLocalRuntime(health) {
+    localRuntime = health
+    if (health.state !== "ok") {
+        localCoverage.clear()
+        refreshPluginOutputs(new Set(registry.plugins.map(p => p.id)), true)
+    }
+    if (typeof document !== "undefined" && document.body) document.body.dataset.localRuntime = health.state
+    renderPluginState()
+    renderIndicatorMenu()
+}
+// A fresh runtime knows the plugins again (replayed by the driver) but no bars
+// and no order book: publish the current demand in full and re-register the panel.
+function onLocalRecovered() {
+    bookPanel?.restart()
+    if (page.bars.length) publishLocalDemand()
+}
+
 function onLocalStatus(id, st) {
     if (st.state === "fault") { localCoverage.delete(id); refreshPluginOutputs(new Set([id]), true) }
     else { renderPluginState(); renderIndicatorMenu() }
@@ -1431,7 +1454,7 @@ async function initLocalPlugins(configured = null) {
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
-        compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
+        compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, onRuntime: onLocalRuntime, onRecovered: onLocalRecovered, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
     } catch (error) {
         console.warn("local plugin host unavailable", error)
         localUnavailable = "local plugin host unavailable (unsupported or failed to load)"
@@ -1582,8 +1605,13 @@ async function setLocalParamsNow(id, values) {
     setImportNotice("ok", `${record.name}: parameters saved`)
 }
 
+const RUNTIME_NOTES = {
+    recovering: "Indicator runtime restarting after a failure; price data is not affected",
+    stopped: "Indicator runtime stopped after repeated failures; price data is not affected. Disable indicators you do not need, then click here to retry",
+}
 function pluginStateSummary() {
     const notes = []
+    if (RUNTIME_NOTES[localRuntime.state]) notes.push(RUNTIME_NOTES[localRuntime.state])
     if (indicatorsUnavailable) notes.push(`Indicators unavailable: ${indicatorsUnavailable}`)
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
     for (const [id, reason] of heldBars) if (localRecords.get(id)?.enabled) notes.push(`${localRecords.get(id).name ?? id} not running: ${reason}`)
@@ -1598,10 +1626,23 @@ function renderPluginState() {
     if (!pluginStateEl) return
     const notes = pluginStateSummary()
     const loading = localStarting && !notes.length
-    setText(pluginStateEl, "textContent", loading ? "Indicators loading…" : notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
+    const stopped = localRuntime.state === "stopped"
+    setText(pluginStateEl, "textContent", loading ? "Indicators loading…" : stopped ? "Indicators stopped · Retry"
+        : localRuntime.state === "recovering" ? "Indicators restarting…" : notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
     setText(pluginStateEl, "title", loading ? "Loading the indicator runtime and saved indicators; price data does not wait for them." : notes.join("\n"))
     setText(pluginStateEl.dataset, "state", notes.length ? "attention" : "quiet")
+    // Only a stopped runtime is actionable: the badge becomes its retry button.
+    setText(pluginStateEl.dataset, "action", stopped ? "recover" : "")
+    pluginStateEl.setAttribute?.("role", stopped ? "button" : "status")
+    pluginStateEl.tabIndex = stopped ? 0 : -1
 }
+function recoverLocalRuntime(event) {
+    if (localRuntime.state !== "stopped" || (event.type === "keydown" && event.key !== "Enter" && event.key !== " ")) return
+    event.preventDefault?.()
+    localCompute?.recover()
+}
+pluginStateEl?.addEventListener?.("click", recoverLocalRuntime)
+pluginStateEl?.addEventListener?.("keydown", recoverLocalRuntime)
 
 // Toolbar indicator multiselect: one trigger + popup of checkbox rows (one per
 // imported local plugin), reconciled in place across rerenders.
@@ -1629,7 +1670,8 @@ function renderIndicatorMenu() {
             const fault = pluginFault(plugin)
             const held = record.enabled ? heldBars.get(record.id) : undefined
             const state = localCompute?.runtime(plugin.id)?.state
-            const live = held ? ` · not running: ${held}` : record.enabled && !fault && state === "starting" ? " · starting" : ""
+            const live = held ? ` · not running: ${held}` : record.enabled && localRuntime.state !== "ok" ? ` · runtime ${localRuntime.state}`
+                : record.enabled && !fault && state === "starting" ? " · starting" : ""
             const dt = fault ? pluginDiagText(plugin) : ""
             return { id: plugin.id, name: plugin.label, meta: fault ? `${plugin.version} · ${faultText(fault)}` : `${plugin.version}${live}`,
                 title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}${held ? `${live}. File and settings are kept.` : ""}`,

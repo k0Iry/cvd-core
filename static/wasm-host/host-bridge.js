@@ -310,25 +310,57 @@ const withWireBars = (o, ...keys) => {
     return out
 }
 
+// The coordinator is one failure domain of its own. A trap (out of memory,
+// `unreachable`, a bad memory access) or an unreadable reply means this instance
+// can no longer be trusted: it is dropped at once and never called again. Callers
+// then get `coordinator_down`, never the raw trap, so indicator trouble cannot be
+// mistaken for a network or history error. `restart()` starts a new, empty
+// instance; whoever drives the coordinator replays its plugins and demand.
+export const COORDINATOR_DOWN = "coordinator_down"
+export const isCoordinatorDown = error => error?.code === COORDINATOR_DOWN
+const coordinatorDown = cause => Object.assign(new Error("indicator runtime is not running"), { code: COORDINATOR_DOWN, cause })
+
 export async function createCoordinator(bytes) {
-    const { instance } = await WebAssembly.instantiate(bytes, {})
-    const x = instance.exports
+    // The compiled module is kept: a restart instantiates it again, with new memory.
+    const first = await WebAssembly.instantiate(bytes, {})
+    const start = async () => { const r = await WebAssembly.instantiate(first.module ?? bytes, {}); return (r.instance ?? r).exports }
+    let x = first.instance.exports
+    let generation = 1            // bumped by every restart: fences replies and tokens of older instances
+    let restarting = null
+    const downListeners = new Set()
     const enc = new TextEncoder(), dec = new TextDecoder()
     // Boundary accounting (calls, JS->Rust and Rust->JS bytes) for measurement.
     const stats = { calls: 0, bytesIn: 0, bytesOut: 0 }
     // `raw` (a Worker's JSON output frame) is appended after one newline and
     // parsed once in Rust: never re-encoded as a string inside the command.
     function call(cmd, raw = null) {
-        const input = enc.encode(raw == null ? JSON.stringify(cmd) : `${JSON.stringify(cmd)}\n${raw}`)
-        const p = x.coord_alloc(input.length)
-        new Uint8Array(x.memory.buffer, p, input.length).set(input)
-        const status = x.coord_call(p, input.length)
-        x.coord_free(p, input.length)
-        const len = x.coord_result_len()
-        stats.calls++; stats.bytesIn += input.length; stats.bytesOut += len
-        const out = JSON.parse(dec.decode(new Uint8Array(x.memory.buffer, x.coord_result_ptr(), len)))
+        if (!x) throw coordinatorDown()
+        let status, out
+        try {
+            const input = enc.encode(raw == null ? JSON.stringify(cmd) : `${JSON.stringify(cmd)}\n${raw}`)
+            const p = x.coord_alloc(input.length)
+            new Uint8Array(x.memory.buffer, p, input.length).set(input)
+            status = x.coord_call(p, input.length)
+            x.coord_free(p, input.length)
+            const len = x.coord_result_len()
+            stats.calls++; stats.bytesIn += input.length; stats.bytesOut += len
+            out = JSON.parse(dec.decode(new Uint8Array(x.memory.buffer, x.coord_result_ptr(), len)))
+        } catch (error) {
+            x = null
+            for (const listener of [...downListeners]) { try { listener(error) } catch (_) {} }
+            throw coordinatorDown(error)
+        }
         if (status !== 0) throw Object.assign(new Error(out.message || out.code), { code: out.code })
         return out
+    }
+    // Idempotent while running; concurrent callers share one start.
+    function restart() {
+        if (x) return Promise.resolve(generation)
+        restarting ??= (async () => {
+            try { x = await start(); generation += 1; return generation }
+            finally { restarting = null }
+        })()
+        return restarting
     }
     return {
         // Rust-owned scheduling/result authority (crates/browser-coordinator/src/sched.rs).
@@ -355,6 +387,11 @@ export async function createCoordinator(bytes) {
         // Descriptor/params approval (SDK Descriptor::validate + resolve_params)
         // at restore/import/replace (lenient) and form edit (strict) boundaries.
         approve: (descriptor, params, strict = false) => call({ cmd: "approve", descriptor, params: params ?? null, strict: !!strict }),
+        // Failure domain (see above).
+        down: () => !x,
+        generation: () => generation,
+        restart,
+        onDown: listener => { downListeners.add(listener); return () => downListeners.delete(listener) },
     }
 }
 
@@ -373,15 +410,40 @@ export async function createCoordinator(bytes) {
 // to the app callbacks. Each plugin has its own loop, bounded per slice with
 // a scheduled continuation. A throwing app callback is a presentation
 // failure (NOT a WASM trap): the coordinator faults that plugin truthfully.
+//
+// Coordinator failure (`coordinator_down`) is contained here. No method of the
+// returned driver throws it: each answers as "no indicators right now", so the
+// price chart, history and realtime paths of the app carry on. The driver stops
+// every Worker of the lost instance, withdraws all values (a stale indicator is
+// worse than none), then restarts the coordinator and replays plugins and demand.
+// A failure that comes back within RECOVERY.windowMs is not retried again: the
+// page stays price-only until `recover()` (a person asked). An unknown runtime
+// failure is never blamed on whichever plugin happened to be running, and the
+// installed set, parameters and enabled choices are left exactly as they were.
 
 const SLICE = 8
 
 // Period lookup retry backoff (per key): an unavailable lookup is answered
 // locally (no network) until the cooldown passes, even if demands arrive fast.
 const PERIOD_BACKOFF_MS = [1000, 2000, 5000, 15000, 30000]
+// Automatic restarts allowed per window before the runtime stays stopped.
+const RECOVERY = Object.freeze({ delayMs: 250, windowMs: 120000, maxAuto: 1 })
 
-export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid, onView, fetchPeriod = null, log = () => {}, schedule = f => setTimeout(f, 0), now = () => Date.now() }) {
+export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid, onView, onRuntime = null, onRecovered = null, fetchPeriod = null, log = () => {}, schedule = f => setTimeout(f, 0), now = () => Date.now(),
+    recovery = RECOVERY, later = (f, ms) => setTimeout(f, ms) }) {
     const io = new Map()          // id -> { bytes, params, loadKey, digest } (Worker inputs + diag identity)
+    // Coordinator failure domain. `health.state`: ok | recovering | stopped.
+    const down = () => coord.down?.() === true
+    const generation = () => coord.generation?.() ?? 0
+    // A coordinator call that may find it down (or bring it down): `fallback` then.
+    const safe = (f, fallback) => { if (down()) return fallback; try { return f() } catch (error) { if (isCoordinatorDown(error)) return fallback; throw error } }
+    let health = { state: "ok", failures: 0, reason: null }
+    const failedAt = []           // times of recent failures (within recovery.windowMs)
+    const instances = new Set()   // Worker instances issued by the current coordinator
+    function setHealth(state, reason = health.reason) {
+        health = { state, failures: failedAt.length, reason }
+        try { onRuntime?.({ ...health }) } catch (error) { log("indicator runtime callback failed", null, error) }
+    }
     // Per-plugin fault diagnostic (shared faultDiag). Bound ONLY when the
     // coordinator admits a fault from that very completion (its status event
     // with the same code); dropped on any other status (recovery/reload),
@@ -472,9 +534,58 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
     }
     const code = error => String(error?.code ?? "trap")
 
+    // The coordinator instance is gone (it reported this from inside a call).
+    // Runs synchronously, before that call returns to its caller.
+    function coordinatorLost(error) {
+        log("indicator runtime failed", null, String(error?.message ?? error))
+        sent = null
+        abortPeriods()
+        diags.clear()
+        for (const inst of instances) { try { host.disable(inst) } catch (_) {} }
+        instances.clear()
+        const t = now()
+        failedAt.push(t)
+        while (failedAt.length && t - failedAt[0] > recovery.windowMs) failedAt.shift()
+        const reason = String(error?.name ?? "runtime failure")
+        // Nothing computed by the lost instance may stay on screen as current.
+        try { onView?.(null, { clear: true }) } catch (e) { log("local plugin presentation error", null, e) }
+        if (failedAt.length > recovery.maxAuto) { setHealth("stopped", reason); return }
+        setHealth("recovering", reason)
+        later(() => restart(), recovery.delayMs)
+    }
+    coord.onDown?.(coordinatorLost)
+
+    // Start a fresh coordinator and replay what the app last asked for.
+    let restarting = false
+    async function restart() {
+        if (restarting || health.state === "ok") return
+        restarting = true
+        try {
+            await coord.restart()
+            // Recent failures stay counted for recovery.windowMs: a repeat stops the runtime.
+            setHealth("ok", null)
+            const f = safe(() => emit(coord.plugins([...io].map(([id, p]) => ({ id, load_key: p.loadKey }))).events), null)
+            if (f) presentationFailed(f)
+            if (!down()) { try { onRecovered?.() } catch (error) { log("indicator runtime callback failed", null, error) } }
+            kickAll()
+        } catch (error) {
+            if (!isCoordinatorDown(error)) { log("indicator runtime restart failed", null, error); failedAt.push(now()); setHealth("stopped", String(error?.name ?? "restart failed")) }
+        } finally { restarting = false }
+    }
+    // A person asked for another try: the automatic limit starts over.
+    function recover() {
+        if (health.state === "ok" || restarting) return
+        failedAt.length = 0
+        setHealth("recovering")
+        return restart()
+    }
+
     async function run(id) {
-        if (running.has(id)) return
+        if (running.has(id) || down()) return
         running.add(id)
+        // Completions of an older coordinator instance are never reported to a newer one.
+        const gen = generation()
+        const current = () => generation() === gen && !down()
         try {
             for (let i = 0; i < SLICE && io.has(id) && !suspended; i++) {
                 const a = coord.next(id)
@@ -486,6 +597,7 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
                 if (a.act === "period") {
                     // Exact scoped canonical bar at period start - 1 (Rust validates).
                     const page = fetchPeriod ? await periodLookup(a) : { unavailable: "no_fetch" }
+                    if (!current()) break
                     r = coord.periodDone(id, a.token, page)
                     const fp = emit(r.events)
                     if (fp) { presentationFailed(fp); break }
@@ -493,14 +605,18 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
                     continue
                 }
                 busy.set(id, a.inst)
+                instances.add(a.inst)
                 let cand = null
                 if (a.act === "load") {
                     const p = io.get(id)
-                    try { const { descriptor } = await host.load(a.inst, p.bytes, JSON.stringify(p.params ?? {})); r = coord.done(id, a.token, null, descriptor) }
-                    catch (error) { r = coord.done(id, a.token, code(error)); cand = { id, code: code(error), diag: error?.diag } }
+                    let descriptor = null, failure = null
+                    try { ({ descriptor } = await host.load(a.inst, p.bytes, JSON.stringify(p.params ?? {}))) } catch (error) { failure = code(error); cand = { id, code: failure, diag: error?.diag } }
+                    if (!current()) break
+                    r = failure ? coord.done(id, a.token, failure) : coord.done(id, a.token, null, descriptor)
                 } else {
                     let raw = null, failure = null
                     try { raw = await host.compute(a.inst, a.scope_key, a.revision, a.op, a.body) } catch (error) { failure = code(error); cand = { id, code: failure, diag: error?.diag } }
+                    if (!current()) break
                     r = failure ? coord.done(id, a.token, failure) : coord.doneOutput(id, a.token, raw)
                 }
                 busy.delete(id)
@@ -508,11 +624,11 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
                 if (fr) { presentationFailed(fr); break }
                 if (!r.more) break
             }
-        } catch (error) { log("local plugin driver error", id, error) }
+        } catch (error) { if (!isCoordinatorDown(error)) log("local plugin driver error", id, error) }
         finally { running.delete(id); busy.delete(id) }
-        if (!suspended && io.has(id) && coord.pending(id)) schedule(() => run(id))
+        if (!suspended && io.has(id) && safe(() => coord.pending(id), false)) schedule(() => run(id))
     }
-    function kickAll() { if (!suspended) for (const id of io.keys()) run(id) }
+    function kickAll() { if (!suspended && !down()) for (const id of io.keys()) run(id) }
 
     function suspend() {
         if (suspended) return
@@ -537,7 +653,8 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
             if (!prev || prev.loadKey !== p.loadKey || prev.digest !== digest) diags.delete(p.id)
             io.set(p.id, { bytes: p.bytes, params: p.params, loadKey: p.loadKey, digest })
         }
-        const f = emit(coord.plugins(list.map(p => ({ id: p.id, load_key: p.loadKey }))).events)
+        // While the runtime is down the set is only remembered; restart replays it.
+        const f = safe(() => emit(coord.plugins(list.map(p => ({ id: p.id, load_key: p.loadKey }))).events), null)
         if (f) presentationFailed(f)
         kickAll()
     }
@@ -563,6 +680,10 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
         // plugin's driver is not held behind it (same-basis ticks keep it).
         abortPeriods(periodBasis(next.scopeKey, next.historyRevision))
         sent = null   // uncertain until a demand is accepted: a throw below forces full next time
+        if (down()) return   // replayed in full by the app once the runtime is back
+        try { publishDemand(next, base, prior, bars) } catch (error) { if (!isCoordinatorDown(error)) throw error }
+    }
+    function publishDemand(next, base, prior, bars) {
         let r = null
         if (next.stablePrefix === true && prior && prior.scopeKey === next.scopeKey &&
             prior.historyRevision === next.historyRevision && bars.length >= prior.len) {
@@ -579,22 +700,27 @@ export function createLocalCompute({ host, coord, onResult, onStatus, onInvalid,
         kickAll()
     }
 
+    const inspect = id => safe(() => coord.inspect(id), null)
     return {
         setPlugins, setDemand, suspend, resume,
         suspended: () => suspended,
-        clearFault: id => { diags.delete(id); return coord.clearFault(id) },
+        // Coordinator failure domain: `{ state: ok | recovering | stopped, failures, reason }`.
+        health: () => ({ ...health }),
+        recover,
+        clearFault: id => { diags.delete(id); return safe(() => coord.clearFault(id), undefined) },
         // Diagnostic of the CURRENT fault only (same code), else null.
-        diag: id => { const g = currentDiag(diags.get(id), coord.inspect(id)?.fault?.code); if (!g) diags.delete(id); return g },
+        diag: id => { const g = currentDiag(diags.get(id), inspect(id)?.fault?.code); if (!g) diags.delete(id); return g },
         // Synchronous invalidation before a canonical bar changes: returns the
         // view diff the caller must apply before any stale write/readout.
-        invalidate: times => coord.invalidate(times),
-        dropValues: id => coord.dropValues(id).view,
+        // With the runtime down every value is already withdrawn: nothing to do.
+        invalidate: times => safe(() => coord.invalidate(times), null),
+        dropValues: id => safe(() => coord.dropValues(id).view, null),
         stats: () => coord.stats(),
-        runtime: id => { const r = coord.inspect(id); if (!r) return undefined; r.olderCov = new Map(Object.entries(r.olderCov ?? {})); return r },
-        fault: id => coord.inspect(id)?.fault ?? null,
-        running: () => coord.running(),
-        idle: () => running.size === 0 && coord.idle(),
-        ops: id => ({ ...(coord.inspect(id)?.ops ?? { 2: 0, 3: 0 }) }),
+        runtime: id => { const r = inspect(id); if (!r) return undefined; r.olderCov = new Map(Object.entries(r.olderCov ?? {})); return r },
+        fault: id => inspect(id)?.fault ?? null,
+        running: () => safe(() => coord.running(), []),
+        idle: () => running.size === 0 && (health.state !== "ok" || safe(() => coord.idle(), true)),
+        ops: id => ({ ...(inspect(id)?.ops ?? { 2: 0, 3: 0 }) }),
     }
 }
 
@@ -707,6 +833,7 @@ const IMPORT_MESSAGES = {
     bad_signature: "not a cvd-wasm v1 plugin (bad export signature)", unexpected_export: "module exports unexpected symbols",
     abi_mismatch: "incompatible plugin ABI version", bad_descriptor: "invalid plugin descriptor", deadline: "plugin timed out",
     trap: "plugin crashed", plugin_error: "plugin rejected its parameters", invalid_descriptor: "descriptor not displayable",
+    coordinator_down: "indicator runtime is restarting; try again in a moment",
     storage: "browser storage unavailable", replace_params: "new version rejects your current parameters; previous version kept", invalid_params: "invalid parameter value",
 }
 // Closed host reasons (browser-host `descriptor_reason`) with fixed texts; an
