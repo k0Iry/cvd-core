@@ -6,13 +6,135 @@ use cvd_indicator_sdk::abi::{
     OP_BOOK, OP_BOOK_UPDATE, OP_HISTORY, OP_LIVE_INIT, OP_LIVE_UPDATE, STATUS_ERROR, STATUS_OK,
 };
 use cvd_indicator_sdk::author::{check_bars, LIVE_REPLACE_SLACK};
-use cvd_indicator_sdk::book::{check_book_meta, decode_full_book, BookDelta, BookSnapshot, PriceLevels};
+use cvd_indicator_sdk::book::{
+    check_book_meta, decode_full_book, BookDelta, BookSnapshot, PriceLevels, MAX_PRICE_LEVEL_ROWS,
+};
 use cvd_indicator_sdk::wasm::{
     MAX_DESCRIPTOR_BYTES, MAX_INPUT_BYTES, MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, WASM_ABI_VERSION,
 };
 use cvd_indicator_sdk::{
-    check_periods, codes, Descriptor, HistoryRequest, LiveInit, LiveOp, LiveUpdate, Output, PluginError,
+    check_periods, codes, Descriptor, HistoryRequest, LiveInit, LiveOp, LiveUpdate, Output, OutputKind, PluginError,
 };
+
+// ---- how much a result may hold, checked before it is built ----------------
+//
+// A result may be up to `MAX_OUTPUT_BYTES` (32 MiB) of JSON, and parsing it
+// builds it: sixteen million `0,` become a vector of sixteen million numbers
+// before any check can say that six were asked for. The request fixes how many
+// values a valid result holds, so the document is first walked without building
+// anything, and refused once it holds more.
+
+/// Array elements and object entries a valid result for `bars` bars can hold:
+/// the time axis and every declared output's columns, plus the fixed structure
+/// around them.
+pub fn output_budget(desc: &Descriptor, bars: usize) -> usize {
+    let columns: usize = desc
+        .outputs
+        .iter()
+        .map(|output| match output.kind {
+            OutputKind::DualRange | OutputKind::Band { .. } => 2,
+            OutputKind::SegmentedLines { layers, .. } => layers as usize,
+            OutputKind::PriceLevels => 0,
+            _ => 1,
+        })
+        .sum();
+    // An array is charged one more than its elements, and a `layers` array
+    // holds one entry per column: two more than the bars per column covers
+    // both. The rest is the objects around them (a few entries per output).
+    (bars + 2).saturating_mul(1 + columns).saturating_add(16 + 8 * desc.outputs.len())
+}
+
+/// The same for a price-level result: at most `MAX_PRICE_LEVEL_ROWS` rows of a
+/// few fields each.
+pub fn book_output_budget() -> usize {
+    16 + MAX_PRICE_LEVEL_ROWS * 8
+}
+
+/// Walks a JSON document without building it and counts array elements and
+/// object entries against a budget.
+struct Counted<'a> {
+    left: &'a std::cell::Cell<usize>,
+    exceeded: &'a std::cell::Cell<bool>,
+}
+
+impl Counted<'_> {
+    fn take<E: serde::de::Error>(&self) -> Result<(), E> {
+        match self.left.get().checked_sub(1) {
+            Some(left) => {
+                self.left.set(left);
+                Ok(())
+            }
+            None => {
+                self.exceeded.set(true);
+                Err(E::custom("more values than the request allows"))
+            }
+        }
+    }
+    fn again(&self) -> Counted<'_> {
+        Counted { left: self.left, exceeded: self.exceeded }
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for Counted<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Counted<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        loop {
+            self.take()?;
+            if seq.next_element_seed(self.again())?.is_none() {
+                return Ok(());
+            }
+        }
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+            self.take()?;
+            map.next_value_seed(self.again())?;
+        }
+        Ok(())
+    }
+}
+
+/// `false` only when the document holds more than `budget` allows. A document
+/// that is not JSON at all is left to the parser proper, which says so.
+pub fn within_budget(bytes: &[u8], budget: usize) -> bool {
+    use serde::de::DeserializeSeed;
+    let (left, exceeded) = (std::cell::Cell::new(budget), std::cell::Cell::new(false));
+    let mut document = serde_json::Deserializer::from_slice(bytes);
+    let _ = Counted { left: &left, exceeded: &exceeded }.deserialize(&mut document);
+    !exceeded.get()
+}
+
+fn too_large() -> HostError {
+    HostError::new("invalid_output", "output holds more values than the request allows")
+}
 
 /// Host mirror of the SDK live window (author.rs `LiveState`): same cap
 /// `context + 1 + LIVE_REPLACE_SLACK`, fixed revision, exact seq, replace
@@ -323,6 +445,9 @@ impl PluginSession {
         if let Some(book) = book {
             return match status {
                 STATUS_OK => {
+                    if !within_budget(bytes, book_output_budget()) {
+                        return Err(self.fail(too_large()));
+                    }
                     let out: PriceLevels = match serde_json::from_slice(bytes) {
                         Ok(o) => o,
                         Err(_) => return Err(self.fail(HostError::new("invalid_output", "output is not valid JSON"))),
@@ -343,6 +468,10 @@ impl PluginSession {
         }
         match status {
             STATUS_OK => {
+                let budget = output_budget(self.desc.as_ref().expect("described"), expected.len());
+                if !within_budget(bytes, budget) {
+                    return Err(self.fail(too_large()));
+                }
                 let out: Output = match serde_json::from_slice(bytes) {
                     Ok(o) => o,
                     Err(_) => return Err(self.fail(HostError::new("invalid_output", "output is not valid JSON"))),
