@@ -115,7 +115,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "$UNAME"
           test "$(docker info -f '{{.Architecture}}')" = "$UNAME"
-          docker build --platform "linux/$ARCH" --tag cvd-core:ci \
+          docker build --platform "linux/$ARCH" --tag cvd-core:ci --build-arg "CVD_GIT_COMMIT=${GITHUB_SHA}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" .
           test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' cvd-core:ci)" = "linux/$ARCH"
@@ -146,6 +146,9 @@ jobs:
           curl -fsS -o "$RUNNER_TEMP/cvd-root.html" http://127.0.0.1:18080/
           grep -qi "<html" "$RUNNER_TEMP/cvd-root.html"
           curl -fsS http://127.0.0.1:18080/meta | python3 -c 'import json,sys; m=json.load(sys.stdin); assert "indicators" not in m and m["instruments"]'
+          # The running server says which commit it is: the one this image was built from.
+          curl -fsS http://127.0.0.1:18080/meta | SHA="$GITHUB_SHA" python3 -c 'import json,os,sys; m=json.load(sys.stdin); assert m["commit"] == os.environ["SHA"] and m["version"], (m.get("version"), m.get("commit"))'
+          grep -q "commit=${GITHUB_SHA}" "$RUNNER_TEMP/cvd-smoke.log"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/indicators)" = 404
           curl -fsS 'http://127.0.0.1:18080/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1&limit=5' | python3 -c 'import json,sys; h=json.load(sys.stdin); assert "indicators" not in h and isinstance(h["invalid_times"], list)'
           # The image's own HEALTHCHECK command: a broken probe would report a healthy container as unhealthy.
