@@ -133,7 +133,8 @@ the Indicators button was used; reopening it shows the draft.
   pane. Series cost = 2 per `segmented_lines` layer, 2 per price-pane `dual_range`,
   0 for `readout_only` and `readout`, else 1 (`styled_line`, `band`, `marker`).
 * 64 series fit one `segmented_lines` output of 32 layers, the SDK maximum. The limit
-  is structural: it does not bound paint latency, browser memory or CPU.
+  is structural: it does not bound paint latency, browser memory or CPU. What the
+  page stores is bounded separately, by the [value budget](#value-budget).
 
 The budget applies at different moments:
 
