@@ -70,6 +70,12 @@ The SDK enables `serde_json/float_roundtrip` for bit-exact finite `f64` values.
   per indicator, 5 panes and 64 series for all enabled ones. One over a limit by itself
   cannot be imported; otherwise the page budget applies on enabling. Use `pane_group`
   to share a pane.
+* A running indicator is paused (not faulted) while its declared outputs times the
+  bars cached in the page exceed the
+  [value budget](frontend-plugins.md#value-budget): 1,500,000 values per indicator,
+  2,500,000 per page. It resumes by itself. An output costs 1 per bar, a
+  `dual_range` or `band` 2, a `segmented_lines` one per layer; `readout` and
+  `readout_only` outputs count too.
 
 ### Chart vocabulary
 

@@ -101,13 +101,14 @@ pub extern "C" fn coord_alloc(n: usize) -> *mut u8 {
 /// # Safety: `p`/`n` must come from `coord_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn coord_free(p: *mut u8, n: usize) { drop(Vec::from_raw_parts(p, 0, n.max(1))) }
-/// # Safety: `p..p+n` must be a live region written by the caller.
-#[no_mangle]
-pub unsafe extern "C" fn coord_call(p: *const u8, n: usize) -> u32 {
-    let input = std::slice::from_raw_parts(p, n);
-    // `done` may append the Worker's raw output frame after one '\n'
-    // (JSON.stringify never emits a raw newline): parsed exactly once here,
-    // never re-encoded inside the command. Unparseable output = invalid_output.
+/// One command as it crosses the WASM boundary: `(status, reply bytes)`.
+/// `done` may append the Worker's raw output frame after one '\n'
+/// (JSON.stringify never emits a raw newline): parsed exactly once here,
+/// never re-encoded inside the command. Unparseable output = invalid_output.
+///
+/// Diffs are streamed: the scheduler parks each one and the reply is written
+/// with them in place (`sched::Reply`), so a large diff is never a JSON tree.
+pub fn call_bytes(c: &mut Coordinator, input: &[u8]) -> (u32, Vec<u8>) {
     let (head, extra) = match input.iter().position(|&b| b == b'\n') { Some(i) => (&input[..i], Some(&input[i + 1..])), None => (input, None) };
     let parsed = serde_json::from_slice::<Value>(head).map(|mut cmd| {
         if let Some(raw) = extra {
@@ -115,14 +116,35 @@ pub unsafe extern "C" fn coord_call(p: *const u8, n: usize) -> u32 {
         }
         cmd
     });
-    let (status, out) = match parsed {
-        Err(_) => (1, serde_json::json!({ "code": "bad_command", "message": "malformed json" })),
-        Ok(cmd) => match COORD.with(|c| dispatch(&mut c.borrow_mut(), &cmd)) {
-            Ok(v) => (0, v),
-            Err(e) => (1, serde_json::to_value(e).unwrap()),
-        },
+    let cmd = match parsed {
+        Ok(cmd) => cmd,
+        Err(_) => return (1, serde_json::to_vec(&serde_json::json!({ "code": "bad_command", "message": "malformed json" })).unwrap()),
     };
-    RESULT.with(|r| *r.borrow_mut() = serde_json::to_vec(&out).unwrap());
+    c.stream_replies(true);
+    let result = dispatch(c, &cmd);
+    drop(cmd);   // the parsed output frame is not needed while the reply is written
+    let views = c.take_views();
+    c.stream_replies(false);
+    match result {
+        Ok(value) => {
+            // Sized once for the diffs: a doubling buffer would hold a large reply twice.
+            let mut out = Vec::with_capacity(256 + views.iter().map(sched::View::weight).sum::<usize>());
+            serde_json::to_writer(&mut out, &sched::Reply { value: &value, views: &views }).unwrap();
+            (0, out)
+        }
+        Err(e) => (1, serde_json::to_vec(&e).unwrap()),
+    }
+}
+
+/// # Safety
+/// `p` must point to `n` readable bytes (a `coord_alloc(n)` buffer).
+#[no_mangle]
+pub unsafe extern "C" fn coord_call(p: *const u8, n: usize) -> u32 {
+    let input = std::slice::from_raw_parts(p, n);
+    // The previous reply is not needed any more; free it before this one is built.
+    RESULT.with(|r| *r.borrow_mut() = Vec::new());
+    let (status, out) = COORD.with(|c| call_bytes(&mut c.borrow_mut(), input));
+    RESULT.with(|r| *r.borrow_mut() = out);
     status
 }
 #[no_mangle]

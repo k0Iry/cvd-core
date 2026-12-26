@@ -133,7 +133,8 @@ the Indicators button was used; reopening it shows the draft.
   pane. Series cost = 2 per `segmented_lines` layer, 2 per price-pane `dual_range`,
   0 for `readout_only` and `readout`, else 1 (`styled_line`, `band`, `marker`).
 * 64 series fit one `segmented_lines` output of 32 layers, the SDK maximum. The limit
-  is structural: it does not bound paint latency, browser memory or CPU.
+  is structural: it does not bound paint latency, browser memory or CPU. What the
+  page stores is bounded separately, by the [value budget](#value-budget).
 
 The budget applies at different moments:
 
@@ -151,6 +152,61 @@ or removed, and starts by itself once disabling or removing others makes room.
 Suspension is separate: a hidden page pauses bar computation and painting, but
 enabled indicators keep their share. Layout changes made meanwhile are applied at
 the next visible paint.
+
+### Value budget
+
+The layout budget bounds what is drawn. What is *stored* is a different quantity:
+a `readout` draws nothing and still has a value per bar, a band is one series and
+two numbers, a `segmented_lines` layer is two series and one number. The trusted
+coordinator therefore bounds stored values separately:
+
+* An indicator's size is the numbers one bar can hold across its declared outputs
+  (`dual_range`/`band` 2, `segmented_lines` one per layer, every other bar output
+  1) times the bars cached **right now**. It is known before any work is done.
+* Limits: 1,500,000 values per indicator and 2,500,000 for all running indicators
+  together. The public CVD, CVD (UTC reset) and Flow use 6 per bar between them; a
+  four-output indicator with four layers each uses 16.
+* The cache grows as you scroll back, so the budget is checked on every data
+  update, on load and whenever the running set changes, not once at import.
+* The limits come from the coordinator's own memory cap (512 MiB). With the page
+  at its limit, 31,250 bars cached and the largest admissible result arriving in
+  one frame, the coordinator peaks at 366 MiB.
+* Over a limit, only that indicator is paused: its Worker is released and its
+  values are withdrawn. The row and the status badge say why, with the threshold at
+  which it comes back: `needs … values for … cached bars (limit … per indicator,
+  resumes at … or fewer)`, or for the page limit `its … values would bring the page
+  to …`. Nothing about its installation, parameters or enabled state changes, and
+  it is not a fault.
+* The page limit admits indicators in menu order, so the same set always gives the
+  same result.
+* A paused indicator resumes by itself once it fits with an eighth to spare, for
+  example after the cache is trimmed or another indicator is disabled.
+
+The cache target of 9,600 bars is not a hard cap (bars in view, warm-up history
+and the range being loaded are kept), which is why the budget uses the real count.
+
+### Indicator runtime failures
+
+Prices, history and the realtime feed do not depend on the indicator runtime (the
+trusted coordinator on the main thread). If it fails with a WebAssembly trap or an
+unreadable reply:
+
+* Every indicator value is withdrawn at once; nothing computed before the failure
+  stays on screen as current. The order-book panel withdraws its levels and says
+  the runtime is not running.
+* The status badge shows **Indicators restarting…**. The connection status is
+  unchanged: this is not a reconnect, and no history is requested again.
+* The runtime is restarted once and the enabled indicators recompute from the bars
+  already cached.
+* A second failure within two minutes is not retried. The badge becomes
+  **Indicators stopped · Retry**; clicking it (or Enter/Space) starts the runtime
+  again. Until then the page is price-only.
+* Installed indicators, their parameters and which ones are enabled are never
+  changed by a runtime failure, and no indicator is marked faulty for it: the
+  indicator that happened to be running is not necessarily the cause.
+
+An indicator's own failures (trap, timeout, invalid output, over a budget) are
+separate and still stop only that indicator.
 
 ### Price scale
 

@@ -219,7 +219,10 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
     let resyncTimer = null
     let parked = false
     let parkTimer = null
-    const book = (cmd, args) => coord.book(cmd, args)
+    // The coordinator can be down for a moment (see host-bridge.js): the panel
+    // then admits nothing and shows nothing, and `restart()` re-registers it.
+    const DOWN = Object.freeze({ actions: Object.freeze([]), start: Object.freeze([]), plugins: Object.freeze([]) })
+    const book = (cmd, args) => { try { return coord.book(cmd, args) } catch (error) { if (error?.code === "coordinator_down") return DOWN; throw error } }
 
     const active = () => plugins.size > 0
     const srcKey = s => s ? `${s.exchange}/${s.market}/${s.symbol}` : ""
@@ -355,6 +358,8 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             return
         }
         const r = book("frame", { source: srcKey(f.source), generation: f.generation, seq: f.seq, received_ms: rx, meta: frameMeta(f) })
+        // Not the feed's fault: the book is fine, nothing can plan a view of it.
+        if (r === DOWN) { if (status.state !== "runtime") setStatus("runtime"); return }
         if (!r.admit) { counters.fenced++; return }
         f.received_ms = rx
         lastFrame = f
@@ -468,7 +473,12 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         render()
     }
 
+    // What the page last asked for. Kept apart from `plugins` (the instances
+    // actually started): while the runtime is down nothing starts, and a
+    // restart must bring back the latest choice, not the last one that ran.
+    let wanted = []
     function setPlugins(specs) {
+        wanted = specs
         const r = book("plugins", { list: specs.map(s => ({ id: s.id, load_key: s.loadKey, requires: s.requires ?? [] })) })
         const want = new Map(specs.map(s => [s.id, s]))
         for (const [id, p] of plugins) {
@@ -480,7 +490,8 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             plugins.set(id, p)
             start(p)
         }
-        if (!active()) { disconnect(); setStatus("off") }
+        if (r === DOWN && specs.length) { disconnect(); setStatus("runtime") }
+        else if (!active()) { disconnect(); setStatus("off") }
         else {
             armView()
             if (!ws && !reconnectTimer && status.state !== "unsupported") connect()
@@ -564,6 +575,7 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
             case "stale": return `stale${status.reason ? ` (${status.reason})` : ""} — levels withdrawn`
             case "disconnected": return "disconnected — reconnecting"
             case "paused": return "paused while hidden"
+            case "runtime": return "indicator runtime not running — levels withdrawn"
             default: return status.state
         }
     }
@@ -711,6 +723,19 @@ export function createBookPanel({ host, coord, container, wsUrl, bookSupported =
         suspend,
         resume,
         metaAvailability,
+        // The coordinator was restarted and knows nothing of this panel: stop the
+        // Workers it planned for, then register the source and the plugins the
+        // page wants now. `specs`: the page's current list when it can give one
+        // (what was resolved while the runtime was down is not authoritative),
+        // else the last list it asked for.
+        restart(specs = wanted) {
+            clearPark(); disconnect()
+            for (const p of plugins.values()) host.disable(p.instance)
+            plugins.clear()
+            lastFrame = null
+            book("source", { source: srcKey(source) })
+            setPlugins(specs)
+        },
         destroy() { clearPark(); disconnect(); if (viewTimer) { timers.clearTimeout(viewTimer); viewTimer = null } for (const p of plugins.values()) host.disable(p.instance); plugins.clear(); book("plugins", { list: [] }); render() },
         state: () => ({ status: { ...status }, source: source && { ...source }, epoch, connected: !!ws, generation: lastFrame?.generation ?? null, seq: lastFrame?.seq ?? null,
             tickSize: lastFrame && frameMeta(lastFrame).length ? lastFrame.tick_size : null, meta: metaAvailability(),

@@ -238,6 +238,7 @@ input[type="password"] {
 
 .plugin-controls { display: inline-flex; gap: 6px; flex-wrap: wrap; }
 .plugin-controls:empty, #plugin-state:empty { display: none; }
+#plugin-state[data-action="recover"] { cursor: pointer; text-decoration: underline; }
 .plugin-menu-trigger { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .plugin-menu-caret { font-size: 10px; color: var(--muted); }
 /* Fixed overlay outside .bar: the toolbar keeps overflow:auto/max-height.

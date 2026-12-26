@@ -21,6 +21,7 @@
 //! returned as a batched `view` diff; the JS projection only applies it.
 
 use super::*;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::json;
 use std::collections::{BTreeSet, VecDeque};
 use cvd_indicator_sdk::{bar_period_start, tf_seconds, Mode, PeriodBaseline, PeriodKind, MAX_PERIODS};
@@ -34,6 +35,46 @@ const RELOAD_CODES: [&str; 5] = ["superseded", "stale", "replaced", "disabled", 
 const NONFATAL_LIVE: [&str; 3] = ["sequence_gap", "stale_revision", "invalid_input"];
 /// Attempts per (scope, data revision) before a live basis is `stalled`.
 const MAX_LIVE_RETRIES: u32 = 2;
+/// Value budget. Accepted values are numbers kept per output and cached bar,
+/// here and again in the page (its projection and the chart series), so their
+/// count must be bounded by something a plugin does not control. The measure is
+/// deterministic and known before any work: the numbers one bar can hold
+/// across the indicator's declared outputs, times the bars cached right now.
+/// It is checked whenever either changes (load, every demand, membership), not
+/// once at import: history grows as the user scrolls back.
+///
+/// Over the limit, only that indicator is paused: its Worker is released and
+/// its values withdrawn; installation, parameters and the enabled choice stay.
+/// The page limit admits indicators in the order the page lists them, so the
+/// same set always yields the same result. A paused indicator resumes by
+/// itself once it fits again with an eighth to spare (a cache that hovers at
+/// the limit cannot make it flap).
+///
+/// The limits are sized from the coordinator's own 512 MiB. Measured with the
+/// page at its limit as single numbers (the densest storage) over 31,250
+/// cached bars, and the largest admissible result merged last in one frame:
+/// 366 MiB at the peak (the frame, its parsed form, the column, the diff and
+/// the reply exist together for a moment), 71% of the cap.
+pub const PLUGIN_VALUE_BUDGET: usize = 1_500_000;
+pub const PAGE_VALUE_BUDGET: usize = 2_500_000;
+
+/// Why an indicator is paused: its `own` numbers alone, or (`page`) on top of
+/// the indicators admitted before it, come to `need` against `limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Over { own: usize, need: usize, limit: usize, page: bool }
+
+/// Numbers one bar can hold across the declared outputs of a descriptor
+/// (`dual_range`/`band` two, `segmented_lines` one per layer, every other bar
+/// output one, including the ones that are only read out). 0 = not declared.
+fn output_slots(descriptor: &Value) -> usize {
+    descriptor.get("outputs").and_then(Value::as_array).map_or(0, |outputs| outputs.iter().map(|o| match o.get("type").and_then(Value::as_str) {
+        Some("dual_range") | Some("band") => 2,
+        Some("segmented_lines") => o.get("layers").and_then(Value::as_u64).map_or(1, |n| n.clamp(1, 1 << 16) as usize),
+        Some("price_levels") => 0,
+        _ => 1,
+    }).sum())
+}
+
 /// Bars kept per compute token for the stale-presentation diff: as deep as the
 /// page patches corrections in place (app.js `LIVE_REPLACE_DEPTH`), else a
 /// corrected bar would be admitted from an in-flight result as current.
@@ -143,25 +184,198 @@ struct Rt {
     /// withdrew and no admitted output has restored yet. A live step that
     /// cannot re-emit it (out of the window / unchanged) repairs via History.
     hole: Option<i64>,
+    /// Numbers per bar of the loaded descriptor's outputs (see `output_slots`).
+    slots: usize,
+    /// Paused by the value budget (not a fault: nothing is wrong with the plugin).
+    budget: Option<Over>,
+}
+
+/// One accepted value of one output at one bar time.
+///
+/// Accepted values are kept by the hundred thousand, so they are plain numbers
+/// here and never JSON trees: a `dual_range` point as `serde_json::Value` is an
+/// object with two heap-allocated keys, several hundred bytes, and a page of
+/// them used to be cloned three more times on its way to the page. The JSON
+/// shape of a cell (what the page receives, and what [`series_value_at`]
+/// defines) is produced only while a diff is serialised:
+/// `number`, `null`, `{"lower", "upper"}`, or `[number | null, ...]`.
+///
+/// Three states stay distinct: no entry in a column = no result yet,
+/// [`Cell::Null`] = an explicit gap, anything else = a value.
+#[derive(Debug, Clone)]
+pub enum Cell {
+    Null,
+    Num(f64),
+    /// `dual_range`: upper, lower. A missing edge makes the whole point `Null`.
+    Pair(f64, f64),
+    /// `segmented_lines`: one entry per layer, NaN = that layer is null.
+    Layers(Box<[f64]>),
+}
+
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Cell::Null, Cell::Null) => true,
+            (Cell::Num(a), Cell::Num(b)) => a == b,
+            (Cell::Pair(a, b), Cell::Pair(c, d)) => a == c && b == d,
+            (Cell::Layers(a), Cell::Layers(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y || (x.is_nan() && y.is_nan())),
+            _ => false,
+        }
+    }
+}
+
+impl Cell {
+    /// Value of one output series at `i`; the typed twin of [`series_value_at`]
+    /// (`None` = undefined, `Null` = explicit gap, finite numbers kept).
+    pub fn at(s: &Value, i: usize) -> Option<Cell> {
+        let num = |v: Option<&Value>| match v { Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()), _ => None };
+        match s.get("type").and_then(Value::as_str) {
+            Some("line") | Some("histogram") => Some(num(s.get("values").and_then(|a| a.get(i))).map_or(Cell::Null, Cell::Num)),
+            Some("dual_range") => Some(match (num(s.get("upper").and_then(|a| a.get(i))), num(s.get("lower").and_then(|a| a.get(i)))) {
+                (Some(u), Some(l)) => Cell::Pair(u, l),
+                _ => Cell::Null,
+            }),
+            Some("segmented_lines") => Some(match s.get("layers") {
+                Some(Value::Array(ls)) => Cell::Layers(ls.iter().map(|l| num(l.get(i)).unwrap_or(f64::NAN)).collect()),
+                _ => Cell::Null,
+            }),
+            _ => None,
+        }
+    }
+    /// The cell as the JSON value the page receives (tests, diagnostics).
+    pub fn to_value(&self) -> Value {
+        let n = |x: f64| serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number);
+        match self {
+            Cell::Null => Value::Null,
+            Cell::Num(x) => n(*x),
+            Cell::Pair(u, l) => json!({ "upper": n(*u), "lower": n(*l) }),
+            Cell::Layers(v) => Value::Array(v.iter().map(|x| n(*x)).collect()),
+        }
+    }
+    /// Numbers this cell holds (the unit of the value budget).
+    pub fn slots(&self) -> usize {
+        match self { Cell::Null | Cell::Num(_) => 1, Cell::Pair(..) => 2, Cell::Layers(v) => v.len().max(1) }
+    }
+}
+
+/// Same bytes as `to_value()` serialised (object keys in sorted order, as
+/// `serde_json::Value` writes them), without building the value.
+impl Serialize for Cell {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Cell::Null => s.serialize_unit(),
+            Cell::Num(x) => s.serialize_f64(*x),
+            Cell::Pair(u, l) => {
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("lower", l)?;
+                m.serialize_entry("upper", u)?;
+                m.end()
+            }
+            Cell::Layers(v) => {
+                let mut q = s.serialize_seq(Some(v.len()))?;
+                for x in v.iter() { if x.is_nan() { q.serialize_element(&())? } else { q.serialize_element(x)? } }
+                q.end()
+            }
+        }
+    }
 }
 
 /// One accepted output column: History/merged values plus the persistent
 /// live-session overlay (authoritative only on the history basis it was built on).
 #[derive(Debug, Default)]
-struct Col { v: BTreeMap<i64, Value>, ov: Option<(u64, BTreeMap<i64, Value>)> }
+struct Col { v: BTreeMap<i64, Cell>, ov: Option<(u64, BTreeMap<i64, Cell>)> }
 /// Live overlay bound (oldest times evicted first).
 const OVERLAY_CAP: usize = 1024;
 
+/// One column's part of a diff: values set (ascending by time) and times deleted.
+type ColDiff = (Vec<(i64, Cell)>, Vec<i64>);
+
 /// Batched view diff for the JS read-only projection.
 #[derive(Debug, Default)]
-pub struct View { clear: bool, drop: Vec<String>, cols: BTreeMap<String, (Vec<(i64, Value)>, Vec<i64>)>, changed: BTreeSet<i64>, shape: bool }
+pub struct View { clear: bool, drop: Vec<String>, cols: BTreeMap<String, ColDiff>, changed: BTreeSet<i64>, shape: bool }
 impl View {
-    fn set(&mut self, k: &str, t: i64, v: Value) { self.cols.entry(k.to_string()).or_default().0.push((t, v)) }
+    fn set(&mut self, k: &str, t: i64, v: Cell) { self.cols.entry(k.to_string()).or_default().0.push((t, v)) }
     fn del(&mut self, k: &str, t: i64) { self.cols.entry(k.to_string()).or_default().1.push(t) }
+    /// The diff as a JSON value. Replies to the page do not use it: they are
+    /// written straight from the typed diff (see [`Reply`]), byte for byte the same.
     pub fn json(&self) -> Value {
         let cols: serde_json::Map<String, Value> = self.cols.iter().map(|(k, (s, d))|
-            (k.clone(), json!({ "set": s.iter().map(|(t, v)| json!([t, v])).collect::<Vec<_>>(), "del": d }))).collect();
+            (k.clone(), json!({ "set": s.iter().map(|(t, v)| json!([t, v.to_value()])).collect::<Vec<_>>(), "del": d }))).collect();
         json!({ "clear": self.clear, "drop": self.drop, "cols": cols, "changed": self.changed, "shape": self.shape })
+    }
+}
+
+impl View {
+    /// About how many bytes the diff takes in a reply (to size its buffer once).
+    pub fn weight(&self) -> usize {
+        self.cols.iter().map(|(k, (s, d))| k.len() + 32 + s.iter().map(|(_, v)| 20 + 14 * v.slots()).sum::<usize>() + d.len() * 12).sum::<usize>()
+            + self.changed.len() * 12 + 64
+    }
+}
+
+impl Serialize for View {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        struct Sets<'a>(&'a [(i64, Cell)]);
+        impl Serialize for Sets<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut q = s.serialize_seq(Some(self.0.len()))?;
+                for (t, v) in self.0 { q.serialize_element(&(t, v))? }
+                q.end()
+            }
+        }
+        struct Diff<'a>(&'a ColDiff);
+        impl Serialize for Diff<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("del", &self.0 .1)?;
+                m.serialize_entry("set", &Sets(&self.0 .0))?;
+                m.end()
+            }
+        }
+        struct Cols<'a>(&'a BTreeMap<String, ColDiff>);
+        impl Serialize for Cols<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(Some(self.0.len()))?;
+                for (k, d) in self.0 { m.serialize_entry(k, &Diff(d))? }
+                m.end()
+            }
+        }
+        let mut m = s.serialize_map(Some(5))?;
+        m.serialize_entry("changed", &self.changed)?;
+        m.serialize_entry("clear", &self.clear)?;
+        m.serialize_entry("cols", &Cols(&self.cols))?;
+        m.serialize_entry("drop", &self.drop)?;
+        m.serialize_entry("shape", &self.shape)?;
+        m.end()
+    }
+}
+
+/// Key of the stand-in object a streamed reply carries where a diff belongs.
+const VIEW_REF: &str = "\u{1}view";
+
+/// A reply to the page: `value` with every `{VIEW_REF: n}` stand-in written as
+/// `views[n]`. A large diff is therefore serialised once, from numbers, and is
+/// never held as a JSON tree.
+pub struct Reply<'a> { pub value: &'a Value, pub views: &'a [View] }
+impl Serialize for Reply<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let sub = |value| Reply { value, views: self.views };
+        match self.value {
+            Value::Object(m) => {
+                if m.len() == 1 {
+                    if let Some(view) = m.get(VIEW_REF).and_then(Value::as_u64).and_then(|n| self.views.get(n as usize)) { return view.serialize(s) }
+                }
+                let mut out = s.serialize_map(Some(m.len()))?;
+                for (k, v) in m { out.serialize_entry(k, &sub(v))? }
+                out.end()
+            }
+            Value::Array(a) => {
+                let mut out = s.serialize_seq(Some(a.len()))?;
+                for v in a { out.serialize_element(&sub(v))? }
+                out.end()
+            }
+            other => other.serialize(s),
+        }
     }
 }
 
@@ -175,6 +389,7 @@ fn with_periods(body: String, periods: Option<Vec<PeriodBaseline>>) -> String {
 
 /// Value of one output series at `i` (JS `seriesValueAt` semantics):
 /// `None` = undefined (absent), `Null` = explicit gap, finite numbers kept.
+/// The JSON reference for [`Cell::at`], which is what the scheduler stores.
 pub fn series_value_at(s: &Value, i: usize) -> Option<Value> {
     let num = |v: Option<&Value>| match v { Some(n @ Value::Number(_)) => n.clone(), _ => Value::Null };
     match s.get("type").and_then(Value::as_str) {
@@ -215,6 +430,12 @@ pub struct Scheduler {
     /// Mirror edit generation: bumped only when the canonical content of the
     /// mirror (or the validity of its buckets) actually changes.
     edit: u64,
+    /// Streamed replies (the WASM boundary): diffs are parked here and the
+    /// reply carries a stand-in for each; see [`Reply`]. Off for direct callers.
+    stream: bool,
+    views: Vec<View>,
+    /// Plugins in the order the page lists them (value-budget admission order).
+    order: Vec<String>,
 }
 
 /// Outcome of resolving the periods for a plan.
@@ -311,6 +532,18 @@ impl Rt {
 }
 
 impl Coordinator {
+    /// Stream the diffs of the following replies (see [`Reply`]): each call
+    /// must then be serialised with the diffs of [`Coordinator::take_views`].
+    pub fn stream_replies(&mut self, on: bool) { self.sched.stream = on; self.sched.views.clear() }
+    /// The diffs parked by the reply just produced.
+    pub fn take_views(&mut self) -> Vec<View> { std::mem::take(&mut self.sched.views) }
+    /// A diff for a reply: inline for direct callers, a stand-in when streamed.
+    fn emit_view(&mut self, view: View) -> Value {
+        if !self.sched.stream { return view.json() }
+        self.sched.views.push(view);
+        Value::Object([(VIEW_REF.to_string(), Value::from(self.sched.views.len() - 1))].into_iter().collect())
+    }
+
     fn sched_retire(&mut self, id: &str, ev: &mut Vec<Value>) {
         let s = &mut self.sched;
         if let Some(rt) = s.runtimes.get_mut(id) {
@@ -350,6 +583,9 @@ impl Coordinator {
                 let rt = self.sched.runtimes.get_mut(id).unwrap();
                 rt.fault = None;
                 rt.retry = false;
+                // Another package or parameters: its outputs are learned again at load.
+                rt.slots = 0;
+                rt.budget = None;
             }
             if !self.sched.runtimes.contains_key(id) {
                 self.sched.next_instance += 1;
@@ -358,7 +594,48 @@ impl Coordinator {
             }
             self.sched.runtimes.get_mut(id).unwrap().load_key = key.clone();
         }
+        self.sched.order = list.iter().map(|(id, _)| id.clone()).collect();
+        self.enforce_budget(&mut ev);
         ev
+    }
+
+    /// Apply the value budget to the current cache and membership (see
+    /// `PLUGIN_VALUE_BUDGET`). Emits events only when an indicator is paused or
+    /// resumed.
+    fn enforce_budget(&mut self, ev: &mut Vec<Value>) {
+        let bars = self.sched.bars.len();
+        let order: Vec<String> = self.sched.order.iter().filter(|id| self.sched.runtimes.contains_key(*id)).cloned().collect();
+        let mut page = 0usize;
+        for id in order {
+            let rt = &self.sched.runtimes[&id];
+            if rt.fault.is_some() { continue }
+            let need = rt.slots.saturating_mul(bars);
+            let was = rt.budget.is_some();
+            let (plugin_limit, page_limit) = if was { (PLUGIN_VALUE_BUDGET / 8 * 7, PAGE_VALUE_BUDGET / 8 * 7) } else { (PLUGIN_VALUE_BUDGET, PAGE_VALUE_BUDGET) };
+            let over = if need > plugin_limit { Some(Over { own: need, need, limit: PLUGIN_VALUE_BUDGET, page: false }) }
+                else if page.saturating_add(need) > page_limit { Some(Over { own: need, need: page.saturating_add(need), limit: PAGE_VALUE_BUDGET, page: true }) }
+                else { None };
+            match over {
+                Some(o) => {
+                    if !was {
+                        self.sched_retire(&id, ev);
+                        self.drop_values(&id, ev);
+                        ev.push(json!({ "ev": "log", "msg": "local plugin paused", "id": id, "code": "value_budget" }));
+                    }
+                    let rt = self.sched.runtimes.get_mut(&id).unwrap();
+                    rt.budget = Some(o);
+                    if !was { rt.status(ev, &id, "paused", "value_budget", json!({})) }
+                }
+                None => {
+                    if was {
+                        let rt = self.sched.runtimes.get_mut(&id).unwrap();
+                        rt.budget = None;
+                        rt.status(ev, &id, "starting", "", json!({}));
+                    }
+                    page = page.saturating_add(need);
+                }
+            }
+        }
     }
 
     /// Retry intent after a fault; the following membership call reloads.
@@ -440,7 +717,11 @@ impl Coordinator {
         let mut view = View::default();
         if scope_changed && !self.sched.vals.is_empty() { self.sched.vals.clear(); view.clear = true }
         self.sched.demand = Some(d);
-        json!({ "need_full": false, "supersede": supersede, "view": view.json() })
+        // The cache may have grown or shrunk: pause or resume by the value budget.
+        let mut ev = Vec::new();
+        self.enforce_budget(&mut ev);
+        let view_json = self.emit_view(view);
+        json!({ "need_full": false, "supersede": supersede, "view": view_json, "events": ev })
     }
 
     /// The driver's physical supersede cancelled an in-flight compute (or failed).
@@ -494,10 +775,10 @@ impl Coordinator {
     }
 
     pub fn sched_pending(&self, id: &str) -> bool {
-        self.sched.runtimes.get(id).is_some_and(|rt| rt.fault.is_none() && !self.up_to_date(rt))
+        self.sched.runtimes.get(id).is_some_and(|rt| rt.fault.is_none() && rt.budget.is_none() && !self.up_to_date(rt))
     }
     pub fn sched_idle(&self) -> bool {
-        self.sched.runtimes.values().all(|rt| rt.fault.is_some() || (rt.inflight.is_none() && self.up_to_date(rt)))
+        self.sched.runtimes.values().all(|rt| rt.fault.is_some() || rt.budget.is_some() || (rt.inflight.is_none() && self.up_to_date(rt)))
     }
 
     fn token(&mut self, id: &str, kind: Kind) -> Token {
@@ -543,7 +824,7 @@ impl Coordinator {
     fn sched_next_inner(&mut self, id: &str) -> Result<Value, CoordError> {
         let mut ev = Vec::new();
         let Some(rt) = self.sched.runtimes.get(id) else { return Ok(json!({ "act": "idle", "events": ev })) };
-        if rt.fault.is_some() || self.up_to_date(rt) { return Ok(json!({ "act": "idle", "events": ev })) }
+        if rt.fault.is_some() || rt.budget.is_some() || self.up_to_date(rt) { return Ok(json!({ "act": "idle", "events": ev })) }
         if rt.inflight.is_some() { return Ok(json!({ "act": "idle", "events": ev })) }
         let d = self.sched.demand.clone().expect("demand when not up to date");
         if !rt.loaded {
@@ -776,7 +1057,7 @@ impl Coordinator {
             for t in col.v.keys().copied().filter(|&t| inside(t)).collect::<Vec<_>>() { col.v.remove(&t); view.del(k, t) }
             if let Some((_, ov)) = &mut col.ov { ov.retain(|&t, _| !inside(t)) }
         }
-        view.json()
+        self.emit_view(view)
     }
 
     /// Drop every accepted value of `id` (fault / membership removal).
@@ -786,7 +1067,8 @@ impl Coordinator {
         if keys.is_empty() { return }
         for k in &keys { self.sched.vals.remove(k); }
         let view = View { drop: keys, ..Default::default() };
-        ev.push(json!({ "ev": "view", "id": id, "view": view.json() }));
+        let view_json = self.emit_view(view);
+        ev.push(json!({ "ev": "view", "id": id, "view": view_json }));
     }
 
     /// Explicit drop (package replace / params change): `{view}`.
@@ -802,7 +1084,7 @@ impl Coordinator {
     /// (context is warm-up, not a finite influence bound).
     pub fn sched_invalidate(&mut self, times: &[i64]) -> Value {
         let mut view = View::default();
-        let Some(&from) = times.iter().min() else { return view.json() };
+        let Some(&from) = times.iter().min() else { return self.emit_view(view) };
         {
             // Scoped: only lookups of the invalidated times are fenced/evicted.
             let s = &mut self.sched;
@@ -823,7 +1105,7 @@ impl Coordinator {
             for t in col.v.keys().copied().filter(|&t| hit(t)).collect::<Vec<_>>() { col.v.remove(&t); view.del(k, t) }
             if let Some((_, ov)) = &mut col.ov { ov.retain(|&t, _| !hit(t)) }
         }
-        view.json()
+        self.emit_view(view)
     }
 
     /// Merge one admitted output frame (`{times, series}`) into the accepted
@@ -850,7 +1132,7 @@ impl Coordinator {
                 let ov = &mut col.ov.as_mut().unwrap().1;
                 for &(i, t) in &times {
                     if !fresh(t) { continue }
-                    let v = series_value_at(s, i);
+                    let v = Cell::at(s, i);
                     if !(v.is_some() && col.v.get(&t) == v.as_ref()) { view.changed.insert(t); }
                     match v {
                         None => { if col.v.remove(&t).is_some() { view.del(&k, t) } ov.remove(&t); }
@@ -860,26 +1142,45 @@ impl Coordinator {
                 while ov.len() > OVERLAY_CAP { ov.pop_first(); }
                 continue
             }
-            let mut column = BTreeMap::new();
+            // What this frame establishes: its fresh outputs and, for a
+            // stateless History, the live session's values on top (History
+            // never overwrites them).
+            let mut fin: BTreeMap<i64, Cell> = BTreeMap::new();
             for &(i, t) in &times {
                 if !fresh(t) { continue }
-                if let Some(v) = series_value_at(s, i) {
+                if let Some(v) = Cell::at(s, i) {
                     if live { col.ov.as_mut().unwrap().1.insert(t, v.clone()); }
-                    column.insert(t, v);
+                    fin.insert(t, v);
                 }
             }
-            // Partial-range merge: cached values outside the recomputed
-            // canonical range are preserved (never blanked by a bounded page).
-            if !live && existed { if let Some(rf) = range.0 {
-                let rt = range.1.unwrap_or(0);
-                for (t, v) in &col.v { if (*t < rf || *t > rt) && !column.contains_key(t) { column.insert(*t, v.clone()); } }
-            } }
-            // Stateless History never overwrites the live session's values.
-            if !live { if let Some((_, ov)) = &col.ov { for (t, v) in ov { column.insert(*t, v.clone()); } } }
+            if !live { if let Some((_, ov)) = &col.ov { for (t, v) in ov { fin.insert(*t, v.clone()); } } }
             if !existed { view.shape = true }
-            for (t, v) in &column { if col.v.get(t) != Some(v) { view.changed.insert(*t); view.set(&k, *t, v.clone()) } }
-            for t in col.v.keys() { if !column.contains_key(t) { view.changed.insert(*t); view.del(&k, *t) } }
-            col.v = column;
+            if col.v.is_empty() {
+                // First result of the column: every value is new, and the
+                // frame's map becomes the column as it is.
+                if !fin.is_empty() {
+                    view.changed.extend(fin.keys().copied());
+                    view.cols.insert(k, (fin.iter().map(|(t, v)| (*t, v.clone())).collect(), Vec::new()));
+                }
+                col.v = fin;
+                continue
+            }
+            let sets: Vec<(i64, Cell)> = fin.iter().filter(|(t, v)| col.v.get(t) != Some(v)).map(|(t, v)| (*t, v.clone())).collect();
+            // Partial-range merge: cached values outside the recomputed
+            // canonical range are preserved (never blanked by a bounded page),
+            // so only that range is examined, not the whole column. Without a
+            // range the frame replaces the column.
+            let gone: Vec<i64> = match range.0 {
+                Some(rf) if !live && existed => {
+                    let rt = range.1.unwrap_or(0);
+                    if rf > rt { Vec::new() } else { col.v.range(rf..=rt).map(|(t, _)| *t).filter(|t| !fin.contains_key(t)).collect() }
+                }
+                _ => col.v.keys().copied().filter(|t| !fin.contains_key(t)).collect(),
+            };
+            view.changed.extend(sets.iter().map(|(t, _)| *t).chain(gone.iter().copied()));
+            for t in &gone { col.v.remove(t); }
+            col.v.extend(fin);
+            if !sets.is_empty() || !gone.is_empty() { view.cols.insert(k, (sets, gone)); }
         }
         if !live {
             let gone: Vec<String> = self.sched.vals.keys().filter(|k| k.starts_with(&pre) && k.ends_with(&suf) && !seen.contains(*k)).cloned().collect();
@@ -894,6 +1195,7 @@ impl Coordinator {
         self.drop_values(id, ev);
         let Some(rt) = self.sched.runtimes.get_mut(id) else { return };
         rt.fault = Some(code.to_string());
+        rt.budget = None;
         ev.push(json!({ "ev": "log", "msg": "local plugin fault", "id": id, "code": code }));
         rt.status(ev, id, "fault", code, json!({}));
     }
@@ -975,7 +1277,8 @@ impl Coordinator {
             if i > 0 { bt(&self.sched.bars[i - 1]) } else { sf - 1 }
         });
         let rt = self.sched.runtimes.get_mut(id).unwrap();
-        let out = output.cloned().unwrap_or(Value::Null);
+        // Borrowed, never copied: a History frame can hold millions of numbers.
+        let out = output.unwrap_or(&Value::Null);
         match tok.kind {
             Kind::Load => {
                 let desc = descriptor.cloned().unwrap_or(Value::Null);
@@ -993,11 +1296,15 @@ impl Coordinator {
                         Err(_) => { self.fault(id, "bad_descriptor", &mut ev); return json!({ "more": false, "events": ev }) }
                     },
                 };
+                rt.slots = output_slots(&desc);
                 rt.loaded = true;
                 rt.hist = None;
                 rt.live_basis = None;
                 self.reset(id);
-                json!({ "more": true, "events": ev })
+                // Its outputs are known now: it may not fit the bars already cached.
+                self.enforce_budget(&mut ev);
+                let more = self.sched.runtimes.get(id).is_some_and(|rt| rt.budget.is_none());
+                json!({ "more": more, "events": ev })
             }
             Kind::History { keep_time, cont, plan, coverage, need_before, range } => {
                 if d.scope_key != tok.scope_key || d.history_revision != tok.history_revision { return json!({ "more": true, "events": ev }) }
@@ -1025,9 +1332,10 @@ impl Coordinator {
                 rt.prune_older(&d);
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("tail", &plan);
-                let view = self.merge(id, &tok.mode, false, &out, stale_from, range, d.history_revision);
+                let view = self.merge(id, &tok.mode, false, out, stale_from, range, d.history_revision);
+                let view_json = self.emit_view(view);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "history", "coverage": c, "need_before": nb,
-                    "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view.json() }));
+                    "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view_json }));
                 rt_mut(self, id).history_status(&mut ev, id, &c, nb);
                 json!({ "more": true, "events": ev })
             }
@@ -1052,9 +1360,10 @@ impl Coordinator {
                 }
                 let (c, nb) = rt.aggregate();
                 rt.push_plan("older", &plan);
-                let view = self.merge(id, &tok.mode, false, &out, stale_from, range, d.history_revision);
+                let view = self.merge(id, &tok.mode, false, out, stale_from, range, d.history_revision);
+                let view_json = self.emit_view(view);
                 ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "history", "older": true, "coverage": c, "need_before": nb,
-                    "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view.json() }));
+                    "range_from": range.0, "range_to": range.1, "stale_from": stale_from, "view": view_json }));
                 rt_mut(self, id).history_status(&mut ev, id, &c, nb);
                 json!({ "more": true, "events": ev })
             }
@@ -1087,8 +1396,9 @@ impl Coordinator {
                         if let Some((_, ov)) = &mut col.ov { let _ = ov.split_off(&sf); }
                     }
                 }
-                let view = self.merge(id, &tok.mode, true, &out, stale_from, (None, None), d.history_revision);
-                ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "live", "op": op, "touched": touched, "stale_from": stale_from, "view": view.json() }));
+                let view = self.merge(id, &tok.mode, true, out, stale_from, (None, None), d.history_revision);
+                let view_json = self.emit_view(view);
+                ev.push(json!({ "ev": "result", "id": id, "want": want, "kind": "live", "op": op, "touched": touched, "stale_from": stale_from, "view": view_json }));
                 let rt = rt_mut(self, id);
                 if rt.hist.as_ref().is_some_and(|h| h.blocked) {
                     rt.status(&mut ev, id, "unavailable", "invalid_input_window", json!({ "coverage": "unavailable" }));
@@ -1256,13 +1566,17 @@ impl Coordinator {
             "coverage": rt.coverage, "fault": rt.fault.as_ref().map(|c| json!({ "code": c })), "reinits": rt.reinits,
             "ops": { "2": rt.ops[0], "3": rt.ops[1] }, "plans": rt.plans, "lastPlan": rt.last_plan, "inflight": rt.inflight.is_some(),
             "blocked": rt.hist.as_ref().is_some_and(|h| h.blocked),
+            // `need` against `limit` is why it is paused (`own`: its part of a
+            // page total); it resumes once `need` is at most `resume`.
+            "budget": rt.budget.map(|o| json!({ "own": o.own, "need": o.need, "limit": o.limit, "resume": o.limit / 8 * 7,
+                "scope": if o.page { "page" } else { "indicator" }, "bars": self.sched.bars.len() })),
             "olderDone": rt.older_done, "olderCov": rt.older_cov.iter().map(|(k, (c, n))| (k.clone(), json!({ "coverage": c, "needBefore": n }))).collect::<serde_json::Map<_, _>>() })
     }
     /// Accepted values of `id` (tests/diagnostics): `{key: {time: value}}`.
     pub fn sched_values_json(&self, id: &str) -> Value {
         let pre = format!("{id}/");
         Value::Object(self.sched.vals.iter().filter(|(k, _)| k.starts_with(&pre))
-            .map(|(k, c)| (k.clone(), Value::Object(c.v.iter().map(|(t, v)| (t.to_string(), v.clone())).collect()))).collect())
+            .map(|(k, c)| (k.clone(), Value::Object(c.v.iter().map(|(t, v)| (t.to_string(), v.to_value())).collect()))).collect())
     }
     pub fn sched_running(&self) -> Vec<String> {
         self.sched.runtimes.iter().filter(|(_, rt)| rt.loaded).map(|(k, _)| k.clone()).collect()

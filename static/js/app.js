@@ -1018,6 +1018,9 @@ let localDb = null
 let localHost = null
 let localCoord = null
 let localCompute = null
+// Indicator runtime (coordinator) health: ok | recovering | stopped. Never a
+// market-data state: prices, history and the realtime feed do not depend on it.
+let localRuntime = { state: "ok", failures: 0, reason: null }
 const localRecords = new Map()     // id -> persisted record
 let importNotice = { kind: "", text: "", seq: 0, op: null }
 // Registry operations (import / uninstall / params) are serialized: each runs
@@ -1260,18 +1263,24 @@ function enableLayoutIssue(record) {
     return layoutIssue(on) || (swap ? layoutIssue(on, swap) : "")
 }
 function bookSource() { return { exchange: exchangeSel.value, market: marketSel.value, symbol: symbolSel.value } }
-function syncBookPanel() {
-    if (!bookPanel) return
-    bookPanel.setSource(bookSource())
-    bookPanel.setPlugins([...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).map(r => ({
+// The enabled order-book indicators as the panel takes them, from the records as they are now.
+function bookSpecs() {
+    return [...localRecords.values()].filter(r => r.enabled && isBookRecord(r)).map(r => ({
         id: r.id, name: r.descriptor?.name || r.id, bytes: r.bytes, params: r.params, loadKey: `${r.sha256}|${JSON.stringify(r.params)}`,
         // Content hash only (panel keeps a 12-hex prefix for fault diagnostics; never the loadKey/params).
         digest: r.sha256,
         // Generic opt-in metadata contract (no plugin-ID cases): projection
         // per `context.book`, compute gating per approved `book_requires`.
         bookMeta: r.descriptor?.context?.book ?? [], requires: bookRequires(r),
-    })))
+    }))
 }
+function syncBookPanel() {
+    if (!bookPanel) return
+    bookPanel.setSource(bookSource())
+    bookPanel.setPlugins(bookSpecs())
+}
+// Approval runs in the coordinator. While it is down this answers "none", which
+// is not authoritative: recovery asks again (see onLocalRecovered).
 function bookRequires(r) {
     try { return approveMeta(r.descriptor, r.params).book_requires ?? [] } catch (_) { return [] }
 }
@@ -1313,6 +1322,28 @@ function onLocalResult(id, mode, view, want, meta = {}) {
 function onLocalView(id, view) {
     applyLocalView(view)
     if (id != null) refreshPluginOutputs(new Set([id]), true)
+}
+
+// The indicator runtime failed or came back. While it is not `ok` every value
+// has been withdrawn (the driver sent a clearing view first), so nothing
+// computed before the failure is drawn or read out as current.
+function onLocalRuntime(health) {
+    localRuntime = health
+    if (health.state !== "ok") {
+        localCoverage.clear()
+        refreshPluginOutputs(new Set(registry.plugins.map(p => p.id)), true)
+    }
+    if (typeof document !== "undefined" && document.body) document.body.dataset.localRuntime = health.state
+    renderPluginState()
+    renderIndicatorMenu()
+}
+// A fresh runtime knows the plugins again (replayed by the driver) but no bars
+// and no order book: publish the current demand in full and re-register the panel.
+function onLocalRecovered() {
+    // From the records as they are now: what was enabled or disabled while the
+    // runtime was down counts, and requirements are resolved again.
+    if (bookPanel) { bookPanel.setSource(bookSource()); bookPanel.restart(bookSpecs()) }
+    if (page.bars.length) publishLocalDemand()
 }
 
 function onLocalStatus(id, st) {
@@ -1431,7 +1462,7 @@ async function initLocalPlugins(configured = null) {
         bookPanel = createBookPanel({ host: localHost, coord: localCoord, container: document.getElementById("book-panel"), bookSupported: bookCapable,
             onChange: () => queueMicrotask(() => renderIndicatorMenu()),
             wsUrl: src => { const u = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/book`); for (const [k, v] of Object.entries(src)) u.searchParams.set(k, v); return u } })
-        compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
+        compute = createLocalCompute({ host: localHost, coord: localCoord, onResult: onLocalResult, onStatus: onLocalStatus, onInvalid: onLocalInvalid, onView: onLocalView, onRuntime: onLocalRuntime, onRecovered: onLocalRecovered, fetchPeriod: fetchPeriodBar, log: (...a) => console.warn(...a) })
     } catch (error) {
         console.warn("local plugin host unavailable", error)
         localUnavailable = "local plugin host unavailable (unsupported or failed to load)"
@@ -1582,14 +1613,28 @@ async function setLocalParamsNow(id, values) {
     setImportNotice("ok", `${record.name}: parameters saved`)
 }
 
+// An indicator paused by the coordinator's value budget (its declared outputs
+// times the bars cached now): `{ need, limit, scope, bars }`, else null.
+const pluginBudget = id => localCompute?.runtime(id)?.budget ?? null
+const millions = n => `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`
+const budgetText = b => b.scope === "page"
+    ? `its ${millions(b.own)} values would bring the page to ${millions(b.need)} for ${b.bars} cached bars (limit ${millions(b.limit)} per page, resumes at ${millions(b.resume)} or fewer)`
+    : `needs ${millions(b.need)} values for ${b.bars} cached bars (limit ${millions(b.limit)} per indicator, resumes at ${millions(b.resume)} or fewer)`
+const RUNTIME_NOTES = {
+    recovering: "Indicator runtime restarting after a failure; price data is not affected",
+    stopped: "Indicator runtime stopped after repeated failures; price data is not affected. Disable indicators you do not need, then click here to retry",
+}
 function pluginStateSummary() {
     const notes = []
+    if (RUNTIME_NOTES[localRuntime.state]) notes.push(RUNTIME_NOTES[localRuntime.state])
     if (indicatorsUnavailable) notes.push(`Indicators unavailable: ${indicatorsUnavailable}`)
     for (const item of registry.rejected) notes.push(`${item.id} rejected: ${item.message}`)
     for (const [id, reason] of heldBars) if (localRecords.get(id)?.enabled) notes.push(`${localRecords.get(id).name ?? id} not running: ${reason}`)
     for (const plugin of registry.plugins) {
         const fault = pluginFault(plugin)
         if (fault && pluginEnabled(plugin)) { const dt = pluginDiagText(plugin); notes.push(`${plugin.label} ${faultText(fault)}${dt ? ` · diagnostic: ${dt}` : ""}`) }
+        const budget = pluginEnabled(plugin) ? pluginBudget(plugin.id) : null
+        if (budget) notes.push(`${plugin.label} not running: ${budgetText(budget)}. It resumes by itself when fewer bars are cached or other indicators are disabled`)
     }
     return notes
 }
@@ -1598,10 +1643,23 @@ function renderPluginState() {
     if (!pluginStateEl) return
     const notes = pluginStateSummary()
     const loading = localStarting && !notes.length
-    setText(pluginStateEl, "textContent", loading ? "Indicators loading…" : notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
+    const stopped = localRuntime.state === "stopped"
+    setText(pluginStateEl, "textContent", loading ? "Indicators loading…" : stopped ? "Indicators stopped · Retry"
+        : localRuntime.state === "recovering" ? "Indicators restarting…" : notes.length ? `${notes.length} indicator issue${notes.length > 1 ? "s" : ""}` : "")
     setText(pluginStateEl, "title", loading ? "Loading the indicator runtime and saved indicators; price data does not wait for them." : notes.join("\n"))
     setText(pluginStateEl.dataset, "state", notes.length ? "attention" : "quiet")
+    // Only a stopped runtime is actionable: the badge becomes its retry button.
+    setText(pluginStateEl.dataset, "action", stopped ? "recover" : "")
+    pluginStateEl.setAttribute?.("role", stopped ? "button" : "status")
+    pluginStateEl.tabIndex = stopped ? 0 : -1
 }
+function recoverLocalRuntime(event) {
+    if (localRuntime.state !== "stopped" || (event.type === "keydown" && event.key !== "Enter" && event.key !== " ")) return
+    event.preventDefault?.()
+    localCompute?.recover()
+}
+pluginStateEl?.addEventListener?.("click", recoverLocalRuntime)
+pluginStateEl?.addEventListener?.("keydown", recoverLocalRuntime)
 
 // Toolbar indicator multiselect: one trigger + popup of checkbox rows (one per
 // imported local plugin), reconciled in place across rerenders.
@@ -1629,7 +1687,10 @@ function renderIndicatorMenu() {
             const fault = pluginFault(plugin)
             const held = record.enabled ? heldBars.get(record.id) : undefined
             const state = localCompute?.runtime(plugin.id)?.state
-            const live = held ? ` · not running: ${held}` : record.enabled && !fault && state === "starting" ? " · starting" : ""
+            const budget = record.enabled && !held ? pluginBudget(plugin.id) : null
+            const live = held ? ` · not running: ${held}` : record.enabled && localRuntime.state !== "ok" ? ` · runtime ${localRuntime.state}`
+                : budget ? ` · not running: ${budgetText(budget)}`
+                : record.enabled && !fault && state === "starting" ? " · starting" : ""
             const dt = fault ? pluginDiagText(plugin) : ""
             return { id: plugin.id, name: plugin.label, meta: fault ? `${plugin.version} · ${faultText(fault)}` : `${plugin.version}${live}`,
                 title: `${plugin.label} ${plugin.version}${plugin.description ? " — " + plugin.description : ""} · local file ${record.fileName ?? ""}${fault ? ` (${faultText(fault)})` : ""}${dt ? ` · diagnostic: ${dt}` : ""}${held ? `${live}. File and settings are kept.` : ""}`,

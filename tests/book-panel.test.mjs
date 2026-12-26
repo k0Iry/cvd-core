@@ -612,3 +612,75 @@ test('tick: metadata availability change notifies synchronously on source switch
   assert.equal(h.calls.compute.at(-1).body.tick_size, '0.01')
   assert.equal(view(h).view, 'live'); assert.ok(view(h).rows > 0)
 })
+
+// Coordinator recovery (static/wasm-host/host-bridge.js): while the runtime is
+// down the panel starts nothing, so a restart must bring back what the page
+// asked for last, not what happened to be running when the runtime failed.
+async function downable(t, opts) {
+  const real = WebAssembly.instantiate.bind(WebAssembly)
+  const ctl = { trap: false }
+  t.mock.method(WebAssembly, 'instantiate', async (source, imports) => {
+    const r = await real(source, imports), x = (r.instance ?? r).exports
+    const exports = { memory: x.memory, coord_alloc: x.coord_alloc, coord_free: x.coord_free, coord_result_len: x.coord_result_len, coord_result_ptr: x.coord_result_ptr,
+      coord_call: (p, n) => { if (ctl.trap) { ctl.trap = false; throw new WebAssembly.RuntimeError('unreachable') } return x.coord_call(p, n) } }
+    return r.instance ? { module: r.module, instance: { exports } } : { exports }
+  })
+  const h = await harness(opts)
+  // The next coordinator call traps; the panel sees "runtime not running".
+  const fail = () => { ctl.trap = true; assert.throws(() => h.coord.idle(), e => e.code === 'coordinator_down'); assert.equal(h.coord.down(), true) }
+  const open = () => h.sockets.filter(s => !s.closed).length
+  return { ...h, fail, open }
+}
+
+test('recovery: an indicator toggled off and on while the runtime was down runs again after Retry, on a quiet feed', async t => {
+  const h = await downable(t)
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  assert.deepEqual([h.calls.load.length, h.open()], [1, 1])
+  h.fail()
+  h.panel.setPlugins([]); await flush()                    // toggled off...
+  h.panel.setPlugins([plugin]); await flush()              // ...and on again, runtime still down
+  assert.equal(h.calls.load.length, 1, 'nothing can start while the runtime is down')
+  assert.equal(h.panel.state().status.state, 'runtime', 'enabled but not running is not "off"')
+  assert.equal(h.open(), 0)
+  // Retry. No frame arrives and nobody toggles anything again.
+  await h.coord.restart(); h.panel.restart(); await flush()
+  assert.equal(h.calls.load.length, 2, 'loaded again')
+  assert.deepEqual(h.panel.state().plugins.map(p => p.id), ['orderbook'])
+  assert.notEqual(h.panel.state().status.state, 'off')
+  assert.equal(h.open(), 1, 'the feed is connected again')
+})
+
+test('recovery: an indicator first enabled while the runtime was down starts after Retry; one disabled meanwhile stays off', async t => {
+  const h = await downable(t)
+  h.panel.setSource(BTC); h.panel.setPlugins([]); await flush()
+  assert.equal(h.panel.state().status.state, 'off')
+  h.fail()
+  h.panel.setPlugins([plugin]); await flush()
+  assert.deepEqual([h.calls.load.length, h.panel.state().status.state, h.open()], [0, 'runtime', 0])
+  await h.coord.restart(); h.panel.restart(); await flush()
+  assert.deepEqual([h.calls.load.length, h.open()], [1, 1])
+  assert.deepEqual(h.panel.state().plugins.map(p => p.id), ['orderbook'])
+  // The other way round: running, then disabled during the outage.
+  h.fail()
+  h.panel.setPlugins([]); await flush()
+  await h.coord.restart(); h.panel.restart(); await flush()
+  assert.deepEqual([h.calls.load.length, h.panel.state().status.state, h.open()], [1, 'off', 0])
+  assert.deepEqual(h.panel.state().plugins, [])
+})
+
+test('recovery: the list the page gives at restart replaces what it resolved while the runtime was down', async t => {
+  const h = await downable(t)
+  h.panel.setSource(BTC); h.panel.setPlugins([plugin]); await flush()
+  h.fail()
+  // Resolved without the runtime (approval unavailable): not authoritative.
+  h.panel.setPlugins([{ ...plugin, loadKey: 'stale' }]); await flush()
+  await h.coord.restart()
+  const other = { ...plugin, id: 'depth', name: 'Depth', loadKey: 'fresh' }
+  h.panel.restart([other]); await flush()
+  assert.deepEqual(h.panel.state().plugins.map(p => p.id), ['depth'])
+  assert.equal(h.calls.load.length, 2)
+  // And it is what a later restart without a list brings back.
+  h.fail()
+  await h.coord.restart(); h.panel.restart(); await flush()
+  assert.deepEqual(h.panel.state().plugins.map(p => p.id), ['depth'])
+})
