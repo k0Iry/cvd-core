@@ -3,8 +3,9 @@
 A self-hosted web app for live BTC/ETH market data (Binance and Coinbase) with
 indicators that run in your browser.
 
-- The **server** collects exchange trades, stores them in PostgreSQL and serves
-  the web page.
+- The **server** collects exchange trades, builds bars from them (1m to 1h),
+  stores the bars in PostgreSQL and serves the web page. Trades themselves are
+  not stored.
 - **Indicators** (CVD, Flow, or your own) are `.wasm` files you import in the
   browser. No server-side indicator plugin setup is needed.
 
@@ -76,7 +77,7 @@ and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
   the source tree or under `target/`):
 
   ```sh
-  bash scripts/lint-gate.sh ../cvd-lint                               # rustfmt check, clippy -D warnings
+  bash scripts/lint-gate.sh ../cvd-lint                               # rustfmt, clippy -D warnings, licence notices
   bash scripts/wasm-foundation-gate.sh --browser=none ../cvd-wasm     # workspace + coordinator tests
   bash scripts/pg-gate.sh ../cvd-pg                                   # database tests, own disposable cluster
   bash scripts/node-unit-gate.sh ../cvd-node                          # frontend unit tests
@@ -84,6 +85,8 @@ and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
 
   `pg-gate.sh` needs PostgreSQL's `initdb`, `postgres` and `pg_ctl` (`CVD_PG_BIN`
   if they are not found) and an ordinary user: PostgreSQL does not run as root.
+  After changing a dependency, run `python3 scripts/third-party-licenses.py` and
+  commit `THIRD_PARTY_LICENSES.txt`; the lint gate checks that it matches.
   The browser checks are in [frontend-plugins.md](docs/frontend-plugins.md) and
   [plugin-wasm-v1.md](docs/plugin-wasm-v1.md#7-host-foundation-gate).
 - License: Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

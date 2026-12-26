@@ -95,6 +95,28 @@ that source until an operator acts.
      these tools do not provide.
    - Queue overflow (`recovery input queue exhausted`), a stopped worker, or an
      outage that ended an episode: re-arming can fix it.
+   - `closed bar(s) ... had a non-finite value`: the source's running totals
+     can no longer be vouched for. Re-arming stops again at once; restart, which
+     seeds the source from its last stored bar.
+   - `outbox row N was set aside at start-up and cannot be attributed to a
+     source`: this source has no stored bar, and a row of unknown origin may
+     hold its first ones. Re-arming is refused (there is no boundary to resume
+     from) and a restart reaches the same state. That state is the honest one;
+     removing the row makes it go away, and with it the only evidence that a
+     first minute may be missing: the source would then start at its next live
+     trade as if it had no past. So, in this order:
+     1. Keep the evidence: the backup pair (database and outbox together) and
+        a copy of the row's bytes and reason from `set_aside_pending_bars`.
+     2. Establish which source and time the row belonged to (its bytes, the
+        ids and reasons of the rows set aside with it, the log of the run that
+        queued it) and so where this source's history must begin.
+     3. Make that source's stored history complete from there, and check it:
+        the database must hold its bars from that point without a gap.
+     4. Only then remove the row and restart.
+
+     If any of that cannot be established, leave the row quarantined and the
+     source out of service. See `set_aside_pending_bars` under
+     [Health checks](deployment.md#health-checks).
 2. Check `pending_bars` in `/health`. Only closed minutes that have left the
    outbox are durable. If `outbox_delivery_blocked` is set, nothing is leaving
    it (see [Health checks](deployment.md#health-checks)).

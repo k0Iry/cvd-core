@@ -1,9 +1,18 @@
 # Fresh installations only. For an existing database, see docs/deployment.md.
+
+# Docker keeps container logs without limit by default. Keep 50 MB per service.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:16
     restart: unless-stopped
     environment:
+      # The database's own administrator. The application does not use it.
       POSTGRES_USER: cvdadmin
       POSTGRES_DB: cvd
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
@@ -16,6 +25,79 @@ services:
       retries: 5
       start_period: 10s
     shm_size: "1gb"
+    logging: *logging
+    # Time to finish a checkpoint: a killed PostgreSQL replays its log at the next start.
+    stop_grace_period: 1m
+    # 0 = no limit. See "Resource limits" in docs/deployment.md before setting one.
+    mem_limit: ${POSTGRES_MEM_LIMIT:-0}
+
+  # Runs once per `up` and exits: creates the role the application connects as,
+  # or brings it in line. That role is not a superuser and owns the application's
+  # table, `bars`, and nothing else.
+  #
+  # It touches only what is this application's, in one transaction, and stops
+  # before changing anything when that is in doubt:
+  #   - a role named `cvd` that it did not create itself (it marks its own with
+  #     a comment) is someone else's: nothing is changed;
+  #   - `bars` is taken over only from the administrator running this script;
+  #     owned by anyone else, nothing is changed. No other table is touched.
+  # Safe to run again; changing CVD_DB_PASSWORD rotates the role's password.
+  postgres-roles:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: cvdadmin
+      PGDATABASE: cvd
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      CVD_DB_PASSWORD: ${CVD_DB_PASSWORD:?Set CVD_DB_PASSWORD in .env}
+    logging: *logging
+    entrypoint: ["/bin/sh", "-ec"]
+    # Every `$` below is doubled for Compose; the shell and psql see one.
+    command:
+      - |
+        psql -q -v ON_ERROR_STOP=1 -v app_password="$$CVD_DB_PASSWORD" <<'SQL'
+        BEGIN;
+        SELECT set_config('cvd.app_password', :'app_password', true) IS NOT NULL AS password_given;
+        DO $$$$
+        DECLARE
+          marker constant text := 'cvd-core application role (compose postgres-roles)';
+          role_exists boolean;
+          role_note text;
+          bars_owner text;
+        BEGIN
+          IF coalesce(current_setting('cvd.app_password'), '') = '' THEN
+            RAISE EXCEPTION 'CVD_DB_PASSWORD is empty; nothing was changed';
+          END IF;
+          SELECT true, shobj_description(oid, 'pg_authid') INTO role_exists, role_note
+            FROM pg_roles WHERE rolname = 'cvd';
+          IF role_exists AND role_note IS DISTINCT FROM marker THEN
+            RAISE EXCEPTION 'a role named "cvd" already exists and is not marked as this application''s; nothing was changed'
+              USING HINT = 'See "Adopt the current compose file" in docs/deployment.md.';
+          END IF;
+          SELECT tableowner INTO bars_owner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'bars';
+          IF bars_owner IS NOT NULL AND bars_owner NOT IN ('cvd', current_user) THEN
+            RAISE EXCEPTION 'public.bars is owned by "%", neither by this administrator nor by "cvd"; nothing was changed', bars_owner;
+          END IF;
+          IF role_exists IS NOT TRUE THEN
+            CREATE ROLE cvd;
+            EXECUTE format('COMMENT ON ROLE cvd IS %L', marker);
+          END IF;
+          EXECUTE format(
+            'ALTER ROLE cvd WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+            current_setting('cvd.app_password'));
+          EXECUTE format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO cvd', current_database());
+          GRANT USAGE, CREATE ON SCHEMA public TO cvd;
+          IF bars_owner = current_user THEN
+            ALTER TABLE public.bars OWNER TO cvd;
+          END IF;
+        END
+        $$$$;
+        COMMIT;
+        SQL
 
   cvd:
     # The image carries its own liveness HEALTHCHECK. Do not repeat it here: an
@@ -26,13 +108,28 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      postgres-roles:
+        condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgres://cvdadmin:${POSTGRES_PASSWORD}@postgres:5432/cvd
+      DATABASE_URL: postgres://cvd:${CVD_DB_PASSWORD:?Set CVD_DB_PASSWORD in .env}@postgres:5432/cvd
       CVD_OUTBOX_PATH: /app/data/outbox.sqlite
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
       - outbox-data:/app/data
+    logging: *logging
+    # The server stops within 8 seconds and exits 0 when it did so cleanly.
+    # Docker's default of 10 leaves no room for a slow disk.
+    stop_grace_period: 30s
+    # It runs as an unprivileged user, listens above port 1024 and writes only
+    # to /app/data: it needs no capability, no privilege gain and no writable
+    # image.
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    # 0 = no limit. See "Resource limits" in docs/deployment.md before setting one.
+    mem_limit: ${CVD_MEM_LIMIT:-0}
 
 volumes:
   postgres-data:

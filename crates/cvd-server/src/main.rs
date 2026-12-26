@@ -582,6 +582,10 @@ struct ExchangeMeta {
 
 #[derive(Serialize)]
 struct MetaPayload {
+    /// What is running: the crate version and, for an image built by CI, the
+    /// commit it was built from (`null` for a build that was not told).
+    version: &'static str,
+    commit: Option<&'static str>,
     exchanges: Vec<ExchangeMeta>,
     instruments: &'static [types::Instrument],
     contract_series: &'static str,
@@ -1826,8 +1830,8 @@ async fn anchor_unseeded_sources(state: &AppState) -> Result<()> {
             drop(engine);
             let detail = format!(
                 "outbox row {row} was set aside at start-up and cannot be attributed to a source; this source has \
-                 no stored bar, so bars it closed may be missing; inspect set_aside_pending_bars, remove the row \
-                 once it is dealt with, and restart"
+                 no stored bar, so bars it closed may be missing; keep the row in set_aside_pending_bars until \
+                 this source's history is known to be complete (docs/backfill.md)"
             );
             eprintln!("{name} not started: {detail}");
             recovery::reject_source(state, *exchange, *market, *symbol, detail).await;
@@ -1962,6 +1966,7 @@ async fn main() -> Result<()> {
         }
         served
     });
+    println!("cvd {BUILD_VERSION} commit={}", build_commit().unwrap_or("unknown"));
     println!("Open UI: http://{addr}/");
 
     let (report, server_failed) = tokio::select! {
@@ -2104,6 +2109,20 @@ async fn history_page(
     }
 }
 
+const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The commit this binary was built from, if the build said so
+/// (`CVD_GIT_COMMIT`, set by the image build): 40 lowercase hex digits, or
+/// nothing. A value of any other shape is not passed on as if it were one.
+fn build_commit() -> Option<&'static str> {
+    commit_of(option_env!("CVD_GIT_COMMIT"))
+}
+
+fn commit_of(value: Option<&'static str>) -> Option<&'static str> {
+    value
+        .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 async fn meta() -> impl IntoResponse {
     let exchanges = Exchange::ALL
         .into_iter()
@@ -2128,6 +2147,8 @@ async fn meta() -> impl IntoResponse {
         .collect();
 
     Json(MetaPayload {
+        version: BUILD_VERSION,
+        commit: build_commit(),
         exchanges,
         instruments: types::INSTRUMENTS,
         contract_series: CONTRACT_SERIES,
@@ -3271,5 +3292,46 @@ mod aggregate_sql_tests {
         for (name, sql) in QUERIES {
             assert!(REGRESSION_SCRIPT.contains(sql.trim()), "{name} drifted from scripts/aggregate_sql_regression.sql");
         }
+    }
+}
+
+#[cfg(test)]
+mod build_info_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn meta_says_what_is_running() {
+        let response = meta().await.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000).await.unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
+        // A build that was not told its commit says so instead of guessing; the
+        // image build is told, and its smoke test checks the value.
+        // Whatever this test build was given: a commit id is reported, anything
+        // else (nothing, or a value of another shape) is not.
+        let lower_hex =
+            |commit: &str| commit.len() == 40 && commit.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        match option_env!("CVD_GIT_COMMIT") {
+            Some(commit) if lower_hex(commit) => assert_eq!(meta["commit"], commit),
+            _ => assert!(meta["commit"].is_null(), "{}", meta["commit"]),
+        }
+        // What the page reads is unchanged.
+        assert!(meta["instruments"].as_array().is_some_and(|list| !list.is_empty()));
+    }
+
+    #[test]
+    fn only_a_full_commit_id_is_reported_as_one() {
+        const FULL: &str = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(commit_of(Some(FULL)), Some(FULL));
+        for other in [
+            "",
+            "unknown",
+            "0123456",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+            "0123456789abcdef0123456789abcdef0123456g",
+        ] {
+            assert_eq!(commit_of(Some(other)), None, "{other:?}");
+        }
+        assert_eq!(commit_of(None), None);
     }
 }

@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
       - name: Rust toolchain
         run: rustup show
-      - name: Lint gate (rustfmt check; clippy -D warnings for the workspace and the coordinator)
+      - name: Lint gate (rustfmt check; clippy -D warnings for the workspace and the coordinator; licence notices up to date)
         run: bash scripts/lint-gate.sh "$RUNNER_TEMP/lint-gate"
   image:
     needs: [test, lint]
@@ -115,7 +115,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = "$UNAME"
           test "$(docker info -f '{{.Architecture}}')" = "$UNAME"
-          docker build --platform "linux/$ARCH" --tag cvd-core:ci \
+          docker build --platform "linux/$ARCH" --tag cvd-core:ci --build-arg "CVD_GIT_COMMIT=${GITHUB_SHA}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" .
           test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' cvd-core:ci)" = "linux/$ARCH"
@@ -146,6 +146,9 @@ jobs:
           curl -fsS -o "$RUNNER_TEMP/cvd-root.html" http://127.0.0.1:18080/
           grep -qi "<html" "$RUNNER_TEMP/cvd-root.html"
           curl -fsS http://127.0.0.1:18080/meta | python3 -c 'import json,sys; m=json.load(sys.stdin); assert "indicators" not in m and m["instruments"]'
+          # The running server says which commit it is: the one this image was built from.
+          curl -fsS http://127.0.0.1:18080/meta | SHA="$GITHUB_SHA" python3 -c 'import json,os,sys; m=json.load(sys.stdin); assert m["commit"] == os.environ["SHA"] and m["version"], (m.get("version"), m.get("commit"))'
+          grep -q "commit=${GITHUB_SHA}" "$RUNNER_TEMP/cvd-smoke.log"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/indicators)" = 404
           curl -fsS 'http://127.0.0.1:18080/history?exchange=binance&market=spot&symbol=BTC&tf=1m&series=spot-v1&limit=5' | python3 -c 'import json,sys; h=json.load(sys.stdin); assert "indicators" not in h and isinstance(h["invalid_times"], list)'
           # The image's own HEALTHCHECK command: a broken probe would report a healthy container as unhealthy.
@@ -155,6 +158,63 @@ jobs:
           bash scripts/verify-served-assets.sh http://127.0.0.1:18080
           docker exec cvd test -s /app/data/outbox.sqlite
           docker rm -f cvd pg; docker network rm cvdsmoke
+      # The compose file as shipped, with the image under test. Its settings (log
+      # rotation, grace period, read-only root, dropped capabilities, the
+      # application's unprivileged database role) are exercised nowhere else.
+      - name: Compose file smoke on native ${{ matrix.arch }} (shipped compose.yaml, tested image, synthetic)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CVD_IMAGE=cvd-core:ci POSTGRES_PASSWORD=smoke-admin-password CVD_DB_PASSWORD=smoke-app-password
+          compose() { docker compose -p cvdcompose -f compose.yaml "$@"; }
+          trap 'compose logs --no-color --tail=60 || true; compose down -v --remove-orphans || true' EXIT
+          compose config --quiet
+          compose up -d --no-build --pull missing
+          for i in $(seq 120); do curl -fsS http://127.0.0.1:8080/meta >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8080/meta | SHA="$GITHUB_SHA" python3 -c 'import json,os,sys; m=json.load(sys.stdin); assert m["commit"] == os.environ["SHA"], m.get("commit")'
+          sql() { compose exec -T postgres psql -U cvdadmin -d cvd -Atc "$1"; }
+          # The application's role: no superuser, cannot create roles or databases, owns its table, and is the one connected.
+          test "$(sql "SELECT concat(rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls) FROM pg_roles WHERE rolname = 'cvd'")" = fffff
+          test "$(sql "SELECT tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'bars'")" = cvd
+          test "$(sql "SELECT string_agg(DISTINCT usename, ',') FROM pg_stat_activity WHERE datname = 'cvd' AND backend_type = 'client backend' AND pid <> pg_backend_pid()")" = cvd
+          cid=$(compose ps -q cvd)
+          test "$(docker inspect -f '{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}' "$cid")" = "json-file 10m 5"
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.Memory}}' "$cid")" = "true [ALL] 0"
+          docker inspect -f '{{.HostConfig.SecurityOpt}}' "$cid" | grep -q no-new-privileges
+          # Read-only root, and it still writes where it must.
+          compose exec -T cvd test -s /app/data/outbox.sqlite
+          compose exec -T cvd sh -c '! touch /app/static/.w 2>/dev/null'
+          # A table that is not the application's, created by the administrator
+          # afterwards. Another `up` runs the role script again, with a new
+          # application password: the server is serving on the new password, and
+          # that table is still the administrator's.
+          sql "CREATE TABLE public.ops_audit (note text)" >/dev/null
+          export CVD_DB_PASSWORD=smoke-app-password-rotated
+          compose up -d --no-build --pull missing
+          for i in $(seq 120); do curl -fsS http://127.0.0.1:8080/meta >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8080/livez >/dev/null
+          test "$(sql "SELECT concat(rolsuper, rolcanlogin) FROM pg_roles WHERE rolname = 'cvd'")" = ft
+          test "$(sql "SELECT string_agg(tablename || '=' || tableowner, ' ' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public'")" = "bars=cvd ops_audit=cvdadmin"
+          test "$(sql "SELECT string_agg(DISTINCT usename, ',') FROM pg_stat_activity WHERE datname = 'cvd' AND backend_type = 'client backend' AND pid <> pg_backend_pid()")" = cvd
+          # A stop inside the grace period is a clean stop: exit code 0.
+          cid=$(compose ps -q cvd)
+          compose stop cvd
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0
+          # A database where a role named `cvd` is someone else's: the role script
+          # fails, and the role is exactly as it was.
+          other() { docker compose -p cvdother -f compose.yaml "$@"; }
+          trap 'compose logs --no-color --tail=60 || true; compose down -v --remove-orphans || true; other down -v --remove-orphans || true' EXIT
+          other up -d --no-build --pull missing postgres
+          for i in $(seq 60); do other exec -T postgres pg_isready -U cvdadmin -d cvd >/dev/null 2>&1 && break; sleep 1; done
+          osql() { other exec -T postgres psql -U cvdadmin -d cvd -Atc "$1"; }
+          osql "CREATE ROLE cvd NOLOGIN" >/dev/null
+          osql "COMMENT ON ROLE cvd IS 'existing reporting group'" >/dev/null
+          if other run --rm postgres-roles > "$RUNNER_TEMP/roles-conflict.log" 2>&1; then echo "the role script took over a foreign role" >&2; exit 1; fi
+          grep -q 'not marked as this application' "$RUNNER_TEMP/roles-conflict.log"
+          test "$(osql "SELECT concat(rolcanlogin, rolpassword IS NOT NULL, shobj_description(oid, 'pg_authid')) FROM pg_authid WHERE rolname = 'cvd'")" = "ffexisting reporting group"
+          # Optional memory limits reach the engine's configuration when set.
+          CVD_MEM_LIMIT=1g POSTGRES_MEM_LIMIT=2g compose config --format json \
+            | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"]; assert int(s["cvd"]["mem_limit"]) == 1 << 30 and int(s["postgres"]["mem_limit"]) == 2 << 30, (s["cvd"].get("mem_limit"), s["postgres"].get("mem_limit"))'
       # Pushes the SAME tested image (no rebuild) to a per-arch staging tag and
       # records its pushed digest; only the publish job creates sha-/latest.
       - name: Stage tested image digest (master push only)

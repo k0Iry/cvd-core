@@ -22,8 +22,23 @@ docker compose logs --tail=50 cvd
 After a restart, Coinbase USDC contracts recover automatically from that same
 source's own stored history, which can take a while; the toolbar shows
 `Source recovering` until `Source live`. Keep the database and outbox; do not
-reset them. The server must also reach
-`history.deribit.com` (public HTTPS).
+reset them. The server must reach the exchanges listed under
+[Network](#network).
+
+To see which version is running, before and after:
+
+```bash
+curl -fsS http://127.0.0.1:8080/meta | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m.get("version"), m.get("commit"))'
+```
+
+`commit` is the commit the image was built from (the `sha-<commit>` image tag);
+versions before this field print `None None`. The first line of the server's log
+says the same.
+
+An existing deployment keeps its own `compose.yaml`. The current one adds log
+rotation, a longer stop period, a read-only container and an application database
+role without administrator rights; see
+[Adopt the current compose file](#adopt-the-current-compose-file) if you want them.
 
 The server supports only the current `bars` schema. It does not migrate or
 backfill older ones; keep your backup until the new version runs correctly.
@@ -44,8 +59,11 @@ curl -fsSLo .env "$base/.env.example" &&
 chmod 600 .env
 ```
 
-Edit `.env` and set `POSTGRES_PASSWORD` to a long, URL-safe random password
-(for example, generate one with `openssl rand -hex 24`). Then start:
+Edit `.env` and set `POSTGRES_PASSWORD` and `CVD_DB_PASSWORD` to two different
+long, URL-safe random passwords (for example, generate each with
+`openssl rand -hex 24`). The first is the database administrator's; the server
+connects with the second, as a role that owns its tables and nothing else. Then
+start:
 
 ```bash
 docker compose config --quiet &&
@@ -95,7 +113,7 @@ Three more fields in `/health` are about bars that could not be stored:
 | Field | Meaning | What to do |
 | --- | --- | --- |
 | `outbox_delivery_blocked` | Not `null`: a row at the head of the outbox cannot be read, so nothing is being written to the database. Rows are never skipped. Ingestion and the chart continue and bars keep being queued (`pending_bars` grows). `healthy` is `false`. | Restart. Start-up sets that row aside with everything queued behind it; see the next row for what each source does then. |
-| `set_aside_pending_bars` | Rows a start-up took out of the queue: a row left by the previous run that cannot be read, and every row queued at or behind it, for all sources. Nothing queued behind an unreadable row is written, so the database never holds bars past a gap. A total that survives restarts; it does not change `healthy`. | Watch each source under `sources`. A source with a stored bar resumes after it and fetches the rest from the exchange. A source with no stored bar resumes where its set-aside bars begin, if every set-aside row can be attributed to a source. If one cannot, such a source is put in `needs_backfill` and says so in its `detail`: look at the row, delete it once it is dealt with, and restart. The rows are kept byte for byte, with the reason, in table `set_aside_pending_bars` of the outbox file (`id`, `payload`, `reason`, `set_aside_at_ms`); read them with any SQLite client. |
+| `set_aside_pending_bars` | Rows a start-up took out of the queue: a row left by the previous run that cannot be read, and every row queued at or behind it, for all sources. Nothing queued behind an unreadable row is written, so the database never holds bars past a gap. A total that survives restarts; it does not change `healthy`. | Watch each source under `sources`. A source with a stored bar resumes after it and fetches the rest from the exchange. A source with no stored bar resumes where its set-aside bars begin, if every set-aside row can be attributed to a source. If one cannot, such a source is put in `needs_backfill` and says so in its `detail`. Do not delete that row to clear the state: it may be the only record of a source's first bars. See [backfill](backfill.md#when-a-source-shows-needs_backfill) for what to establish first; until then, leave it where it is. The rows are kept byte for byte, with the reason, in table `set_aside_pending_bars` of the outbox file (`id`, `payload`, `reason`, `set_aside_at_ms`); read them with any SQLite client. |
 | `refused_bars` | Closed bars with a value that is not a finite number, since start. They are not stored and their buckets are published as invalid. The source is put in `needs_backfill` with the reason, so `healthy` is `false`. | Restart: the source is seeded again from its last stored bar. A re-arm without a restart stops again at the same point. |
 
 A database that refuses a write (down, slow, a missing table, a constraint) never
@@ -104,7 +122,48 @@ retried until they are written. Start-up reports the failure and tries again.
 
 The image's built-in health check uses `/livez`.
 
+## Network
+
+Inbound, the container listens on port 8080 and the compose file publishes it on
+`127.0.0.1` only. Put a reverse proxy in front for anything else.
+
+Outbound, the server needs public HTTPS and WebSocket access to these hosts. A
+host that cannot be reached shows as a source that keeps reconnecting or
+recovering in `/health`.
+
+| Host | Port | Used for |
+| --- | --- | --- |
+| `api.binance.com`, `fapi.binance.com`, `dapi.binance.com` | 443 | Binance spot, USD-M and COIN-M: history replay, instrument and order-book snapshots |
+| `stream.binance.com` | 9443 | Binance spot live trades and order book |
+| `fstream.binance.com`, `dstream.binance.com` | 443 | Binance USD-M and COIN-M live trades and order book |
+| `api.exchange.coinbase.com`, `ws-feed.exchange.coinbase.com` | 443 | Coinbase spot history and live trades |
+| `drb.coinbase.com`, `streams.drb.coinbase.com` | 443 | Coinbase USDC perpetuals |
+| `history.deribit.com` | 443 | Coinbase USDC perpetuals: recovery after a long gap |
+
+The page itself makes no request to any other host: indicators run in the browser
+from files you import.
+
 ## Reverse proxy and caching
+
+Two paths are WebSockets and must be proxied as such: `/ws` (the chart) and `/book`
+(the order book). Everything else is plain HTTP. For nginx:
+
+```nginx
+location ~ ^/(ws|book)$ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 75s;
+}
+location / {
+    proxy_pass http://127.0.0.1:8080;
+}
+```
+
+`/ws` sends a heartbeat frame every 15 seconds, so any read timeout above that
+keeps an idle chart connected. Without the upgrade headers neither WebSocket
+connects, so the chart and the order-book panel do not update.
 
 The server already gzips HTML, CSS and JavaScript and sets `Cache-Control`. Pass
 both through; do not override them with `expires` or your own cache rules.
@@ -130,9 +189,6 @@ array, which is absent when no bar has quality evidence. There is no `quality`
 query parameter. The schema is in
 [`history_quality.rs`](../crates/cvd-server/src/history_quality.rs).
 
-The `/ws` chart WebSocket always sends a heartbeat frame every 15 seconds. Set
-proxy read timeouts for WebSockets longer than that.
-
 **Static file versions are automatic.** In source, every asset URL carries the fixed
 placeholder `?v=local-wasm-27`; do not bump it by hand. The build rewrites the staged
 copy to `?v=local-wasm-<64 decimal digits>`, derived from a hash of all staged assets,
@@ -149,14 +205,100 @@ any changed byte gets a new one.
 
 ## Stopping and restarting
 
-On `SIGTERM` or `SIGINT` the server attempts a graceful stop within a time limit.
-Give the container a shutdown grace period of at least 10 seconds.
+On `SIGTERM` or `SIGINT` the server attempts a graceful stop within 8 seconds.
+The compose file gives it 30 (`stop_grace_period`), and PostgreSQL a minute to
+finish its checkpoint. Docker's default of 10 seconds leaves the server little
+room on a slow disk; if you run it another way, give it at least 15.
 
 - Exit code `0` means a clean stop. Nonzero means bars were retained in the outbox,
   the stop timed out, or an error occurred; check the logs.
 - The open minute is not forced out as a partial bar and is not guaranteed to be saved.
 - Keep the PostgreSQL and SQLite outbox volumes, including any `-wal` file. On
   restart, the outbox is drained before seeding. Do not reset cursors; watch `/health`.
+
+## Logs and resource limits
+
+**Logs.** Docker keeps a container's log without limit unless told otherwise. The
+compose file keeps five files of 10 MB per service. The setting takes effect when
+a container is created, not on a running one.
+
+**Memory.** No limit is set by default: a limit that is too low gets the
+container killed, and the right number depends on how many people use the page
+and how much history they load. To set one, look at what the containers use
+after a day of normal use, including a period with the order book open:
+
+```bash
+docker stats --no-stream
+```
+
+Then set `CVD_MEM_LIMIT` and `POSTGRES_MEM_LIMIT` in `.env` to at least twice the
+figures you saw (for example `CVD_MEM_LIMIT=1g`) and run `docker compose up -d`.
+A server killed at its limit loses nothing that was stored or queued: it restarts
+and recovers like after any stop. PostgreSQL additionally gets 1 GB of shared
+memory (`shm_size`).
+
+**What the container may do.** The server runs as an unprivileged user with every
+capability dropped, cannot gain privileges, and has a read-only file system
+except for `/app/data` (the outbox) and `/tmp`.
+
+## Adopt the current compose file
+
+For a deployment made with an earlier `compose.yaml`. Nothing here is required;
+the server itself does not care which role it connects as.
+
+1. [Back up](#back-up-and-restore) first.
+2. Add `CVD_DB_PASSWORD=` to `.env` with a new random URL-safe password. Keep
+   `POSTGRES_PASSWORD` as it is.
+3. Replace `compose.yaml` with the current one. If you changed service names,
+   volumes, ports or the database name in yours, carry those changes over: the
+   volumes must be the ones you already have.
+4. With your database running and healthy as it is, run the role step by itself,
+   against that running database:
+
+   ```bash
+   docker compose run --rm --no-deps postgres-roles
+   ```
+
+   `--no-deps` matters. Without it Compose first brings the `postgres` service in
+   line with the new file, which recreates the database container, before the
+   step you meant to try on its own. With it, nothing but the role step runs and
+   the server keeps running as before, whether the step succeeds or stops.
+5. If it succeeded, run `docker compose up -d`. Expect PostgreSQL to be recreated
+   now (its log and stop settings changed; the data volume is kept) and the
+   server to restart and reconnect as `cvd`.
+
+**What the role step changes, and what it never does.** In one transaction it
+creates the role `cvd` (login, no administrator rights), marks it as this
+application's with a comment, lets it use the database and the `public` schema,
+and makes it the owner of the table `bars` if `bars` belongs to the administrator.
+It runs at every `up` and then only sets the role's password again.
+
+- It touches no table other than `bars`, whoever owns it.
+- If a role named `cvd` already exists and does not carry its mark, it stops and
+  changes nothing: that role may be someone else's. If the role is in fact meant
+  for this server, say so yourself and run the step again:
+
+  ```bash
+  docker compose exec postgres psql -U cvdadmin -d cvd \
+    -c "COMMENT ON ROLE cvd IS 'cvd-core application role (compose postgres-roles)'"
+  ```
+
+- If `bars` is owned by a role that is neither the administrator nor `cvd`, it
+  stops and changes nothing.
+
+Check the result:
+
+```bash
+docker compose exec postgres psql -U cvdadmin -d cvd -c '\du cvd' -c '\dt'
+```
+
+**Going back.** Restore the previous `compose.yaml` and run `docker compose up -d`.
+That is sufficient: the server connects as the administrator again and works as
+before. It restores the connection, not the earlier state of the database: the
+role `cvd` still exists and still owns `bars`, which the administrator can read and
+write all the same. Leave them. Removing a role or what it owns is a decision
+about your database as a whole (the role may have existed before, or own other
+things by now) and is not part of going back.
 
 ## Back up and restore
 

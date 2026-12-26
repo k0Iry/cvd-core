@@ -1,6 +1,11 @@
 FROM rust:1.96-slim-trixie AS builder
 WORKDIR /usr/src/app
 COPY . .
+# The commit this image is built from, reported by /meta and the start-up log.
+# Optional: a build without it reports no commit. The source tree in the build
+# context has no .git, so it cannot be read from there.
+ARG CVD_GIT_COMMIT=
+ENV CVD_GIT_COMMIT=$CVD_GIT_COMMIT
 # Public core only: server binary + the two TRUSTED browser runtime modules,
 # all built here from reviewed source. No indicator runner, no plugin .wasm,
 # no private source/credentials/libraries. .dockerignore excludes any locally
