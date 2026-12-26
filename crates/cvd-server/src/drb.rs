@@ -742,10 +742,7 @@ async fn run_worker(
             // contiguously (the known high-water stays required before live).
             drop_below_high_water(pending);
         }
-        loop {
-            let Some((&first, first_trade)) = pending.first_key_value() else {
-                break;
-            };
+        while let Some((&first, first_trade)) = pending.first_key_value() {
             let first_ms = first_trade.timestamp_ms;
             let cursor = shard.engine.lock().await.last_trade_id.as_deref().and_then(|s| s.parse::<u64>().ok());
             if cursor.is_some_and(|v| first <= v) {

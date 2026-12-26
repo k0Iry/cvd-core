@@ -139,7 +139,7 @@ async fn tombstone_survives_eviction() {
     for i in 2..1700 {
         push_publish(&state, EX, MK, SY, Tf::M1, bar(t(i), i as f64)).await;
     }
-    assert_eq!(mark_rev(sh, t(1)).1, false);
+    assert!(!mark_rev(sh, t(1)).1);
     assert!(!sh.evicted_basis.lock().unwrap()[&Tf::M1].contains_key(&t(1)));
     // DB still holds the older valid row for the tombstoned bucket
     let mut page = db_page((0..100).map(|i| db_row(t(i), i as f64, 0.0)).collect(), None, Some(t(99)));

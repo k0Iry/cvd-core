@@ -361,7 +361,7 @@ pub async fn ingest_trade(
     );
     let second = trade.timestamp_ms / 1000;
     anyhow::ensure!(
-        !engine.sec.cur_sec.is_some_and(|current| second < current),
+        engine.sec.cur_sec.is_none_or(|current| second >= current),
         "late trade would rewind a closed second: {}",
         trade.id
     );

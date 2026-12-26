@@ -398,10 +398,11 @@ where
             state: "recovering".into(),
             durable_cursor: committed_cursor.map(|id| id.to_string()),
             durable_from_ms: from_ms,
-            detail: Some(if committed_cursor.is_none() && origin.is_some() {
-                format!("spot gap after witnessed heartbeat origin {}; origin was not ingested", origin.unwrap())
-            } else {
-                "spot ID gap; waiting for authoritative history".into()
+            detail: Some(match origin {
+                Some(origin) if committed_cursor.is_none() => {
+                    format!("spot gap after witnessed heartbeat origin {origin}; origin was not ingested")
+                }
+                _ => "spot ID gap; waiting for authoritative history".into(),
             }),
             ..RecoveryDiagnostics::default()
         };

@@ -502,7 +502,7 @@ impl Rt {
     /// reach a canonical time `>= from` whose validity/content changed: their
     /// computed coverage and done marks describe replaced inputs.
     fn forget_older_from(&mut self, from: i64) {
-        let hit = |k: &String| k.rsplit('|').nth(1).and_then(|x| x.parse::<i64>().ok()).map_or(true, |to| to >= from);
+        let hit = |k: &String| k.rsplit('|').nth(1).and_then(|x| x.parse::<i64>().ok()).is_none_or(|to| to >= from);
         self.older_done.retain(|k| !hit(k));
         self.older_cov.retain(|k, _| !hit(k));
         self.older_low.retain(|k, _| !hit(k));
@@ -794,7 +794,7 @@ impl Coordinator {
             edit: self.sched.edit,
             invalid: d.invalid_times.clone(),
             exhausted: d.exhausted,
-            mode: serde_json::to_value(&d.scope.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+            mode: serde_json::to_value(d.scope.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
             snap: self.sched.bars[n.saturating_sub(SNAP)..].to_vec(),
             kind,
         };
@@ -1044,14 +1044,14 @@ impl Coordinator {
 
     /// Mode label of the current demand (`source` / `aggregate`).
     fn mode_of(d: &Demand) -> String {
-        serde_json::to_value(&d.scope.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+        serde_json::to_value(d.scope.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
     }
 
     /// Withdraw `id`'s accepted values (History + overlay) in `[from, to]`
     /// (`None` = unbounded) for the demand's mode. Returns the view diff.
     fn withdraw(&mut self, id: &str, d: &Demand, from: Option<i64>, to: Option<i64>) -> Value {
         let (pre, suf) = (format!("{id}/"), format!("|{}", Self::mode_of(d)));
-        let inside = |t: i64| from.map_or(true, |f| t >= f) && to.map_or(true, |x| t <= x);
+        let inside = |t: i64| from.is_none_or(|f| t >= f) && to.is_none_or(|x| t <= x);
         let mut view = View::default();
         for (k, col) in self.sched.vals.iter_mut().filter(|(k, _)| k.starts_with(&pre) && k.ends_with(&suf)) {
             for t in col.v.keys().copied().filter(|&t| inside(t)).collect::<Vec<_>>() { col.v.remove(&t); view.del(k, t) }
@@ -1113,7 +1113,7 @@ impl Coordinator {
     /// stale cutoff and changed-time calculation. Returns the view diff.
     fn merge(&mut self, id: &str, mode: &str, live: bool, out: &Value, stale_from: Option<i64>, range: (Option<i64>, Option<i64>), hrev: u64) -> View {
         let mut view = View::default();
-        let fresh = |t: i64| stale_from.map_or(true, |s| t < s);
+        let fresh = |t: i64| stale_from.is_none_or(|s| t < s);
         let times: Vec<(usize, i64)> = out.get("times").and_then(Value::as_array).map(|a| a.iter().enumerate()
             .filter_map(|(i, t)| t.as_i64().map(|t| (i, t))).collect()).unwrap_or_default();
         let empty = serde_json::Map::new();
@@ -1327,7 +1327,7 @@ impl Coordinator {
                 // (forgotten by the invalidation, so they recompute) or to no
                 // requested range. Newer bars past `to_time` are live catch-up.
                 if let Some(h) = rt.hole {
-                    if stale_from.is_none() && range.0.map_or(true, |f| f <= h.max(keep_time.unwrap_or(h))) && to_time.map_or(true, |t| t >= h) { rt.hole = None }
+                    if stale_from.is_none() && range.0.is_none_or(|f| f <= h.max(keep_time.unwrap_or(h))) && to_time.is_none_or(|t| t >= h) { rt.hole = None }
                 }
                 rt.prune_older(&d);
                 let (c, nb) = rt.aggregate();
@@ -1345,8 +1345,8 @@ impl Coordinator {
                 // while this chunk was in flight: its inputs were replaced.
                 // Only invalidations reaching this page (warm-up included) count.
                 let page_to = key.rsplit('|').nth(1).and_then(|x| x.parse::<i64>().ok());
-                let lost = rt.older_inv.front().map_or(true, |&(g, _)| g > gen + 1);
-                if gen != rt.older_gen && (lost || rt.older_inv.iter().any(|&(g, f)| g > gen && page_to.map_or(true, |to| to >= f))) {
+                let lost = rt.older_inv.front().is_none_or(|&(g, _)| g > gen + 1);
+                if gen != rt.older_gen && (lost || rt.older_inv.iter().any(|&(g, f)| g > gen && page_to.is_none_or(|to| to >= f))) {
                     return json!({ "more": true, "events": ev })
                 }
                 match range.0.filter(|_| !last) {
@@ -1377,12 +1377,12 @@ impl Coordinator {
                 // Every live output includes the newest bar of its input.
                 rt.live_tail = stale_from.is_none().then_some(tok.history_revision);
                 if let (Some(h), Some(&t)) = (rt.hole, touched.iter().min()) {
-                    if t <= h && stale_from.map_or(true, |s| s > h) { rt.hole = None }
+                    if t <= h && stale_from.is_none_or(|s| s > h) { rt.hole = None }
                 }
                 // Coverage follows ADMITTED outputs: touched times at/after the
                 // stale cutoff were not merged, and older outputs there were
                 // computed on replaced inputs, so coverage ends before it.
-                if let Some(&t) = touched.iter().filter(|&&t| stale_from.map_or(true, |s| t < s)).max() {
+                if let Some(&t) = touched.iter().filter(|&&t| stale_from.is_none_or(|s| t < s)).max() {
                     rt.out_to = Some(rt.out_to.map_or(t, |o| o.max(t)))
                 }
                 if let Some(sf) = stale_from {
@@ -1508,6 +1508,7 @@ impl Coordinator {
     ///   timeout, non-OK, foreign epoch, stale row): RETRYABLE. Never cached
     ///   and never a null value: the plugin waits and the same key is fetched
     ///   again on the next accepted demand (same basis, no scope change).
+    ///
     /// Late responses (epoch/scope/basis fence, scope change, invalidation of
     /// that boundary time) are discarded and re-resolved.
     pub fn sched_period_done(&mut self, id: &str, token: u64, page: Option<&Value>) -> Value {

@@ -614,7 +614,7 @@ async fn postgres_router_validity_authority_and_page_seams() {
     let db_close: f64 =
         sqlx::query_scalar("SELECT price_close FROM bars WHERE time = $1").bind(t(2)).fetch_one(&db).await.unwrap();
     assert!(db_close.is_finite(), "precondition: DB lags with the older valid row");
-    let p = get(format!("&limit=50")).await;
+    let p = get("&limit=50".to_string()).await;
     assert!(!times(&p).contains(&t(2)), "lagging DB valid row must not be served after live invalidation: {p}");
     assert!(inv(&p).contains(&t(2)));
     let m = p["validity"].as_array().unwrap().iter().find(|m| m["time"] == t(2)).cloned().expect("revision-bound mark");
@@ -625,7 +625,7 @@ async fn postgres_router_validity_authority_and_page_seams() {
     // H1 repair while the DB still lags with the INVALID version of t3: served as the repaired bar.
     push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(2, 200.25)).await;
     push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(3, 300.25)).await;
-    let p = get(format!("&limit=50")).await;
+    let p = get("&limit=50".to_string()).await;
     let bar = |k: i64| p["bars"].as_array().unwrap().iter().find(|b| b["time"] == t(k)).cloned();
     assert_eq!(bar(2).expect("repaired t2")["price_close"], 200.25);
     assert_eq!(bar(3).expect("repaired t3 despite invalid DB row")["price_close"], 300.25);
@@ -639,7 +639,7 @@ async fn postgres_router_validity_authority_and_page_seams() {
     // stamped onto the stale DB value (close 104.5).
     push_publish(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(4, f64::NAN)).await;
     broadcast_live_payload(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(4, 444.25)).await;
-    let p = get(format!("&limit=50")).await;
+    let p = get("&limit=50".to_string()).await;
     let b4 =
         p["bars"].as_array().unwrap().iter().find(|b| b["time"] == t(4)).cloned().expect("live-repaired t4 served");
     assert_eq!(b4["price_close"], 444.25, "valid mark must certify the live repair, not the stale DB row: {p}");
@@ -650,7 +650,7 @@ async fn postgres_router_validity_authority_and_page_seams() {
     // cache). The valid mark has no canonical representation, so the DB row is
     // withdrawn as an unmarked invalid fact and no valid mark is published.
     broadcast_live_payload(&state, Exchange::Binance, Market::Spot, Symbol::Btc, Tf::M1, mk(9, 109.5)).await;
-    let p = get(format!("&limit=50")).await;
+    let p = get("&limit=50".to_string()).await;
     assert!(!times(&p).contains(&t(4)), "unproven valid mark must not certify stale DB row: {p}");
     assert!(inv(&p).contains(&t(4)));
     assert!(!p["validity"].as_array().unwrap().iter().any(|m| m["time"] == t(4) && m["valid"] == true));

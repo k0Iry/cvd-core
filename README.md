@@ -72,4 +72,18 @@ and COIN-M), Coinbase USD spot and Coinbase USDC perpetuals. Details:
   [authoring guide](https://github.com/k0Iry/cvd-indicators/blob/master/docs/authoring.md)
   and the [plugin format reference](docs/plugin-wasm-v1.md).
 - `/history`, `/ws` and `/book` formats: [base-data wire](docs/frontend-plugins.md#base-data-wire).
+- Checks, each one command that CI also runs (the output directory must be outside
+  the source tree or under `target/`):
+
+  ```sh
+  bash scripts/lint-gate.sh ../cvd-lint                               # rustfmt check, clippy -D warnings
+  bash scripts/wasm-foundation-gate.sh --browser=none ../cvd-wasm     # workspace + coordinator tests
+  bash scripts/pg-gate.sh ../cvd-pg                                   # database tests, own disposable cluster
+  bash scripts/node-unit-gate.sh ../cvd-node                          # frontend unit tests
+  ```
+
+  `pg-gate.sh` needs PostgreSQL's `initdb`, `postgres` and `pg_ctl` (`CVD_PG_BIN`
+  if they are not found) and an ordinary user: PostgreSQL does not run as root.
+  The browser checks are in [frontend-plugins.md](docs/frontend-plugins.md) and
+  [plugin-wasm-v1.md](docs/plugin-wasm-v1.md#7-host-foundation-gate).
 - License: Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

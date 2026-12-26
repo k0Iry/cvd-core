@@ -466,7 +466,7 @@ fn published_coverage_matches_transmitted_subset() {
     // M2: futures publication is now the full 1000 cap, so 900 is untruncated;
     // the exact >1000 truncation oracle is m2_futures_publish_cap_1000_exact_truncation_boundary.
     assert_eq!((pb.len(), pa.len()), (900, 900));
-    assert!(PUBLISH_LEVELS == 1000);
+    const _: () = assert!(PUBLISH_LEVELS == 1000);
     assert_eq!(v["coverage"]["bid_floor"], pb.last().unwrap()[0], "bid coverage == lowest transmitted bid");
     assert_eq!(v["coverage"]["ask_ceiling"], pa.last().unwrap()[0], "ask coverage == highest transmitted ask");
     // Maintained range stays distinct (wider) and is reported separately.

@@ -12,7 +12,7 @@ use std::cell::RefCell;
 
 thread_local! {
     static COORD: RefCell<Coordinator> = RefCell::new(Coordinator::new());
-    static RESULT: RefCell<Vec<u8>> = RefCell::new(Vec::new());
+    static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a Value, CoordError> {
@@ -98,7 +98,8 @@ pub extern "C" fn coord_alloc(n: usize) -> *mut u8 {
     std::mem::forget(v);
     p
 }
-/// # Safety: `p`/`n` must come from `coord_alloc`.
+/// # Safety
+/// `p`/`n` must come from `coord_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn coord_free(p: *mut u8, n: usize) { drop(Vec::from_raw_parts(p, 0, n.max(1))) }
 /// One command as it crosses the WASM boundary: `(status, reply bytes)`.

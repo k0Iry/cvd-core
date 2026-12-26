@@ -339,6 +339,7 @@ impl Coordinator {
 /// * lenient (restore / replacement migration): unknown keys are discarded and
 ///   each invalid field falls back to its default, decided per field by the
 ///   same resolver on a one-parameter view of the descriptor.
+///
 /// Integers beyond JS's exact range (|x| > 2^53-1) are rejected so an
 /// approved value survives the JSON round trip through the page unchanged.
 pub fn approve(descriptor: &Value, params: &Value, strict: bool) -> Result<Value, CoordError> {

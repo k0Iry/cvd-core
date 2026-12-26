@@ -29,7 +29,7 @@ fn done_out(c: &mut Coordinator, tok: &Value, out: Value) -> Value {
     call(c, json!({ "cmd": "done", "plugin": "a", "token": tok, "output": out }))
 }
 fn line(times: &[i64], vals: Vec<Value>) -> Value { json!({ "times": times, "series": { "x": { "type": "line", "values": vals } } }) }
-fn view<'a>(r: &'a Value) -> &'a Value { &evs(r, "result")[0]["view"] }
+fn view(r: &Value) -> &Value { &evs(r, "result")[0]["view"] }
 fn evs<'a>(r: &'a Value, kind: &str) -> Vec<&'a Value> { r["events"].as_array().unwrap().iter().filter(|e| e["ev"] == kind).collect() }
 fn loaded(live: bool) -> Coordinator {
     let mut c = Coordinator::new();
@@ -438,7 +438,7 @@ fn catch_up_spanning_invalid_bucket_fails_closed_like_full() {
     drive(&mut c);
     assert_eq!(call(&mut c, json!({ "cmd": "inspect", "plugin": "a" }))["code"], "invalid_input_window");
     let v = c.sched_values_json("a");
-    assert!(v["a/x|source"].as_object().map_or(true, |m| !m.contains_key(&(350 * 60).to_string())), "never bridged");
+    assert!(v["a/x|source"].as_object().is_none_or(|m| !m.contains_key(&(350 * 60).to_string())), "never bridged");
     assert_eq!(v, full_values(true, 500, &[350 * 60]), "resume == full at an invalid boundary");
 }
 

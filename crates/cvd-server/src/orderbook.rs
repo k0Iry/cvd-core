@@ -49,6 +49,8 @@ pub const MAX_LEVELS_PER_SIDE: usize = 20_000;
 /// Maximum buffered diff events while the REST snapshot is in flight.
 pub const MAX_BUFFERED_EVENTS: usize = 2_000;
 /// Futures levels per side published to browsers (full 1000 snapshot depth).
+/// Only the tests name it: publication takes the whole snapshot.
+#[cfg(test)]
 pub const PUBLISH_LEVELS: usize = SNAPSHOT_LIMIT;
 /// REST snapshot depth requested.
 pub const SNAPSHOT_LIMIT: usize = 1000;
