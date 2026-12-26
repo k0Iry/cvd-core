@@ -611,3 +611,93 @@ async fn postgres_a_row_that_names_no_source_takes_sources_without_a_stored_bar_
     })
     .await;
 }
+
+/// Three minutes of one source (deltas +400, -200, +100) and the trades that
+/// close the third. The first trade is on the first second of the hour.
+fn boundary_tape() -> Vec<Trade> {
+    vec![
+        trade(1, T0, 100.0, 3.0, true),
+        trade(2, T0 + 30, 100.0, 1.0, true),
+        trade(3, T0 + 70, 100.0, 2.0, false),
+        trade(4, T0 + 130, 100.0, 1.0, true),
+        trade(5, T0 + 190, 100.0, 1.0, true),
+        trade(6, T0 + 191, 100.0, 1.0, true),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "opt-in: requires TEST_DATABASE_URL (disposable test DB; unique private schema)"]
+async fn postgres_a_resume_point_is_taken_only_from_metadata_that_is_exactly_right() {
+    with_private_db(|db| async move {
+        let directory = tempfile::tempdir().unwrap();
+        let want = vec![(T0 + 59, 400.0, 400.0), (T0 + 119, -200.0, 200.0), (T0 + 179, 100.0, 300.0)];
+        // What the first queued row (BTC's first minute) looks like after the
+        // damage: always without `buy_volume_base`, and with what is left of its
+        // metadata either intact or plausibly wrong.
+        type Damage = Option<fn(&mut serde_json::Value)>;
+        let cases: [(&str, Damage, bool); 4] = [
+            ("undamaged", None, true),
+            ("field missing, metadata intact", Some(|_| {}), true),
+            ("a symbol one letter off", Some(|row| row["symbol"] = "BTX".into()), false),
+            ("a bucket end one second late", Some(|row| row["bar"]["time"] = (T0 + 60).into()), false),
+        ];
+        for (index, (what, damage, attributable)) in cases.into_iter().enumerate() {
+            sqlx::query("TRUNCATE bars").execute(&db).await.unwrap();
+            let path = directory.path().join(format!("outbox-{index}.sqlite"));
+            {
+                // First run: two BTC minutes close and are queued; nothing is delivered.
+                let mut first = tests::state().await;
+                first.outbox = Arc::new(persistence::Outbox::open(&path).await.unwrap());
+                first.db = db.clone();
+                for trade in boundary_tape().into_iter().take(5) {
+                    ingest_trade(&first, EX, MK, SY, trade).await.unwrap();
+                }
+                let mut rows = queued(&first).await;
+                assert_eq!(
+                    rows.iter().map(|row| row["bar"]["time"].as_i64().unwrap()).collect::<Vec<_>>(),
+                    [T0 + 59, T0 + 119]
+                );
+                if let Some(damage) = damage {
+                    rows[0]["bar"].as_object_mut().unwrap().remove("buy_volume_base");
+                    damage(&mut rows[0]);
+                    sqlx::query("UPDATE pending_bars SET payload = ? WHERE id = 1")
+                        .bind(rows[0].to_string())
+                        .execute(&first.outbox.pool)
+                        .await
+                        .unwrap();
+                }
+                first.outbox.pool.close().await;
+            }
+            // Restart twice before anything is replayed: the same decision both times.
+            let mut state = restart(&path, &db).await;
+            for _ in 0..2 {
+                let health = health_json(&state).await;
+                let fenced = source_health(&health, MK, SY)["recovery"]["state"] == "needs_backfill";
+                assert_eq!(fenced, !attributable, "{what}: {}", source_health(&health, MK, SY));
+                let expected = match (damage.is_some(), attributable) {
+                    (false, _) => Some((T0 + 120) * 1000), // both minutes stored: resumes after them
+                    (true, true) => Some(T0 * 1000),       // nothing stored: where its set-aside bars begin
+                    (true, false) => None,                 // nothing a start could be taken from
+                };
+                assert_eq!(boundary(&state, SY).await, expected, "{what}");
+                state.outbox.pool.close().await;
+                state = restart(&path, &db).await;
+            }
+            // The exchange's history again, in full.
+            let mut refused = 0;
+            for trade in boundary_tape() {
+                refused += usize::from(ingest_trade(&state, EX, MK, SY, trade).await.is_err());
+            }
+            state.outbox.drain(&db).await.unwrap();
+            if attributable {
+                assert_eq!((refused, minutes(&db, SY).await), (0, want.clone()), "{what}");
+            } else {
+                // Out of service and saying so: no trade taken, no bar stored
+                // from a start that was only nearly right.
+                assert_eq!((refused, minutes(&db, SY).await), (6, vec![]), "{what}");
+            }
+            state.outbox.pool.close().await;
+        }
+    })
+    .await;
+}

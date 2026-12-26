@@ -1813,7 +1813,7 @@ pub(crate) async fn startup_recover(state: &AppState) -> Result<()> {
 ///   service with the reason (`needs_backfill`) until the row is dealt with.
 async fn anchor_unseeded_sources(state: &AppState) -> Result<()> {
     let summary = state.outbox.set_aside_summary().await?;
-    if summary.earliest.is_empty() && summary.unidentified.is_empty() {
+    if summary.earliest_ms.is_empty() && summary.unidentified.is_empty() {
         return Ok(());
     }
     for ((exchange, market, symbol), shard) in state.shards.iter() {
@@ -1833,10 +1833,9 @@ async fn anchor_unseeded_sources(state: &AppState) -> Result<()> {
             recovery::reject_source(state, *exchange, *market, *symbol, detail).await;
             continue;
         }
-        let key = (exchange.as_str().to_string(), market.as_str().to_string(), symbol.as_str().to_string());
-        if let Some(start) = summary.earliest.get(&key) {
-            engine.recovery_from_ms = Some(start * 1000);
-            eprintln!("{name} has no stored bar; it resumes from {start}, where its set-aside bars begin");
+        if let Some(start_ms) = summary.earliest_ms.get(&(*exchange, *market, *symbol)) {
+            engine.recovery_from_ms = Some(*start_ms);
+            eprintln!("{name} has no stored bar; it resumes from {start_ms} ms, where its set-aside bars begin");
         }
     }
     Ok(())

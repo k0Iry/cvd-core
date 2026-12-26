@@ -118,8 +118,11 @@ fn read_payload(bytes: &[u8]) -> std::result::Result<PendingBar, String> {
     Ok(bar)
 }
 
-/// The second a bar's bucket starts, from its closing second and timeframe.
-fn bucket_start(tf: &str, time: i64) -> Option<i64> {
+/// The millisecond a bar's bucket starts, from its closing second and
+/// timeframe. `None` unless the timeframe is known and `time` really is the
+/// last second of one of its buckets: a boundary taken from a row decides
+/// which trades are fetched again, so nearly right is not right.
+fn bucket_start_ms(tf: &str, time: i64) -> Option<i64> {
     let seconds = match tf {
         "1m" => 60,
         "5m" => 300,
@@ -128,18 +131,29 @@ fn bucket_start(tf: &str, time: i64) -> Option<i64> {
         "1h" => 3600,
         _ => return None,
     };
-    Some(time + 1 - seconds)
+    let end = time.checked_add(1).filter(|end| time > 0 && end % seconds == 0)?;
+    end.checked_sub(seconds)?.checked_mul(1000)
+}
+
+/// The instrument a row names, if it names one this server has: all three
+/// spelled exactly as stored, and registered together.
+fn known_source(exchange: &str, market: &str, symbol: &str) -> Option<(Exchange, Market, Symbol)> {
+    crate::types::INSTRUMENTS
+        .iter()
+        .find(|source| {
+            (source.exchange.as_str(), source.market.as_str(), source.symbol.as_str()) == (exchange, market, symbol)
+        })
+        .map(|source| (source.exchange, source.market, source.symbol))
 }
 
 /// What the rows start-up set aside say about where sources must resume
 /// ([`Outbox::set_aside_summary`]).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SetAsideSummary {
-    /// Per source (exchange, market, symbol): the earliest second any of its
-    /// set-aside bars covers.
-    pub earliest: std::collections::BTreeMap<(String, String, String), i64>,
-    /// Rows whose source or time cannot be told: they may hold a bar of any
-    /// source, from any time.
+    /// Per source: the earliest millisecond any of its set-aside bars covers.
+    pub earliest_ms: std::collections::HashMap<(Exchange, Market, Symbol), i64>,
+    /// Rows that cannot be attributed with certainty: they may hold a bar of
+    /// any source, from any time.
     pub unidentified: Vec<i64>,
 }
 
@@ -371,26 +385,31 @@ impl Outbox {
         Ok(Some(report))
     }
 
-    /// Where the set-aside rows say each source's bars begin. A readable row
-    /// gives its source and bucket; an unreadable one is used only as far as
-    /// its JSON still names both, and is otherwise counted as unidentified.
+    /// Where the set-aside rows say each source's bars begin. A row counts only
+    /// if its JSON names a registered instrument exactly, a known timeframe and
+    /// a time that is the last second of one of that timeframe's buckets;
+    /// anything less is unidentified, whether or not the row is otherwise
+    /// readable. (A damaged row can keep plausible metadata: "BTX" for "BTC",
+    /// or a time one second off.)
     pub async fn set_aside_summary(&self) -> Result<SetAsideSummary> {
         let rows: Vec<(i64, Vec<u8>)> =
             sqlx::query_as("SELECT id, payload FROM set_aside_pending_bars ORDER BY id").fetch_all(&self.pool).await?;
         let mut summary = SetAsideSummary::default();
         for (id, bytes) in rows {
             let value: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
-            let text =
-                |key: &str| value.as_ref()?.get(key)?.as_str().filter(|text| !text.is_empty() && !text.contains('\0'));
+            let text = |key: &str| value.as_ref()?.get(key)?.as_str();
             let time = value.as_ref().and_then(|value| value.get("bar")?.get("time")?.as_i64());
-            let start = text("tf").zip(time).and_then(|(tf, time)| bucket_start(tf, time));
-            match (text("exchange"), text("market"), text("symbol"), start) {
-                (Some(exchange), Some(market), Some(symbol), Some(start)) => {
-                    let earliest =
-                        summary.earliest.entry((exchange.into(), market.into(), symbol.into())).or_insert(start);
+            let start = text("tf").zip(time).and_then(|(tf, time)| bucket_start_ms(tf, time));
+            let source = match (text("exchange"), text("market"), text("symbol")) {
+                (Some(exchange), Some(market), Some(symbol)) => known_source(exchange, market, symbol),
+                _ => None,
+            };
+            match source.zip(start) {
+                Some((source, start)) => {
+                    let earliest = summary.earliest_ms.entry(source).or_insert(start);
                     *earliest = start.min(*earliest);
                 }
-                _ => summary.unidentified.push(id),
+                None => summary.unidentified.push(id),
             }
         }
         Ok(summary)
@@ -840,39 +859,68 @@ mod tests {
     async fn set_aside_rows_say_where_a_source_begins_only_when_they_can_be_attributed() {
         let outbox = Outbox::memory().await;
         assert_eq!(outbox.set_aside_summary().await.unwrap(), SetAsideSummary::default());
-        // Damaged, but its JSON still names source, timeframe and time.
+        // Damaged, but its JSON still names a registered source, a timeframe
+        // and the last second of one of that timeframe's buckets.
         insert_unreadable(&outbox, &without_field(&pending(Market::Spot, Tf::M5, 599), "trades")).await;
         outbox.enqueue(&pending(Market::Usdm, Tf::M1, 359)).await.unwrap();
         outbox.enqueue(&pending(Market::Usdm, Tf::M1, 419)).await.unwrap();
         outbox.set_aside_unreadable_tail().await.unwrap().unwrap();
-        let key = |market: &str| ("binance".to_string(), market.to_string(), "BTC".to_string());
+        let key = |market| (Exchange::Binance, market, Symbol::Btc);
         let summary = outbox.set_aside_summary().await.unwrap();
         // The 5m bar closing at 599 covers 300..=599; the minutes begin at 300 and 360.
-        assert_eq!(summary.earliest, [(key("spot"), 300), (key("usdm"), 300)].into_iter().collect());
+        let want: std::collections::HashMap<_, _> =
+            [(key(Market::Spot), 300_000), (key(Market::Usdm), 300_000)].into_iter().collect();
+        assert_eq!(summary.earliest_ms, want);
         assert_eq!(summary.unidentified, Vec::<i64>::new());
-        // Rows that name no source, no time, or a timeframe nobody knows: unidentified.
-        let mut nameless = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
-        nameless.as_object_mut().unwrap().remove("symbol");
-        let mut timeless = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
-        timeless["bar"].as_object_mut().unwrap().remove("time");
-        let mut odd = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
-        odd["tf"] = "7m".into();
-        odd["bar"].as_object_mut().unwrap().remove("trades");
-        for payload in [
-            b"\xff\xfe".to_vec(),
-            nameless.to_string().into_bytes(),
-            timeless.to_string().into_bytes(),
-            odd.to_string().into_bytes(),
-        ] {
+
+        // Anything less than exact is unidentified. Each of these keeps enough
+        // of a good row to look attributable, and would name an EARLIER start
+        // for spot BTC than the 300 above if it were believed.
+        assert!(known_source("coinbase", "usdm", "BTC").is_none() && known_source("coinbase", "spot", "BTC").is_some());
+        let altered = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(pending(Market::Spot, Tf::M1, 59)).unwrap();
+            edit(&mut value);
+            value.to_string().into_bytes()
+        };
+        let last_minute_end = i64::MAX - i64::MAX % 60 - 1;
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("not text", b"\xff\xfe".to_vec()),
+            ("no symbol", altered(&|v| drop(v.as_object_mut().unwrap().remove("symbol")))),
+            ("no time", altered(&|v| drop(v["bar"].as_object_mut().unwrap().remove("time")))),
+            ("a symbol nobody has", altered(&|v| v["symbol"] = "BTX".into())),
+            ("a symbol in another case", altered(&|v| v["symbol"] = "btc".into())),
+            ("an unknown market", altered(&|v| v["market"] = "spotx".into())),
+            (
+                "names that are not registered together",
+                altered(&|v| {
+                    v["exchange"] = "coinbase".into();
+                    v["market"] = "usdm".into();
+                }),
+            ),
+            ("an unknown timeframe", altered(&|v| v["tf"] = "7m".into())),
+            ("a time one second past a bucket end", altered(&|v| v["bar"]["time"] = 60.into())),
+            ("a time one second short of it", altered(&|v| v["bar"]["time"] = 58.into())),
+            ("a time that is not positive", altered(&|v| v["bar"]["time"] = (-1).into())),
+            ("a bucket end whose milliseconds overflow", altered(&|v| v["bar"]["time"] = last_minute_end.into())),
+        ];
+        for (index, (what, payload)) in cases.iter().enumerate() {
             sqlx::query("INSERT INTO set_aside_pending_bars (payload, reason, set_aside_at_ms) VALUES (?, 'test', 1)")
                 .bind(payload)
                 .execute(&outbox.pool)
                 .await
                 .unwrap();
+            let summary = outbox.set_aside_summary().await.unwrap();
+            assert_eq!(summary.unidentified.len(), index + 1, "{what} is unidentified");
+            assert_eq!(summary.earliest_ms, want, "{what} moves no boundary");
         }
+        // The same row untouched is attributed, and does move spot BTC's start.
+        sqlx::query("INSERT INTO set_aside_pending_bars (payload, reason, set_aside_at_ms) VALUES (?, 'test', 1)")
+            .bind(altered(&|_| {}))
+            .execute(&outbox.pool)
+            .await
+            .unwrap();
         let summary = outbox.set_aside_summary().await.unwrap();
-        assert_eq!(summary.unidentified.len(), 4);
-        assert_eq!(summary.earliest.len(), 2, "what can be attributed still is");
+        assert_eq!((summary.earliest_ms[&key(Market::Spot)], summary.unidentified.len()), (0, cases.len()));
     }
 
     #[tokio::test]
